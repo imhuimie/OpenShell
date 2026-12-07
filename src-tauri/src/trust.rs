@@ -1,0 +1,158 @@
+use openshell_ssh::{Endpoint, HostTrust};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::{self, File, OpenOptions},
+    io::{self, BufReader},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+const MAX_PENDING: usize = 64;
+const CHALLENGE_TTL: Duration = Duration::from_secs(300);
+
+pub(crate) struct TrustStore {
+    path: PathBuf,
+    pending: HashMap<String, (String, Instant)>,
+}
+
+impl TrustStore {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            pending: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        endpoint: &Endpoint,
+        confirmation: Option<&str>,
+    ) -> Result<HostTrust, String> {
+        let key = key_for(endpoint);
+        let _lock = self
+            .lock()
+            .map_err(|_| "无法锁定主机信任记录。".to_owned())?;
+        let mut known = self.read_known()?;
+        if let Some(expected) = known.get(&key) {
+            if confirmation.is_some_and(|fingerprint| fingerprint != expected) {
+                return Err("已保存的主机指纹与待确认的指纹不同，未更新信任记录。".into());
+            }
+            return Ok(HostTrust::Known(expected.clone()));
+        }
+
+        let Some(confirmation) = confirmation else {
+            return Ok(HostTrust::Unknown);
+        };
+        self.expire_challenges();
+        if !self
+            .pending
+            .get(&key)
+            .is_some_and(|(fingerprint, _)| fingerprint == confirmation)
+        {
+            return Err("待确认的主机指纹无效或已过期，请重新连接。".into());
+        }
+        known.insert(key.clone(), confirmation.to_owned());
+        write_known(&self.path, &known).map_err(|_| "无法保存主机信任记录。".to_owned())?;
+        self.pending.remove(&key);
+        Ok(HostTrust::Known(confirmation.to_owned()))
+    }
+
+    pub(crate) fn challenge(&mut self, endpoint: &Endpoint, fingerprint: String) {
+        self.expire_challenges();
+        if self.pending.len() == MAX_PENDING {
+            if let Some(key) = self
+                .pending
+                .iter()
+                .min_by_key(|(_, (_, time))| *time)
+                .map(|(key, _)| key.clone())
+            {
+                self.pending.remove(&key);
+            }
+        }
+        self.pending
+            .insert(key_for(endpoint), (fingerprint, Instant::now()));
+    }
+
+    fn expire_challenges(&mut self) {
+        self.pending
+            .retain(|_, (_, time)| time.elapsed() < CHALLENGE_TTL);
+    }
+
+    fn lock(&self) -> io::Result<File> {
+        fs::create_dir_all(self.path.parent().expect("data path must have a parent"))?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.path.with_extension("lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn read_known(&self) -> Result<BTreeMap<String, String>, String> {
+        match File::open(&self.path) {
+            Ok(file) => serde_json::from_reader(BufReader::new(file))
+                .map_err(|_| "主机信任记录已损坏，未尝试连接。".to_owned()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(_) => Err("无法读取主机信任记录。".into()),
+        }
+    }
+}
+
+fn key_for(endpoint: &Endpoint) -> String {
+    format!("[{}]:{}", endpoint.host, endpoint.port)
+}
+
+fn write_known(path: &Path, known: &BTreeMap<String, String>) -> io::Result<()> {
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(file.as_file_mut(), known)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trust_requires_exact_challenge_and_persists_per_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known-hosts.json");
+        let mut store = TrustStore::new(path.clone());
+        let mut endpoint = Endpoint {
+            host: "localhost".into(),
+            port: 22,
+            username: "user".into(),
+        };
+        assert!(matches!(
+            store.prepare(&endpoint, None),
+            Ok(HostTrust::Unknown)
+        ));
+        store.challenge(&endpoint, "SHA256:verified".into());
+        assert!(store.prepare(&endpoint, Some("SHA256:different")).is_err());
+        endpoint.port = 2222;
+        assert!(store.prepare(&endpoint, Some("SHA256:verified")).is_err());
+        endpoint.port = 22;
+        assert!(matches!(
+            store.prepare(&endpoint, Some("SHA256:verified")),
+            Ok(HostTrust::Known(_))
+        ));
+        let mut reopened = TrustStore::new(path);
+        endpoint.username = "another".into();
+        assert!(
+            matches!(reopened.prepare(&endpoint, None), Ok(HostTrust::Known(key)) if key == "SHA256:verified")
+        );
+        reopened.challenge(&endpoint, "SHA256:different".into());
+        assert!(reopened
+            .prepare(&endpoint, Some("SHA256:different"))
+            .is_err());
+        assert!(
+            matches!(reopened.prepare(&endpoint, None), Ok(HostTrust::Known(key)) if key == "SHA256:verified")
+        );
+    }
+}

@@ -1,0 +1,8 @@
+[workspace]
+members = [
+    "crates/openshell-diagnostics",
+    "crates/openshell-monitor",
+    "crates/openshell-ssh",
+    "src-tauri",
+]
+resolver = "2"

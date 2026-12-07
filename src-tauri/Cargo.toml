@@ -1,0 +1,34 @@
+[package]
+name = "openshell"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+publish = false
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+openshell-diagnostics = { path = "../crates/openshell-diagnostics" }
+openshell-monitor = { path = "../crates/openshell-monitor" }
+openshell-ssh = { path = "../crates/openshell-ssh" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "sync", "time"] }
+tokio-util = "0.7"
+uuid = { version = "1", features = ["serde", "v4"] }
+zeroize = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "=3.6.3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "=3.6.3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "=3.6.3", default-features = false, features = ["windows-native"] }

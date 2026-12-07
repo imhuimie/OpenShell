@@ -1,0 +1,513 @@
+use crate::{
+    hosts::{AuthMethod, HostCredential, HostStore},
+    operations::{ActiveSession, Operations},
+    trust::TrustStore,
+};
+use openshell_ssh::{self as ssh, Auth, Endpoint, SessionEvent, TerminalSize};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tauri::{ipc::Channel, State};
+use tokio::{
+    sync::{mpsc, watch, Semaphore},
+    time::{self, Instant},
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use zeroize::Zeroize;
+
+const MAX_INPUT: usize = 16 * 1024;
+const MAX_SESSIONS: usize = 16;
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const RENDER_TIMEOUT: Duration = Duration::from_secs(30);
+const BATCH_WINDOW: Duration = Duration::from_millis(3);
+const BATCH_TARGET: usize = 32 * 1024;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConnectRequest {
+    host: String,
+    port: u16,
+    username: String,
+    auth: HostCredential,
+    size: Size,
+    confirmed_fingerprint: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedConnectRequest {
+    host_id: Uuid,
+    host: String,
+    port: u16,
+    username: String,
+    auth_method: AuthMethod,
+    auth: Option<HostCredential>,
+    size: Size,
+    confirmed_fingerprint: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) struct Size {
+    cols: u16,
+    rows: u16,
+}
+
+impl Size {
+    fn checked(self) -> Result<Self, String> {
+        if !(1..=1000).contains(&self.cols) || !(1..=1000).contains(&self.rows) {
+            return Err("终端尺寸无效。".into());
+        }
+        Ok(self)
+    }
+}
+
+impl From<Size> for TerminalSize {
+    fn from(size: Size) -> Self {
+        Self {
+            cols: size.cols,
+            rows: size.rows,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub(crate) enum Event {
+    Ready,
+    Output { sequence: u32, bytes: Vec<u8> },
+    UnknownHost { fingerprint: String },
+    HostKeyChanged { expected: String, actual: String },
+    Closed { code: Option<u32> },
+    Error { message: String },
+}
+
+pub(crate) struct Sessions(Arc<Shared>);
+
+struct Shared {
+    entries: Mutex<HashMap<Uuid, Control>>,
+    trust: Mutex<TrustStore>,
+    operations: Arc<Operations>,
+}
+
+struct Control {
+    cancel: CancellationToken,
+    active: Option<ActiveSession>,
+    input: mpsc::Sender<Vec<u8>>,
+    input_gate: Arc<Semaphore>,
+    size: watch::Sender<Size>,
+    ack: mpsc::Sender<u32>,
+}
+
+struct Receivers {
+    input: mpsc::Receiver<Vec<u8>>,
+    size: watch::Receiver<Size>,
+    ack: mpsc::Receiver<u32>,
+}
+
+impl Sessions {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self(Arc::new(Shared {
+            entries: Mutex::new(HashMap::new()),
+            trust: Mutex::new(TrustStore::new(path)),
+            operations: Arc::new(Operations::default()),
+        }))
+    }
+
+    pub(crate) fn active(&self, id: Uuid) -> Option<ActiveSession> {
+        self.0.entries.lock().unwrap().get(&id)?.active.clone()
+    }
+
+    pub(crate) fn operations(&self) -> &Arc<Operations> {
+        &self.0.operations
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn ssh_connect(
+    state: State<'_, Sessions>,
+    id: Uuid,
+    request: ConnectRequest,
+    on_event: Channel<Event>,
+) -> Result<(), String> {
+    let size = request.size.checked()?;
+    let endpoint = checked_endpoint(request.host, request.port, request.username)?;
+    let auth = request.auth.into_auth()?;
+    start_session(
+        &state,
+        id,
+        size,
+        request.confirmed_fingerprint,
+        on_event,
+        async move { Ok((endpoint, auth)) },
+    )
+}
+
+#[tauri::command]
+pub(crate) async fn ssh_connect_saved(
+    state: State<'_, Sessions>,
+    hosts: State<'_, HostStore>,
+    id: Uuid,
+    request: SavedConnectRequest,
+    on_event: Channel<Event>,
+) -> Result<(), String> {
+    let size = request.size.checked()?;
+    let expected = checked_endpoint(request.host, request.port, request.username)?;
+    let hosts = hosts.inner().clone();
+    start_session(
+        &state,
+        id,
+        size,
+        request.confirmed_fingerprint,
+        on_event,
+        async move {
+            tauri::async_runtime::spawn_blocking(move || {
+                hosts.resolve(
+                    request.host_id,
+                    &expected,
+                    request.auth_method,
+                    request.auth,
+                )
+            })
+            .await
+            .map_err(|_| "无法读取已保存的主机档案。".to_owned())?
+        },
+    )
+}
+
+fn start_session(
+    state: &Sessions,
+    id: Uuid,
+    size: Size,
+    confirmed_fingerprint: Option<String>,
+    on_event: Channel<Event>,
+    resolve: impl std::future::Future<Output = Result<(Endpoint, Auth), String>> + Send + 'static,
+) -> Result<(), String> {
+    let shared = Arc::clone(&state.0);
+    let cancel = CancellationToken::new();
+    let (input_tx, input) = mpsc::channel(8);
+    let (size_tx, size_rx) = watch::channel(size);
+    let (ack_tx, ack) = mpsc::channel(1);
+    {
+        let mut entries = shared.entries.lock().unwrap();
+        if entries.contains_key(&id) || entries.len() >= MAX_SESSIONS {
+            return Err("会话已存在或打开的终端过多。".into());
+        }
+        entries.insert(
+            id,
+            Control {
+                cancel: cancel.clone(),
+                active: None,
+                input: input_tx,
+                input_gate: Arc::new(Semaphore::new(1)),
+                size: size_tx,
+                ack: ack_tx,
+            },
+        );
+    }
+
+    tauri::async_runtime::spawn(async move {
+        let operation = async {
+            let (endpoint, mut auth) = match resolve.await {
+                Ok(connection) => connection,
+                Err(message) => return Some(Event::Error { message }),
+            };
+            let trust = match shared
+                .trust
+                .lock()
+                .unwrap()
+                .prepare(&endpoint, confirmed_fingerprint.as_deref())
+            {
+                Ok(trust) => trust,
+                Err(message) => {
+                    match &mut auth {
+                        Auth::Password(password) => password.zeroize(),
+                        Auth::PrivateKey { key, passphrase } => {
+                            key.zeroize();
+                            passphrase.zeroize();
+                        }
+                    }
+                    return Some(Event::Error { message });
+                }
+            };
+            let receivers = Receivers {
+                input,
+                size: size_rx,
+                ack,
+            };
+            run(&shared, id, endpoint, auth, trust, receivers, &on_event).await
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            event = operation => event,
+        };
+        cancel.cancel();
+        shared.entries.lock().unwrap().remove(&id);
+        if let Some(event) = result {
+            let _ = on_event.send(event);
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn ssh_input(
+    state: State<'_, Sessions>,
+    id: Uuid,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    if bytes.is_empty() || bytes.len() > MAX_INPUT {
+        return Err("单批输入大小无效。".into());
+    }
+    let (_permit, input) = {
+        let sessions = state.0.entries.lock().unwrap();
+        let session = sessions.get(&id).ok_or("会话已结束。")?;
+        let permit = Arc::clone(&session.input_gate)
+            .try_acquire_owned()
+            .map_err(|_| "另一批输入正在发送。")?;
+        (permit, session.input.clone())
+    };
+    time::timeout(IO_TIMEOUT, input.send(bytes))
+        .await
+        .map_err(|_| "终端输入等待超时。")?
+        .map_err(|_| "会话已结束。".into())
+}
+
+#[tauri::command]
+pub(crate) fn ssh_resize(state: State<'_, Sessions>, id: Uuid, size: Size) -> Result<(), String> {
+    let size = size.checked()?;
+    if let Some(session) = state.0.entries.lock().unwrap().get(&id) {
+        session.size.send_if_modified(|current| {
+            if *current == size {
+                return false;
+            }
+            *current = size;
+            true
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn ssh_ack(state: State<'_, Sessions>, id: Uuid, sequence: u32) {
+    if let Some(session) = state.0.entries.lock().unwrap().get(&id) {
+        let _ = session.ack.try_send(sequence);
+    }
+}
+
+#[tauri::command]
+pub(crate) fn ssh_close(state: State<'_, Sessions>, id: Uuid) {
+    if let Some(session) = state.0.entries.lock().unwrap().get(&id) {
+        session.cancel.cancel();
+    }
+}
+
+pub(crate) fn checked_endpoint(
+    host: String,
+    port: u16,
+    username: String,
+) -> Result<Endpoint, String> {
+    let host = host.trim();
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let host = if let Ok(ip) = bare.parse::<IpAddr>() {
+        ip.to_string()
+    } else {
+        let labels = host.strip_suffix('.').unwrap_or(host);
+        if labels.len() > 253
+            || !labels.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-')
+            })
+        {
+            return Err("请输入有效的主机名或 IP 地址。".into());
+        }
+        host.to_ascii_lowercase()
+    };
+    let username = username.trim();
+    if port == 0
+        || username.is_empty()
+        || username.len() > 255
+        || username.chars().any(char::is_control)
+    {
+        return Err("端口或用户名无效。".into());
+    }
+    Ok(Endpoint {
+        host,
+        port,
+        username: username.into(),
+    })
+}
+
+async fn run(
+    shared: &Shared,
+    id: Uuid,
+    endpoint: Endpoint,
+    auth: Auth,
+    trust: ssh::HostTrust,
+    mut rx: Receivers,
+    events: &Channel<Event>,
+) -> Option<Event> {
+    let size = (*rx.size.borrow_and_update()).into();
+    let mut session = match ssh::open(endpoint.clone(), auth, size, trust).await {
+        Ok(session) => session,
+        Err(ssh::Error::UnknownHost { fingerprint }) => {
+            shared
+                .trust
+                .lock()
+                .unwrap()
+                .challenge(&endpoint, fingerprint.clone());
+            return Some(Event::UnknownHost { fingerprint });
+        }
+        Err(error) => return Some(ssh_error(error)),
+    };
+    let live = {
+        let mut entries = shared.entries.lock().unwrap();
+        let entry = entries.get_mut(&id)?;
+        let live = ActiveSession {
+            endpoint,
+            monitor: session.monitor(),
+            stopped: entry.cancel.child_token(),
+        };
+        entry.active = Some(live.clone());
+        live
+    };
+    events.send(Event::Ready).ok()?;
+
+    let writer = session.writer();
+    let mut input = rx.input;
+    let mut size = rx.size;
+    let result = tokio::select! {
+        event = forward_output(&mut session, rx.ack, events) => event,
+        event = async {
+            while let Some(bytes) = input.recv().await {
+                match time::timeout(IO_TIMEOUT, writer.write(&bytes)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => return Some(ssh_error(error)),
+                    Err(_) => return Some(message("远端未及时接收终端输入，会话已关闭。")),
+                }
+            }
+            None
+        } => event,
+        event = async {
+            while size.changed().await.is_ok() {
+                let size = *size.borrow_and_update();
+                match time::timeout(IO_TIMEOUT, writer.resize(size.into())).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => return Some(ssh_error(error)),
+                    Err(_) => return Some(message("远端未及时接收终端尺寸，会话已关闭。")),
+                }
+            }
+            None
+        } => event,
+    };
+    live.stopped.cancel();
+    drop(live);
+    drop(writer);
+    session.close().await;
+    result
+}
+
+async fn forward_output(
+    session: &mut ssh::Session,
+    mut ack: mpsc::Receiver<u32>,
+    events: &Channel<Event>,
+) -> Option<Event> {
+    let mut sequence = 0u32;
+    loop {
+        let mut bytes = match session.next().await {
+            Ok(SessionEvent::Output(bytes)) => bytes,
+            Ok(SessionEvent::Closed(code)) => return Some(Event::Closed { code }),
+            Err(error) => return Some(ssh_error(error)),
+        };
+        let mut pending = None;
+        let until = Instant::now() + BATCH_WINDOW;
+        while bytes.len() < BATCH_TARGET {
+            match time::timeout_at(until, session.next()).await {
+                Ok(Ok(SessionEvent::Output(chunk))) => bytes.extend(chunk),
+                Ok(Ok(SessionEvent::Closed(code))) => {
+                    pending = Some(Event::Closed { code });
+                    break;
+                }
+                Ok(Err(error)) => {
+                    pending = Some(ssh_error(error));
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        sequence = sequence.wrapping_add(1);
+        events.send(Event::Output { sequence, bytes }).ok()?;
+        // xterm acknowledges after parsing, so the WebView never accumulates unbounded writes.
+        if time::timeout(RENDER_TIMEOUT, async {
+            while let Some(received) = ack.recv().await {
+                if received == sequence {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_err()
+        {
+            return Some(message("终端长时间没有处理输出，会话已关闭。"));
+        }
+        if pending.is_some() {
+            return pending;
+        }
+    }
+}
+
+fn ssh_error(error: ssh::Error) -> Event {
+    match error {
+        ssh::Error::HostKeyChanged { expected, actual } => {
+            Event::HostKeyChanged { expected, actual }
+        }
+        other => Event::Error {
+            message: other.to_string(),
+        },
+    }
+}
+
+fn message(text: &str) -> Event {
+    Event::Error {
+        message: text.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoints_are_canonicalized_and_reject_invalid_hosts() {
+        let endpoint = checked_endpoint(" [2001:0db8::1] ".into(), 22, " user ".into()).unwrap();
+        assert_eq!(endpoint.host, "2001:db8::1");
+        assert_eq!(endpoint.username, "user");
+        let endpoint = checked_endpoint("SSH.Example.Com".into(), 22, "user".into()).unwrap();
+        assert_eq!(endpoint.host, "ssh.example.com");
+        for host in [
+            "",
+            "ssh://example.com",
+            "host;command",
+            "example..com",
+            "-example",
+            "[example.com]",
+        ] {
+            assert!(checked_endpoint(host.into(), 22, "user".into()).is_err());
+        }
+        assert!(checked_endpoint("localhost".into(), 0, "user".into()).is_err());
+    }
+}

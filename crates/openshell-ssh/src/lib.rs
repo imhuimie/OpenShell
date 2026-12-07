@@ -1,0 +1,468 @@
+#![forbid(unsafe_code)]
+
+mod monitor;
+
+pub use monitor::MonitorExec;
+
+use std::{collections::VecDeque, fmt, io::ErrorKind, net::Shutdown, sync::Arc, time::Duration};
+
+use russh::{
+    ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect, Preferred, client,
+    keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key},
+};
+use tokio::{
+    net::TcpStream,
+    sync::{Mutex, watch},
+    time::timeout,
+};
+use zeroize::Zeroizing;
+
+const PACKET_SIZE: usize = 32 * 1024;
+const CHANNEL_BUFFER: usize = 8;
+const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+pub enum Auth {
+    Password(String),
+    PrivateKey {
+        key: String,
+        passphrase: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostTrust {
+    Known(String),
+    Confirmed(String),
+    Unknown,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    UnknownHost { fingerprint: String },
+    HostKeyChanged { expected: String, actual: String },
+    InvalidEndpoint,
+    InvalidTerminalSize,
+    Connect(ErrorKind),
+    SetupTimeout,
+    Transport,
+    InvalidPrivateKey,
+    NoModernRsaSignature,
+    AuthenticationRejected,
+    ChannelOpenFailed,
+    PtyRejected,
+    ShellRejected,
+    TooMuchEarlyOutput,
+    OversizedOutput,
+    SessionClosed,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownHost { fingerprint } => write!(f, "Unknown SSH host key: {fingerprint}"),
+            Self::HostKeyChanged { expected, actual } => {
+                write!(
+                    f,
+                    "SSH host key changed: expected {expected}, received {actual}"
+                )
+            }
+            Self::InvalidEndpoint => f.write_str("SSH host, port and username are required"),
+            Self::InvalidTerminalSize => f.write_str("SSH terminal size must be nonzero"),
+            Self::Connect(kind) => write!(f, "Could not open the SSH socket: {kind}"),
+            Self::SetupTimeout => f.write_str("SSH session setup timed out"),
+            Self::Transport => f.write_str("SSH transport failed"),
+            Self::InvalidPrivateKey => {
+                f.write_str("Could not decode the SSH private key or passphrase")
+            }
+            Self::NoModernRsaSignature => {
+                f.write_str("The SSH server does not support an RSA SHA-2 signature")
+            }
+            Self::AuthenticationRejected => f.write_str("SSH authentication was rejected"),
+            Self::ChannelOpenFailed => f.write_str("Could not open the SSH session channel"),
+            Self::PtyRejected => f.write_str("The SSH server rejected the terminal request"),
+            Self::ShellRejected => f.write_str("The SSH server rejected the shell request"),
+            Self::TooMuchEarlyOutput => {
+                f.write_str("The SSH server sent too much output before confirming the terminal")
+            }
+            Self::OversizedOutput => {
+                f.write_str("The SSH server exceeded the advertised channel packet size")
+            }
+            Self::SessionClosed => f.write_str("The SSH session is closed"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<russh::Error> for Error {
+    fn from(_: russh::Error) -> Self {
+        Self::Transport
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionEvent {
+    Output(Vec<u8>),
+    Closed(Option<u32>),
+}
+
+struct HostVerifier(HostTrust);
+
+impl client::Handler for HostVerifier {
+    type Error = Error;
+
+    async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Error> {
+        let actual = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+        match &self.0 {
+            HostTrust::Known(expected) | HostTrust::Confirmed(expected) if *expected == actual => {
+                Ok(true)
+            }
+            HostTrust::Known(expected) | HostTrust::Confirmed(expected) => {
+                Err(Error::HostKeyChanged {
+                    expected: expected.clone(),
+                    actual,
+                })
+            }
+            HostTrust::Unknown => Err(Error::UnknownHost {
+                fingerprint: actual,
+            }),
+        }
+    }
+}
+
+// Russh owns its transport task; shutting down this socket also wakes it during cancellation or backpressure.
+struct SocketGuard(std::net::TcpStream);
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
+pub struct Session {
+    monitor: MonitorExec,
+    read: ChannelReadHalf,
+    write: SessionWriter,
+    fingerprint: String,
+    early_output: VecDeque<Vec<u8>>,
+    exit_status: Option<u32>,
+    closed: watch::Sender<bool>,
+    _socket: SocketGuard,
+}
+
+#[derive(Clone)]
+pub struct SessionWriter {
+    inner: Arc<WriteState>,
+    closed: watch::Receiver<bool>,
+}
+
+struct WriteState {
+    channel: ChannelWriteHalf<client::Msg>,
+    input: Mutex<()>,
+    size: Mutex<TerminalSize>,
+}
+
+enum Credentials {
+    Password(Zeroizing<String>),
+    PrivateKey {
+        key: Zeroizing<String>,
+        passphrase: Option<Zeroizing<String>>,
+    },
+}
+
+pub async fn open(
+    endpoint: Endpoint,
+    auth: Auth,
+    size: TerminalSize,
+    trust: HostTrust,
+) -> Result<Session, Error> {
+    let credentials = match auth {
+        Auth::Password(password) => Credentials::Password(Zeroizing::new(password)),
+        Auth::PrivateKey { key, passphrase } => Credentials::PrivateKey {
+            key: Zeroizing::new(key),
+            passphrase: passphrase.map(Zeroizing::new),
+        },
+    };
+    if endpoint.host.is_empty() || endpoint.port == 0 || endpoint.username.is_empty() {
+        return Err(Error::InvalidEndpoint);
+    }
+    validate_size(size)?;
+    timeout(
+        OPEN_TIMEOUT,
+        open_session(endpoint, credentials, size, trust),
+    )
+    .await
+    .map_err(|_| Error::SetupTimeout)?
+}
+
+async fn open_session(
+    endpoint: Endpoint,
+    credentials: Credentials,
+    size: TerminalSize,
+    trust: HostTrust,
+) -> Result<Session, Error> {
+    let stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+        .await
+        .map_err(|error| Error::Connect(error.kind()))?;
+    stream
+        .set_nodelay(true)
+        .map_err(|error| Error::Connect(error.kind()))?;
+    let socket = stream
+        .into_std()
+        .map_err(|error| Error::Connect(error.kind()))?;
+    let transport = socket
+        .try_clone()
+        .map_err(|error| Error::Connect(error.kind()))?;
+    let socket = SocketGuard(socket);
+    let stream = TcpStream::from_std(transport).map_err(|error| Error::Connect(error.kind()))?;
+    let mut preferred = Preferred::DEFAULT;
+    preferred
+        .key
+        .to_mut()
+        .retain(|key| !matches!(key, Algorithm::Rsa { hash: None }));
+    let config = Arc::new(client::Config {
+        preferred,
+        channel_buffer_size: CHANNEL_BUFFER,
+        window_size: (PACKET_SIZE * CHANNEL_BUFFER) as u32,
+        maximum_packet_size: PACKET_SIZE as u32,
+        keepalive_interval: Some(Duration::from_secs(30)),
+        ..client::Config::default()
+    });
+    let mut client = client::connect_stream(config, stream, HostVerifier(trust.clone())).await?;
+    let fingerprint = match trust {
+        HostTrust::Known(fingerprint) | HostTrust::Confirmed(fingerprint) => fingerprint,
+        HostTrust::Unknown => return Err(Error::Transport),
+    };
+    let authenticated = match credentials {
+        Credentials::Password(mut password) => {
+            client
+                .authenticate_password(endpoint.username, std::mem::take(&mut *password))
+                .await?
+        }
+        Credentials::PrivateKey { key, passphrase } => {
+            let private_key =
+                decode_secret_key(&key, passphrase.as_ref().map(|secret| secret.as_str()))
+                    .map_err(|_| Error::InvalidPrivateKey)?;
+            drop((key, passphrase));
+            let hash = if matches!(private_key.algorithm(), Algorithm::Rsa { .. }) {
+                match client.best_supported_rsa_hash().await? {
+                    Some(Some(hash)) => Some(hash),
+                    Some(None) => return Err(Error::NoModernRsaSignature),
+                    None => Some(HashAlg::Sha512),
+                }
+            } else {
+                None
+            };
+            client
+                .authenticate_publickey(
+                    endpoint.username,
+                    PrivateKeyWithHashAlg::new(Arc::new(private_key), hash),
+                )
+                .await?
+        }
+    };
+    if !authenticated.success() {
+        return Err(Error::AuthenticationRejected);
+    }
+    let channel = client
+        .channel_open_session()
+        .await
+        .map_err(|_| Error::ChannelOpenFailed)?;
+    let (read, channel) = channel.split();
+    let (closed, closed_receiver) = watch::channel(false);
+    let write = SessionWriter {
+        inner: Arc::new(WriteState {
+            channel,
+            input: Mutex::new(()),
+            size: Mutex::new(size),
+        }),
+        closed: closed_receiver.clone(),
+    };
+    let mut session = Session {
+        monitor: MonitorExec::new(client, closed_receiver),
+        read,
+        write,
+        fingerprint,
+        early_output: VecDeque::new(),
+        exit_status: None,
+        closed,
+        _socket: socket,
+    };
+    session
+        .write
+        .inner
+        .channel
+        .request_pty(
+            true,
+            "xterm-256color",
+            size.cols.into(),
+            size.rows.into(),
+            0,
+            0,
+            &[],
+        )
+        .await?;
+    session.confirm_request(Error::PtyRejected).await?;
+    session.write.inner.channel.request_shell(true).await?;
+    session.confirm_request(Error::ShellRejected).await?;
+    Ok(session)
+}
+
+impl Session {
+    async fn confirm_request(&mut self, rejected: Error) -> Result<(), Error> {
+        loop {
+            match self.read.wait().await {
+                Some(ChannelMsg::Success) => return Ok(()),
+                Some(ChannelMsg::Failure) => return Err(rejected),
+                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                    if self.early_output.len() == CHANNEL_BUFFER {
+                        return Err(Error::TooMuchEarlyOutput);
+                    }
+                    self.early_output.push_back(output_bytes(&data)?);
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    self.exit_status = Some(exit_status)
+                }
+                Some(ChannelMsg::Close) | None => return Err(Error::SessionClosed),
+                _ => {}
+            }
+        }
+    }
+
+    pub async fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.write.write(bytes).await
+    }
+
+    pub async fn resize(&mut self, size: TerminalSize) -> Result<(), Error> {
+        self.write.resize(size).await
+    }
+
+    pub fn writer(&self) -> SessionWriter {
+        self.write.clone()
+    }
+
+    pub fn monitor(&self) -> MonitorExec {
+        self.monitor.clone()
+    }
+
+    pub async fn next(&mut self) -> Result<SessionEvent, Error> {
+        if *self.closed.borrow() {
+            return Err(Error::SessionClosed);
+        }
+        if let Some(data) = self.early_output.pop_front() {
+            return Ok(SessionEvent::Output(data));
+        }
+        loop {
+            match self.read.wait().await {
+                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                    return output_bytes(&data).map(SessionEvent::Output);
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    self.exit_status = Some(exit_status)
+                }
+                Some(ChannelMsg::Close) | None => {
+                    self.closed.send_replace(true);
+                    return Ok(SessionEvent::Closed(self.exit_status));
+                }
+                // EOF only closes the remote output direction; exit status and close can still follow.
+                _ => {}
+            }
+        }
+    }
+
+    pub async fn close(self) {
+        let Self {
+            read,
+            write,
+            monitor,
+            closed,
+            _socket,
+            ..
+        } = self;
+        let was_closed = closed.send_replace(true);
+        drop(read);
+        let _ = timeout(CLOSE_TIMEOUT, async {
+            if !was_closed {
+                let _ = write.inner.channel.close().await;
+            }
+            if let Some(client) = monitor.take_client().await {
+                let _ = client.disconnect(Disconnect::ByApplication, "", "").await;
+                let _ = client.await;
+            }
+        })
+        .await;
+    }
+
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+}
+
+impl SessionWriter {
+    pub async fn write(&self, bytes: &[u8]) -> Result<(), Error> {
+        self.while_open(async {
+            let _input = self.inner.input.lock().await;
+            for chunk in bytes.chunks(PACKET_SIZE) {
+                self.inner.channel.data_bytes(chunk.to_vec()).await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn resize(&self, size: TerminalSize) -> Result<(), Error> {
+        validate_size(size)?;
+        self.while_open(async {
+            let mut previous = self.inner.size.lock().await;
+            if *previous != size {
+                self.inner
+                    .channel
+                    .window_change(size.cols.into(), size.rows.into(), 0, 0)
+                    .await?;
+                *previous = size;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn while_open(
+        &self,
+        operation: impl Future<Output = Result<(), Error>>,
+    ) -> Result<(), Error> {
+        let mut closed = self.closed.clone();
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => Err(Error::SessionClosed),
+            result = operation => result,
+        }
+    }
+}
+
+fn validate_size(size: TerminalSize) -> Result<(), Error> {
+    if size.cols == 0 || size.rows == 0 {
+        return Err(Error::InvalidTerminalSize);
+    }
+    Ok(())
+}
+
+fn output_bytes(data: &[u8]) -> Result<Vec<u8>, Error> {
+    if data.len() > PACKET_SIZE {
+        return Err(Error::OversizedOutput);
+    }
+    Ok(data.to_vec())
+}

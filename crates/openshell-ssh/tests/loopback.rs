@@ -1,0 +1,867 @@
+use std::{future::Future, sync::Arc, time::Duration};
+
+use openshell_monitor::{MAX_STDERR_BYTES, MonitorErrorKind, Request, Response};
+use openshell_ssh::{Auth, Endpoint, Error, HostTrust, Session, SessionEvent, TerminalSize, open};
+use russh::{
+    Channel, ChannelId, ChannelWriteHalf, Pty,
+    keys::{Algorithm, HashAlg, PrivateKey, PublicKey},
+    server::{self, ChannelOpenHandle, Msg, VerifiedPublicKey},
+};
+use tokio::{
+    net::TcpListener,
+    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+    task::JoinHandle,
+    time::timeout,
+};
+
+const SIZE: TerminalSize = TerminalSize { cols: 84, rows: 26 };
+const OUTPUT_SIZE: usize = 2 * 1024 * 1024;
+const PASSWORD: &str = "loopback fixture password";
+const PASSPHRASE: &str = "loopback fixture passphrase";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Event {
+    Auth(usize),
+    Pty(usize, String, u32, u32, u32, u32),
+    Shell(usize),
+    Resize(usize, u32, u32, u32, u32),
+    OutputStarted(usize),
+    OutputFinished(usize),
+    InputFinished(usize),
+    MonitorOpening,
+    MonitorRequested,
+    MonitorClosed,
+    Disconnected(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shell {
+    Echo,
+    RejectPty,
+    DenyStart,
+    Flood,
+    Duplex,
+    Monitor(Probe),
+    #[cfg(target_os = "linux")]
+    KernelPty,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Overview,
+    OversizedStderr,
+    Pending,
+    DelayedOpen,
+    Reject,
+}
+
+#[cfg(target_os = "linux")]
+struct KernelPty {
+    _master: std::os::fd::OwnedFd,
+    slave: std::fs::File,
+}
+
+#[cfg(target_os = "linux")]
+impl KernelPty {
+    fn new() -> Self {
+        use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
+
+        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+        let master = openpt(flags).unwrap();
+        unlockpt(&master).unwrap();
+        let slave = ioctl_tiocgptpeer(&master, flags).unwrap().into();
+        Self {
+            _master: master,
+            slave,
+        }
+    }
+
+    fn resize(&self, cols: u32, rows: u32, width: u32, height: u32) {
+        use rustix::termios::{Winsize, tcsetwinsize};
+
+        tcsetwinsize(
+            &self.slave,
+            Winsize {
+                ws_row: rows.try_into().unwrap(),
+                ws_col: cols.try_into().unwrap(),
+                ws_xpixel: width.try_into().unwrap(),
+                ws_ypixel: height.try_into().unwrap(),
+            },
+        )
+        .unwrap();
+    }
+
+    fn stty_size(&self) -> Vec<u8> {
+        let output = std::process::Command::new("stty")
+            .arg("size")
+            .stdin(self.slave.try_clone().unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        output.stdout
+    }
+}
+
+struct Handler {
+    id: usize,
+    events: UnboundedSender<Event>,
+    shell: Shell,
+    user_key: Option<PublicKey>,
+    channel: Option<ChannelWriteHalf<Msg>>,
+    monitor_channel: Option<ChannelId>,
+    open_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    input_bytes: usize,
+    #[cfg(target_os = "linux")]
+    pty: Option<KernelPty>,
+}
+
+impl Drop for Handler {
+    fn drop(&mut self) {
+        let _ = self.events.send(Event::Disconnected(self.id));
+    }
+}
+
+impl server::Handler for Handler {
+    type Error = russh::Error;
+
+    async fn auth_password(
+        &mut self,
+        user: &str,
+        password: &str,
+    ) -> Result<server::Auth, Self::Error> {
+        self.events.send(Event::Auth(self.id)).unwrap();
+        if user == "test" && password == PASSWORD {
+            Ok(server::Auth::Accept)
+        } else {
+            Ok(server::Auth::reject())
+        }
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: VerifiedPublicKey<'_>,
+    ) -> Result<server::Auth, Self::Error> {
+        self.events.send(Event::Auth(self.id)).unwrap();
+        if user == "test" && self.user_key.as_ref() == Some(key.public_key) {
+            Ok(server::Auth::Accept)
+        } else {
+            Ok(server::Auth::reject())
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        let (_, write) = channel.split();
+        if self.channel.is_some()
+            && let Shell::Monitor(probe) = self.shell
+        {
+            self.monitor_channel = Some(write.id());
+            self.events.send(Event::MonitorOpening).unwrap();
+            if probe == Probe::DelayedOpen
+                && let Some(gate) = self.open_gate.take()
+            {
+                tokio::spawn(async move {
+                    if gate.await.is_ok() {
+                        reply.accept().await;
+                    }
+                });
+                return Ok(());
+            }
+        } else {
+            self.channel = Some(write);
+        }
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        let Shell::Monitor(probe) = self.shell else {
+            return session.channel_failure(channel);
+        };
+        assert_eq!(Some(channel), self.monitor_channel);
+        assert_ne!(
+            Some(channel),
+            self.channel.as_ref().map(ChannelWriteHalf::id)
+        );
+        assert_eq!(data, Request::Overview.command().unwrap().as_bytes());
+        self.events.send(Event::MonitorRequested).unwrap();
+        if probe == Probe::Reject {
+            return session.channel_failure(channel);
+        }
+        session.channel_success(channel)?;
+        match probe {
+            Probe::Overview => {
+                session.data(channel, b"1700000000\n100.00 0.00\n0.05 0.06 0.07 1/1 1\nMemTotal: 100 kB\nMemAvailable: 50 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\ncpu 1 2 3 4 5 6 7 8\ncpu0 1 2 3 4 5 6 7 8\n".as_slice())?;
+                session.extended_data(channel, 1, b"\nopenshell-monitor-status:0\n".as_slice())?;
+                session.eof(channel)?;
+                session.exit_status_request(channel, 0)?;
+                session.close(channel)
+            }
+            Probe::OversizedStderr => {
+                session.extended_data(channel, 1, vec![b'x'; MAX_STDERR_BYTES + 1])
+            }
+            Probe::Pending => Ok(()),
+            Probe::DelayedOpen | Probe::Reject => unreachable!(),
+        }
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        if Some(channel) == self.monitor_channel {
+            self.events.send(Event::MonitorClosed).unwrap();
+        }
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        term: &str,
+        cols: u32,
+        rows: u32,
+        width: u32,
+        height: u32,
+        _: &[(Pty, u32)],
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        self.events
+            .send(Event::Pty(self.id, term.into(), cols, rows, width, height))
+            .unwrap();
+        if self.shell == Shell::RejectPty {
+            session.channel_failure(channel)
+        } else {
+            #[cfg(target_os = "linux")]
+            if self.shell == Shell::KernelPty {
+                let pty = KernelPty::new();
+                pty.resize(cols, rows, width, height);
+                self.pty = Some(pty);
+            }
+            session.channel_success(channel)
+        }
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        self.events.send(Event::Shell(self.id)).unwrap();
+        match self.shell {
+            Shell::DenyStart => session.channel_failure(channel),
+            Shell::Flood | Shell::Duplex => {
+                session.channel_success(channel)?;
+                let close_after_output = self.shell == Shell::Flood;
+                let write = self.channel.take().unwrap();
+                let events = self.events.clone();
+                let id = self.id;
+                tokio::spawn(async move {
+                    let _ = events.send(Event::OutputStarted(id));
+                    let data = (0..OUTPUT_SIZE)
+                        .map(|index| index as u8)
+                        .collect::<Vec<_>>();
+                    if write.data_bytes(data).await.is_ok() {
+                        let _ = events.send(Event::OutputFinished(id));
+                        if close_after_output {
+                            let _ = write.exit_status(0).await;
+                            let _ = write.close().await;
+                        }
+                    }
+                });
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            Shell::KernelPty => session.channel_success(channel),
+            _ => {
+                session.data(channel, b"ready".as_slice())?;
+                session.channel_success(channel)
+            }
+        }
+    }
+
+    async fn window_change_request(
+        &mut self,
+        _: ChannelId,
+        cols: u32,
+        rows: u32,
+        width: u32,
+        height: u32,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        self.events
+            .send(Event::Resize(self.id, cols, rows, width, height))
+            .unwrap();
+        #[cfg(target_os = "linux")]
+        if let Some(pty) = &self.pty {
+            pty.resize(cols, rows, width, height);
+        }
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        #[cfg(target_os = "linux")]
+        if let Some(pty) = &self.pty {
+            assert_eq!(data, b"stty size\n");
+            return session.data(channel, pty.stty_size());
+        }
+        if self.shell == Shell::Duplex {
+            assert!(data.iter().all(|byte| *byte == b'x'));
+            self.input_bytes += data.len();
+            if self.input_bytes == OUTPUT_SIZE {
+                self.events.send(Event::InputFinished(self.id)).unwrap();
+            }
+            return Ok(());
+        }
+        if data == b"eof" {
+            session.eof(channel)?;
+            session.exit_status_request(channel, 23)
+        } else if data == b"close" {
+            session.close(channel)
+        } else {
+            session.data(channel, data.to_vec())?;
+            session.extended_data(channel, 1, b"!".as_slice())
+        }
+    }
+}
+
+struct Server {
+    endpoint: Endpoint,
+    fingerprint: String,
+    events: UnboundedReceiver<Event>,
+    task: JoinHandle<()>,
+    open_gate: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Server {
+    async fn start(shell: Shell, user_key: Option<PublicKey>) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = Endpoint {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            username: "test".into(),
+        };
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+        let config = Arc::new(server::Config {
+            keys: vec![key],
+            window_size: 128 * 1024,
+            auth_rejection_time: Duration::ZERO,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let (sender, events) = mpsc::unbounded_channel();
+        let (open_gate, gate) = tokio::sync::oneshot::channel();
+        let mut gate = Some(gate);
+        let task = tokio::spawn(async move {
+            for id in 0..=usize::MAX {
+                let (stream, _) = listener.accept().await.unwrap();
+                let config = config.clone();
+                let handler = Handler {
+                    id,
+                    events: sender.clone(),
+                    shell,
+                    user_key: user_key.clone(),
+                    channel: None,
+                    monitor_channel: None,
+                    open_gate: gate.take(),
+                    input_bytes: 0,
+                    #[cfg(target_os = "linux")]
+                    pty: None,
+                };
+                tokio::spawn(async move {
+                    if let Ok(running) = server::run_stream(config, stream, handler).await {
+                        let _ = running.await;
+                    }
+                });
+            }
+        });
+        Self {
+            endpoint,
+            fingerprint,
+            events,
+            task,
+            open_gate: Some(open_gate),
+        }
+    }
+
+    async fn connect(&self, auth: Auth, trust: HostTrust) -> Result<Session, Error> {
+        within(open(self.endpoint.clone(), auth, SIZE, trust)).await
+    }
+
+    async fn known(&self) -> Session {
+        self.connect(password(), HostTrust::Known(self.fingerprint.clone()))
+            .await
+            .unwrap()
+    }
+
+    async fn event(&mut self, event: Event) {
+        assert_eq!(within(self.events.recv()).await, Some(event));
+    }
+
+    async fn initialized(&mut self, id: usize) {
+        self.event(Event::Auth(id)).await;
+        self.event(Event::Pty(id, "xterm-256color".into(), 84, 26, 0, 0))
+            .await;
+        self.event(Event::Shell(id)).await;
+    }
+}
+
+async fn within<F: Future>(future: F) -> F::Output {
+    timeout(Duration::from_secs(10), future)
+        .await
+        .expect("loopback operation timed out")
+}
+
+fn password() -> Auth {
+    Auth::Password(PASSWORD.into())
+}
+
+async fn next(session: &mut Session) -> SessionEvent {
+    within(session.next()).await.unwrap()
+}
+
+async fn output(session: &mut Session, expected: &[u8]) {
+    let mut bytes = Vec::new();
+    while bytes.len() < expected.len() {
+        let SessionEvent::Output(chunk) = next(session).await else {
+            panic!("unexpected end of output")
+        };
+        assert!(chunk.len() <= 32 * 1024);
+        bytes.extend(chunk);
+    }
+    assert_eq!(bytes, expected);
+}
+
+#[tokio::test]
+async fn host_key_is_checked_before_authentication() {
+    let mut server = Server::start(Shell::Echo, None).await;
+    let fingerprint = server.fingerprint.clone();
+
+    let err = server.connect(password(), HostTrust::Unknown).await.err();
+    assert_eq!(
+        err,
+        Some(Error::UnknownHost {
+            fingerprint: fingerprint.clone()
+        })
+    );
+    server.event(Event::Disconnected(0)).await;
+
+    let err = server
+        .connect(password(), HostTrust::Known("old fingerprint".into()))
+        .await
+        .err();
+    assert_eq!(
+        err,
+        Some(Error::HostKeyChanged {
+            expected: "old fingerprint".into(),
+            actual: fingerprint.clone()
+        })
+    );
+    server.event(Event::Disconnected(1)).await;
+
+    let err = server
+        .connect(
+            Auth::PrivateKey {
+                key: "not a private key".into(),
+                passphrase: None,
+            },
+            HostTrust::Confirmed("different fingerprint".into()),
+        )
+        .await
+        .err();
+    assert_eq!(
+        err,
+        Some(Error::HostKeyChanged {
+            expected: "different fingerprint".into(),
+            actual: fingerprint.clone()
+        })
+    );
+    server.event(Event::Disconnected(2)).await;
+
+    let session = server
+        .connect(password(), HostTrust::Confirmed(fingerprint.clone()))
+        .await
+        .unwrap();
+    assert_eq!(session.fingerprint(), fingerprint);
+    server.initialized(3).await;
+    within(session.close()).await;
+    server.event(Event::Disconnected(3)).await;
+}
+
+#[tokio::test]
+async fn opens_encrypted_private_key_only_after_validating_host() {
+    let user_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let mut server = Server::start(Shell::Echo, Some(user_key.public_key().clone())).await;
+    let encoded = user_key
+        .encrypt(&mut rand::rng(), PASSPHRASE)
+        .unwrap()
+        .to_openssh(Default::default())
+        .unwrap();
+    let trust = HostTrust::Known(server.fingerprint.clone());
+    let err = server
+        .connect(
+            Auth::PrivateKey {
+                key: encoded.to_string(),
+                passphrase: Some("wrong passphrase".into()),
+            },
+            trust.clone(),
+        )
+        .await
+        .err();
+    assert_eq!(err, Some(Error::InvalidPrivateKey));
+    server.event(Event::Disconnected(0)).await;
+
+    let mut session = server
+        .connect(
+            Auth::PrivateKey {
+                key: encoded.to_string(),
+                passphrase: Some(PASSPHRASE.into()),
+            },
+            trust,
+        )
+        .await
+        .unwrap();
+    server.initialized(1).await;
+    output(&mut session, b"ready").await;
+    within(session.close()).await;
+}
+
+#[tokio::test]
+async fn server_must_confirm_both_requests() {
+    for (shell, error) in [
+        (Shell::RejectPty, Error::PtyRejected),
+        (Shell::DenyStart, Error::ShellRejected),
+    ] {
+        let mut server = Server::start(shell, None).await;
+        let err = server
+            .connect(password(), HostTrust::Known(server.fingerprint.clone()))
+            .await
+            .err();
+        assert_eq!(err, Some(error));
+        server.event(Event::Auth(0)).await;
+        server
+            .event(Event::Pty(0, "xterm-256color".into(), 84, 26, 0, 0))
+            .await;
+        if shell == Shell::DenyStart {
+            server.event(Event::Shell(0)).await;
+        }
+        server.event(Event::Disconnected(0)).await;
+    }
+}
+
+#[tokio::test]
+async fn pty_resize_and_raw_bytes_round_trip_without_mixing_sessions() {
+    let mut server = Server::start(Shell::Echo, None).await;
+    let mut first = server.known().await;
+    server.initialized(0).await;
+    let mut other = server.known().await;
+    server.initialized(1).await;
+    output(&mut first, b"ready").await;
+    output(&mut other, b"ready").await;
+
+    within(first.resize(SIZE)).await.unwrap();
+    let writer = first.writer();
+    let resized = TerminalSize {
+        cols: 109,
+        rows: 45,
+    };
+    within(writer.resize(resized)).await.unwrap();
+    server.event(Event::Resize(0, 109, 45, 0, 0)).await;
+    let write = writer.write(b"\x1b[31m\xe4\xb8\xad\x00\xff");
+    within(async { tokio::join!(write, output(&mut first, b"\x1b[31m\xe4\xb8\xad\x00\xff!")) })
+        .await
+        .0
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(30), other.next())
+            .await
+            .is_err()
+    );
+
+    within(first.write(b"eof")).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(50), first.next())
+            .await
+            .is_err()
+    );
+    within(writer.write(b"close")).await.unwrap();
+    assert_eq!(next(&mut first).await, SessionEvent::Closed(Some(23)));
+    assert_eq!(
+        within(writer.write(b"late")).await,
+        Err(Error::SessionClosed)
+    );
+    within(first.close()).await;
+    server.event(Event::Disconnected(0)).await;
+
+    within(other.write(b"other")).await.unwrap();
+    output(&mut other, b"other!").await;
+    within(other.close()).await;
+    server.event(Event::Disconnected(1)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stty_reports_initial_and_resized_kernel_pty_dimensions() {
+    let mut server = Server::start(Shell::KernelPty, None).await;
+    let mut session = server.known().await;
+    server.initialized(0).await;
+    within(session.write(b"stty size\n")).await.unwrap();
+    output(&mut session, b"26 84\n").await;
+
+    within(session.resize(TerminalSize {
+        cols: 111,
+        rows: 37,
+    }))
+    .await
+    .unwrap();
+    server.event(Event::Resize(0, 111, 37, 0, 0)).await;
+    within(session.write(b"stty size\n")).await.unwrap();
+    output(&mut session, b"37 111\n").await;
+    within(session.close()).await;
+}
+
+#[tokio::test]
+async fn paused_reader_backpressures_server_and_all_bytes_arrive_in_order() {
+    let mut server = Server::start(Shell::Flood, None).await;
+    let mut session = server.known().await;
+    server.initialized(0).await;
+    server.event(Event::OutputStarted(0)).await;
+    assert!(
+        timeout(Duration::from_millis(50), server.events.recv())
+            .await
+            .is_err()
+    );
+
+    let expected = (0..OUTPUT_SIZE)
+        .map(|index| index as u8)
+        .collect::<Vec<_>>();
+    output(&mut session, &expected).await;
+    assert_eq!(next(&mut session).await, SessionEvent::Closed(Some(0)));
+    server.event(Event::OutputFinished(0)).await;
+    within(session.close()).await;
+}
+
+#[tokio::test]
+async fn independent_writer_and_reader_make_progress_with_full_windows() {
+    let mut server = Server::start(Shell::Duplex, None).await;
+    let mut session = server.known().await;
+    server.initialized(0).await;
+    server.event(Event::OutputStarted(0)).await;
+
+    let writer = session.writer();
+    let input = vec![b'x'; OUTPUT_SIZE];
+    let expected = (0..OUTPUT_SIZE)
+        .map(|index| index as u8)
+        .collect::<Vec<_>>();
+    let mut write = std::pin::pin!(writer.write(&input));
+    assert!(
+        timeout(Duration::from_millis(50), &mut write)
+            .await
+            .is_err()
+    );
+    let (written, ()) =
+        within(async { tokio::join!(write, output(&mut session, &expected)) }).await;
+    written.unwrap();
+
+    let first = within(server.events.recv()).await.unwrap();
+    let second = within(server.events.recv()).await.unwrap();
+    assert!(matches!(
+        (first, second),
+        (Event::InputFinished(0), Event::OutputFinished(0))
+            | (Event::OutputFinished(0), Event::InputFinished(0))
+    ));
+    within(session.close()).await;
+}
+
+#[tokio::test]
+async fn monitor_collects_typed_output_on_separate_channel() {
+    let mut server = Server::start(Shell::Monitor(Probe::Overview), None).await;
+    let mut session = server.known().await;
+    server.initialized(0).await;
+    output(&mut session, b"ready").await;
+    let monitor = session.monitor();
+    let response = within(monitor.collect(Request::Overview, std::future::pending()))
+        .await
+        .unwrap();
+    assert!(matches!(response, Response::Overview(_)));
+    server.event(Event::MonitorOpening).await;
+    server.event(Event::MonitorRequested).await;
+    within(session.write(b"interactive")).await.unwrap();
+    output(&mut session, b"interactive!").await;
+    within(session.close()).await;
+}
+
+#[tokio::test]
+async fn monitor_rejects_excess_output_and_server_refusal() {
+    for (probe, kind) in [
+        (Probe::OversizedStderr, MonitorErrorKind::OutputLimit),
+        (Probe::Reject, MonitorErrorKind::RemoteRejected),
+    ] {
+        let mut server = Server::start(Shell::Monitor(probe), None).await;
+        let mut session = server.known().await;
+        server.initialized(0).await;
+        output(&mut session, b"ready").await;
+        let monitor = session.monitor();
+        let error = within(monitor.collect(Request::Overview, std::future::pending()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, kind);
+        server.event(Event::MonitorOpening).await;
+        server.event(Event::MonitorRequested).await;
+        server.event(Event::MonitorClosed).await;
+        within(session.write(b"healthy")).await.unwrap();
+        output(&mut session, b"healthy!").await;
+        within(session.close()).await;
+    }
+}
+
+#[tokio::test]
+async fn pre_cancelled_monitor_does_not_open_a_channel() {
+    let mut server = Server::start(Shell::Monitor(Probe::Pending), None).await;
+    let mut session = server.known().await;
+    server.initialized(0).await;
+    output(&mut session, b"ready").await;
+    let error = within(
+        session
+            .monitor()
+            .collect(Request::Overview, std::future::ready(())),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind, MonitorErrorKind::Cancelled);
+    within(session.write(b"healthy")).await.unwrap();
+    output(&mut session, b"healthy!").await;
+    assert!(matches!(
+        server.events.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    within(session.close()).await;
+}
+
+#[tokio::test]
+async fn cancelling_unconfirmed_monitor_open_closes_it_without_running_command() {
+    let mut server = Server::start(Shell::Monitor(Probe::DelayedOpen), None).await;
+    let mut session = server.known().await;
+    server.initialized(0).await;
+    output(&mut session, b"ready").await;
+    let monitor = session.monitor();
+    let (cancel, token) = tokio::sync::oneshot::channel();
+    let collect = tokio::spawn({
+        let monitor = monitor.clone();
+        async move {
+            monitor
+                .collect(Request::Overview, async {
+                    let _ = token.await;
+                })
+                .await
+        }
+    });
+    server.event(Event::MonitorOpening).await;
+    cancel.send(()).unwrap();
+    assert_eq!(
+        within(collect).await.unwrap().unwrap_err().kind,
+        MonitorErrorKind::Cancelled
+    );
+    let busy = within(monitor.collect(Request::Overview, std::future::pending()))
+        .await
+        .unwrap_err();
+    assert_eq!(busy.kind, MonitorErrorKind::Busy);
+    server.open_gate.take().unwrap().send(()).unwrap();
+    server.event(Event::MonitorClosed).await;
+    within(session.write(b"healthy")).await.unwrap();
+    output(&mut session, b"healthy!").await;
+    within(session.close()).await;
+}
+
+#[tokio::test]
+async fn monitor_timeout_closes_only_the_exec_channel() {
+    let mut server = Server::start(Shell::Monitor(Probe::Pending), None).await;
+    let mut session = server.known().await;
+    server.initialized(0).await;
+    output(&mut session, b"ready").await;
+    let monitor = session.monitor();
+    let error = within(monitor.collect(Request::Overview, std::future::pending()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, MonitorErrorKind::Timeout);
+    server.event(Event::MonitorOpening).await;
+    server.event(Event::MonitorRequested).await;
+    server.event(Event::MonitorClosed).await;
+    within(session.write(b"healthy")).await.unwrap();
+    output(&mut session, b"healthy!").await;
+    within(session.close()).await;
+}
+
+#[tokio::test]
+async fn closing_terminal_disconnects_active_monitor() {
+    let mut server = Server::start(Shell::Monitor(Probe::Pending), None).await;
+    let session = server.known().await;
+    server.initialized(0).await;
+    let monitor = session.monitor();
+    let collect = tokio::spawn({
+        let monitor = monitor.clone();
+        async move {
+            monitor
+                .collect(Request::Overview, std::future::pending())
+                .await
+        }
+    });
+    server.event(Event::MonitorOpening).await;
+    server.event(Event::MonitorRequested).await;
+    within(session.close()).await;
+    assert_eq!(
+        within(collect).await.unwrap().unwrap_err().kind,
+        MonitorErrorKind::Disconnected
+    );
+    assert_eq!(
+        within(monitor.collect(Request::Overview, std::future::pending()))
+            .await
+            .unwrap_err()
+            .kind,
+        MonitorErrorKind::Disconnected
+    );
+}
+
+#[tokio::test]
+async fn closes_while_reader_is_backpressured() {
+    let mut server = Server::start(Shell::Flood, None).await;
+    let session = server.known().await;
+    server.initialized(0).await;
+    server.event(Event::OutputStarted(0)).await;
+    assert!(
+        timeout(Duration::from_millis(50), server.events.recv())
+            .await
+            .is_err()
+    );
+
+    let writer = session.writer();
+    within(session.close()).await;
+    assert_eq!(
+        within(writer.write(b"late")).await,
+        Err(Error::SessionClosed)
+    );
+    while within(server.events.recv()).await != Some(Event::Disconnected(0)) {}
+}

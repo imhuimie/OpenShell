@@ -1,0 +1,19 @@
+{
+  "identifier": "main",
+  "description": "SSH, profiles, and read-only diagnostics for the local openshell window",
+  "windows": ["main"],
+  "permissions": [
+    "allow-ssh-connect",
+    "allow-ssh-connect-saved",
+    "allow-hosts-list",
+    "allow-hosts-save",
+    "allow-hosts-delete",
+    "allow-ssh-input",
+    "allow-ssh-resize",
+    "allow-ssh-ack",
+    "allow-ssh-close",
+    "allow-monitor-collect",
+    "allow-monitor-cancel",
+    "allow-diagnostic-run"
+  ]
+}

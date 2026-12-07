@@ -1,0 +1,985 @@
+use crate::bridge::checked_endpoint;
+#[cfg(target_os = "macos")]
+use keyring::macos::MacCredential as NativeCredential;
+#[cfg(target_os = "linux")]
+use keyring::secret_service::SsCredential as NativeCredential;
+#[cfg(target_os = "windows")]
+use keyring::windows::WinCredential as NativeCredential;
+use openshell_ssh::{Auth, Endpoint};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, BufReader},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tauri::State;
+use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+const SERVICE: &str = "app.openshell.desktop";
+const MAX_PASSWORD: usize = 16 * 1024;
+const MAX_KEY: usize = 128 * 1024;
+const MISSING_CREDENTIAL: &str = "系统凭据库中找不到已保存的凭据，请重新保存或清除引用。";
+const UNAVAILABLE_CREDENTIAL: &str = "系统凭据库不可用或已锁定，请解锁后重试。";
+const INVALID_CREDENTIAL: &str = "系统凭据与主机档案不匹配或已损坏，请重新保存或清除引用。";
+const INVALID_FILE: &str = "主机档案已损坏，未尝试更新或连接。";
+const NO_HOST: &str = "找不到指定的主机档案。";
+const CHANGED_HOST: &str = "主机档案的地址或认证方式已变更，请刷新后重新连接。";
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum AuthMethod {
+    Password,
+    PrivateKey,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) enum HostCredential {
+    Password {
+        password: String,
+    },
+    PrivateKey {
+        key: String,
+        passphrase: Option<String>,
+    },
+}
+
+impl HostCredential {
+    fn validate(&self) -> Result<AuthMethod, String> {
+        match self {
+            Self::Password { password }
+                if !password.is_empty() && password.len() <= MAX_PASSWORD =>
+            {
+                Ok(AuthMethod::Password)
+            }
+            Self::PrivateKey { key, passphrase }
+                if !key.is_empty()
+                    && key.len() <= MAX_KEY
+                    && passphrase.as_ref().is_none_or(|s| s.len() <= MAX_PASSWORD) =>
+            {
+                Ok(AuthMethod::PrivateKey)
+            }
+            _ => Err("凭据为空或超过大小限制。".into()),
+        }
+    }
+
+    pub(crate) fn into_auth(mut self) -> Result<Auth, String> {
+        self.validate()?;
+        Ok(match &mut self {
+            Self::Password { password } => Auth::Password(std::mem::take(password)),
+            Self::PrivateKey { key, passphrase } => Auth::PrivateKey {
+                key: std::mem::take(key),
+                passphrase: passphrase.take(),
+            },
+        })
+    }
+}
+
+impl Drop for HostCredential {
+    fn drop(&mut self) {
+        match self {
+            Self::Password { password } => password.zeroize(),
+            Self::PrivateKey { key, passphrase } => {
+                key.zeroize();
+                passphrase.zeroize();
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+enum CredentialUpdate {
+    Keep,
+    Clear,
+    Replace { secret: HostCredential },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SaveHostRequest {
+    id: Option<Uuid>,
+    name: String,
+    host: String,
+    port: u16,
+    username: String,
+    auth_method: AuthMethod,
+    credential: CredentialUpdate,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostProfile {
+    id: Uuid,
+    name: String,
+    host: String,
+    port: u16,
+    username: String,
+    auth_method: AuthMethod,
+    has_stored_credential: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedHost {
+    profile: HostProfile,
+    cleanup_pending: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeletedHost {
+    cleanup_pending: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostRecord {
+    name: String,
+    host: String,
+    port: u16,
+    username: String,
+    auth_method: AuthMethod,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential_ref: Option<Uuid>,
+}
+
+impl HostRecord {
+    fn profile(&self, id: Uuid) -> HostProfile {
+        HostProfile {
+            id,
+            name: self.name.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            auth_method: self.auth_method,
+            has_stored_credential: self.credential_ref.is_some(),
+        }
+    }
+
+    fn slot(&self, host_id: Uuid) -> Option<CredentialSlot> {
+        self.credential_ref.map(|generation| CredentialSlot {
+            host_id,
+            generation,
+        })
+    }
+
+    fn same_identity(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.port == other.port
+            && self.username == other.username
+            && self.auth_method == other.auth_method
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CredentialSlot {
+    host_id: Uuid,
+    generation: Uuid,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostFile {
+    hosts: BTreeMap<Uuid, HostRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cleanup: Vec<CredentialSlot>,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+struct SecretBinding {
+    slot: CredentialSlot,
+    host: String,
+    port: u16,
+    username: String,
+}
+
+impl SecretBinding {
+    fn new(slot: CredentialSlot, endpoint: &Endpoint) -> Self {
+        Self {
+            slot,
+            host: endpoint.host.clone(),
+            port: endpoint.port,
+            username: endpoint.username.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum SecretToStore<'a> {
+    Password {
+        password: &'a str,
+    },
+    PrivateKey {
+        key: &'a str,
+        passphrase: Option<&'a str>,
+    },
+}
+
+#[derive(Serialize)]
+struct SecretWrite<'a> {
+    binding: SecretBinding,
+    secret: SecretToStore<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretRead {
+    binding: SecretBinding,
+    secret: HostCredential,
+}
+
+enum StoreError {
+    Missing,
+    Unavailable,
+    TooLarge(u32),
+}
+
+impl StoreError {
+    fn message(self) -> String {
+        match self {
+            Self::Missing => MISSING_CREDENTIAL.into(),
+            Self::Unavailable => UNAVAILABLE_CREDENTIAL.into(),
+            Self::TooLarge(limit) => {
+                format!("凭据超过系统凭据库的大小限制（{limit} 字节），未保存。")
+            }
+        }
+    }
+}
+
+impl From<keyring::Error> for StoreError {
+    fn from(error: keyring::Error) -> Self {
+        match error {
+            keyring::Error::NoEntry => Self::Missing,
+            keyring::Error::TooLong(_, limit) => Self::TooLarge(limit),
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+trait CredentialStore: Send + Sync {
+    fn put(&self, slot: CredentialSlot, secret: &[u8]) -> Result<(), StoreError>;
+    fn get(&self, slot: CredentialSlot) -> Result<Zeroizing<Vec<u8>>, StoreError>;
+    fn delete(&self, slot: CredentialSlot) -> Result<(), StoreError>;
+}
+
+struct SystemStore;
+
+impl SystemStore {
+    fn entry(slot: CredentialSlot) -> Result<keyring::Entry, StoreError> {
+        let account = format!("{}:{}", slot.host_id, slot.generation);
+        let native = NativeCredential::new_with_target(None, SERVICE, &account)?;
+        Ok(keyring::Entry::new_with_credential(Box::new(native)))
+    }
+}
+
+impl CredentialStore for SystemStore {
+    fn put(&self, slot: CredentialSlot, secret: &[u8]) -> Result<(), StoreError> {
+        Ok(Self::entry(slot)?.set_secret(secret)?)
+    }
+
+    fn get(&self, slot: CredentialSlot) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+        Ok(Zeroizing::new(Self::entry(slot)?.get_secret()?))
+    }
+
+    fn delete(&self, slot: CredentialSlot) -> Result<(), StoreError> {
+        Ok(Self::entry(slot)?.delete_credential()?)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct HostStore(Arc<HostStoreInner>);
+
+struct HostStoreInner {
+    path: PathBuf,
+    credentials: Box<dyn CredentialStore>,
+}
+
+impl HostStore {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self::with_backend(path, Box::new(SystemStore))
+    }
+
+    fn with_backend(path: PathBuf, credentials: Box<dyn CredentialStore>) -> Self {
+        Self(Arc::new(HostStoreInner { path, credentials }))
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        id: Uuid,
+        expected: &Endpoint,
+        expected_method: AuthMethod,
+        supplied: Option<HostCredential>,
+    ) -> Result<(Endpoint, Auth), String> {
+        self.run(|store, file| {
+            let host = file.hosts.get(&id).ok_or(NO_HOST)?;
+            let endpoint = checked_endpoint(host.host.clone(), host.port, host.username.clone())?;
+            if &endpoint != expected || host.auth_method != expected_method {
+                return Err(CHANGED_HOST.into());
+            }
+            let secret = if let Some(slot) = host.slot(id) {
+                if supplied.is_some() {
+                    return Err("此主机使用已保存的凭据，无法用临时凭据替代。".into());
+                }
+                let bytes = store.credentials.get(slot).map_err(StoreError::message)?;
+                let stored: SecretRead =
+                    serde_json::from_slice(&bytes).map_err(|_| INVALID_CREDENTIAL.to_owned())?;
+                if stored.binding != SecretBinding::new(slot, &endpoint)
+                    || stored.secret.validate().ok() != Some(host.auth_method)
+                {
+                    return Err(INVALID_CREDENTIAL.into());
+                }
+                stored.secret
+            } else {
+                let secret = supplied.ok_or("此主机没有已保存的凭据，请为本次连接输入凭据。")?;
+                if secret.validate()? != host.auth_method {
+                    return Err("凭据类型与主机的认证方式不匹配。".into());
+                }
+                secret
+            };
+            Ok((endpoint, secret.into_auth()?))
+        })
+    }
+
+    fn list(&self) -> Result<Vec<HostProfile>, String> {
+        self.run(|_, file| {
+            Ok(file
+                .hosts
+                .iter()
+                .map(|(&id, host)| host.profile(id))
+                .collect())
+        })
+    }
+
+    fn save(&self, request: SaveHostRequest) -> Result<SavedHost, String> {
+        let endpoint = checked_endpoint(request.host, request.port, request.username)?;
+        let name = request.name.trim();
+        if name.is_empty() || name.len() > 255 || name.chars().any(char::is_control) {
+            return Err("主机档案名称无效。".into());
+        }
+        self.run(|store, mut file| {
+            let (id, old) = match request.id {
+                Some(id) => (id, Some(file.hosts.get(&id).ok_or(NO_HOST)?)),
+                None => (Uuid::new_v4(), None),
+            };
+            let old_slot = old.and_then(|host| host.slot(id));
+            let mut host = HostRecord {
+                name: name.into(),
+                host: endpoint.host.clone(),
+                port: endpoint.port,
+                username: endpoint.username.clone(),
+                auth_method: request.auth_method,
+                credential_ref: None,
+            };
+            let staged = match request.credential {
+                CredentialUpdate::Keep => {
+                    if let Some(slot) = old_slot {
+                        if !old.is_some_and(|old| host.same_identity(old)) {
+                            return Err(
+                                "更改主机地址、端口、用户名或认证方式时，请重新保存或清除凭据。"
+                                    .into(),
+                            );
+                        }
+                        host.credential_ref = Some(slot.generation);
+                    }
+                    None
+                }
+                CredentialUpdate::Clear => None,
+                CredentialUpdate::Replace { secret } => {
+                    if secret.validate()? != host.auth_method {
+                        return Err("凭据类型与主机的认证方式不匹配。".into());
+                    }
+                    let slot = CredentialSlot {
+                        host_id: id,
+                        generation: Uuid::new_v4(),
+                    };
+                    let secret = match &secret {
+                        HostCredential::Password { password } => {
+                            SecretToStore::Password { password }
+                        }
+                        HostCredential::PrivateKey { key, passphrase } => {
+                            SecretToStore::PrivateKey {
+                                key,
+                                passphrase: passphrase.as_deref(),
+                            }
+                        }
+                    };
+                    let mut bytes = Zeroizing::new(Vec::new());
+                    serde_json::to_writer(
+                        &mut *bytes,
+                        &SecretWrite {
+                            binding: SecretBinding::new(slot, &endpoint),
+                            secret,
+                        },
+                    )
+                    .map_err(|_| "无法处理凭据。".to_owned())?;
+
+                    // Journal the unreferenced slot before touching the keyring so interruption cannot make it unreachable.
+                    file.cleanup.push(slot);
+                    store.write(&file)?;
+                    if let Err(error) = store.credentials.put(slot, &bytes) {
+                        store.clean(&mut file);
+                        return Err(error.message());
+                    }
+                    host.credential_ref = Some(slot.generation);
+                    Some(slot)
+                }
+            };
+            if let Some(slot) = staged {
+                file.cleanup.retain(|item| *item != slot);
+            }
+            if let Some(slot) = old_slot.filter(|slot| host.credential_ref != Some(slot.generation))
+            {
+                file.cleanup.push(slot);
+            }
+            let profile = host.profile(id);
+            file.hosts.insert(id, host);
+            store.write(&file)?;
+            Ok(SavedHost {
+                profile,
+                cleanup_pending: store.clean(&mut file),
+            })
+        })
+    }
+
+    fn delete(&self, id: Uuid) -> Result<DeletedHost, String> {
+        self.run(|store, mut file| {
+            if let Some(host) = file.hosts.remove(&id) {
+                if let Some(slot) = host.slot(id) {
+                    file.cleanup.push(slot);
+                }
+                store.write(&file)?;
+            } else if !file.cleanup.iter().any(|slot| slot.host_id == id) {
+                return Err(NO_HOST.into());
+            }
+            Ok(DeletedHost {
+                cleanup_pending: store.clean(&mut file),
+            })
+        })
+    }
+
+    fn run<T>(
+        &self,
+        f: impl FnOnce(&HostStoreInner, HostFile) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _lock = self.0.lock().map_err(|_| "无法锁定本地主机档案。")?;
+        f(&self.0, self.0.read()?)
+    }
+}
+
+impl HostStoreInner {
+    fn lock(&self) -> io::Result<File> {
+        fs::create_dir_all(parent_dir(&self.path))?;
+        let mut lock_path = self.path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    fn read(&self) -> Result<HostFile, String> {
+        let file: HostFile = match File::open(&self.path) {
+            Ok(file) => serde_json::from_reader(BufReader::new(file)).map_err(|_| INVALID_FILE)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HostFile::default()),
+            Err(_) => return Err("无法读取主机档案。".into()),
+        };
+        if file.cleanup.iter().any(|slot| {
+            file.hosts
+                .get(&slot.host_id)
+                .and_then(|host| host.credential_ref)
+                == Some(slot.generation)
+        }) {
+            return Err(INVALID_FILE.into());
+        }
+        Ok(file)
+    }
+
+    fn write(&self, file: &HostFile) -> Result<(), String> {
+        write_atomic(&self.path, file).map_err(|_| "无法确认主机档案已保存，请刷新后重试。".into())
+    }
+
+    fn clean(&self, file: &mut HostFile) -> bool {
+        let before = file.cleanup.len();
+        file.cleanup.retain(|&slot| {
+            !matches!(
+                self.credentials.delete(slot),
+                Ok(()) | Err(StoreError::Missing)
+            )
+        });
+        (before != file.cleanup.len() && self.write(file).is_err()) || !file.cleanup.is_empty()
+    }
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn write_atomic(path: &Path, file: &HostFile) -> io::Result<()> {
+    let dir = parent_dir(path);
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(temp.as_file_mut(), file)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn hosts_list(state: State<'_, HostStore>) -> Result<Vec<HostProfile>, String> {
+    let store = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || store.list())
+        .await
+        .map_err(|_| "无法读取主机档案。".to_owned())?
+}
+
+#[tauri::command]
+pub(crate) async fn hosts_save(
+    state: State<'_, HostStore>,
+    request: SaveHostRequest,
+) -> Result<SavedHost, String> {
+    let store = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || store.save(request))
+        .await
+        .map_err(|_| "无法保存主机档案。".to_owned())?
+}
+
+#[tauri::command]
+pub(crate) async fn hosts_delete(
+    state: State<'_, HostStore>,
+    id: Uuid,
+) -> Result<DeletedHost, String> {
+    let store = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || store.delete(id))
+        .await
+        .map_err(|_| "无法删除主机档案。".to_owned())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::{sync::Barrier, thread};
+
+    #[derive(Default, Clone)]
+    struct TestStore(Arc<Mutex<TestStoreInner>>);
+
+    #[derive(Default)]
+    struct TestStoreInner {
+        entries: BTreeMap<(Uuid, Uuid), Vec<u8>>,
+        unavailable: bool,
+        fail_delete: bool,
+    }
+
+    fn key(slot: CredentialSlot) -> (Uuid, Uuid) {
+        (slot.host_id, slot.generation)
+    }
+
+    impl CredentialStore for TestStore {
+        fn put(&self, slot: CredentialSlot, secret: &[u8]) -> Result<(), StoreError> {
+            let mut inner = self.0.lock().unwrap();
+            if inner.unavailable {
+                return Err(StoreError::Unavailable);
+            }
+            inner.entries.insert(key(slot), secret.to_vec());
+            Ok(())
+        }
+
+        fn get(&self, slot: CredentialSlot) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+            let inner = self.0.lock().unwrap();
+            if inner.unavailable {
+                return Err(StoreError::Unavailable);
+            }
+            inner
+                .entries
+                .get(&key(slot))
+                .cloned()
+                .map(Zeroizing::new)
+                .ok_or(StoreError::Missing)
+        }
+
+        fn delete(&self, slot: CredentialSlot) -> Result<(), StoreError> {
+            let mut inner = self.0.lock().unwrap();
+            if inner.unavailable || inner.fail_delete {
+                return Err(StoreError::Unavailable);
+            }
+            inner
+                .entries
+                .remove(&key(slot))
+                .map(|_| ())
+                .ok_or(StoreError::Missing)
+        }
+    }
+
+    fn fixture() -> (tempfile::TempDir, TestStore, HostStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = TestStore::default();
+        let store =
+            HostStore::with_backend(dir.path().join("hosts.json"), Box::new(backend.clone()));
+        (dir, backend, store)
+    }
+
+    fn request(
+        id: Option<Uuid>,
+        auth_method: AuthMethod,
+        credential: CredentialUpdate,
+    ) -> SaveHostRequest {
+        SaveHostRequest {
+            id,
+            name: "Server".into(),
+            host: "EXAMPLE.test".into(),
+            port: 22,
+            username: "user".into(),
+            auth_method,
+            credential,
+        }
+    }
+
+    fn password(value: &str) -> HostCredential {
+        HostCredential::Password {
+            password: value.into(),
+        }
+    }
+
+    fn replacement(value: &str) -> CredentialUpdate {
+        CredentialUpdate::Replace {
+            secret: password(value),
+        }
+    }
+
+    fn save_password(store: &HostStore, id: Option<Uuid>, secret: &str) -> SavedHost {
+        store
+            .save(request(id, AuthMethod::Password, replacement(secret)))
+            .unwrap()
+    }
+
+    fn active_slot(store: &HostStore, id: Uuid) -> CredentialSlot {
+        store.0.read().unwrap().hosts[&id].slot(id).unwrap()
+    }
+
+    fn endpoint(host: &str, username: &str) -> Endpoint {
+        Endpoint {
+            host: host.into(),
+            port: 22,
+            username: username.into(),
+        }
+    }
+
+    fn resolve(
+        store: &HostStore,
+        id: Uuid,
+        supplied: Option<HostCredential>,
+    ) -> Result<(Endpoint, Auth), String> {
+        store.resolve(
+            id,
+            &endpoint("example.test", "user"),
+            AuthMethod::Password,
+            supplied,
+        )
+    }
+
+    #[test]
+    fn disk_and_ipc_contain_no_secrets_and_both_auth_kinds_resolve_after_reopen() {
+        let (dir, backend, store) = fixture();
+        let password_id = save_password(&store, None, "pw-marker1").profile.id;
+        let key_id = store
+            .save(request(
+                None,
+                AuthMethod::PrivateKey,
+                CredentialUpdate::Replace {
+                    secret: HostCredential::PrivateKey {
+                        key: "private-key-marker2\n".into(),
+                        passphrase: Some("passphrase-marker3".into()),
+                    },
+                },
+            ))
+            .unwrap()
+            .profile
+            .id;
+        drop(store);
+        let path = dir.path().join("hosts.json");
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains("credentialRef"));
+        assert!(!disk.contains("\"secret\""));
+        let store = HostStore::with_backend(path, Box::new(backend));
+        let profiles = store.list().unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert!(profiles
+            .iter()
+            .all(|profile| profile.has_stored_credential && profile.host == "example.test"));
+        let ipc = serde_json::to_string(&profiles).unwrap();
+        assert!(!ipc.contains("credentialRef"));
+        for marker in ["pw-marker1", "private-key-marker2", "passphrase-marker3"] {
+            assert!(!disk.contains(marker));
+            assert!(!ipc.contains(marker));
+        }
+        assert!(
+            matches!(resolve(&store, password_id, None), Ok((endpoint, Auth::Password(value)))
+            if endpoint.host == "example.test" && endpoint.port == 22 && endpoint.username == "user" && value == "pw-marker1")
+        );
+        assert!(
+            matches!(store.resolve(key_id, &endpoint("example.test", "user"), AuthMethod::PrivateKey, None), Ok((_, Auth::PrivateKey { key, passphrase }))
+            if key == "private-key-marker2\n" && passphrase.as_deref() == Some("passphrase-marker3"))
+        );
+    }
+
+    #[test]
+    fn ipc_saves_only_metadata_and_does_not_accept_a_reference() {
+        let (_dir, _, store) = fixture();
+        let mut request_json = serde_json::json!({
+            "name": "Wire host", "host": "example.test", "port": 2222, "username": "user",
+            "authMethod": "privateKey",
+            "credential": { "type": "replace", "secret": { "type": "privateKey", "key": "key-marker" } }
+        });
+        let request = serde_json::from_value(request_json.clone()).unwrap();
+        let response = serde_json::to_value(store.save(request).unwrap()).unwrap();
+        assert_eq!(response["cleanupPending"], false);
+        assert_eq!(response["profile"]["authMethod"], "privateKey");
+        assert_eq!(response["profile"]["hasStoredCredential"], true);
+        let json = response.to_string();
+        assert!(!json.contains("key-marker"));
+        assert!(!json.contains("credentialRef"));
+        request_json["credentialRef"] = serde_json::json!(Uuid::new_v4());
+        assert!(serde_json::from_value::<SaveHostRequest>(request_json).is_err());
+    }
+
+    #[test]
+    fn missing_or_unavailable_credentials_are_not_downgraded() {
+        let (_dir, backend, store) = fixture();
+        let id = save_password(&store, None, "old-secret").profile.id;
+        backend.0.lock().unwrap().unavailable = true;
+        assert_eq!(
+            resolve(&store, id, None).err().as_deref(),
+            Some(UNAVAILABLE_CREDENTIAL)
+        );
+        assert!(resolve(&store, id, Some(password("fallback"))).is_err());
+        assert!(store.list().unwrap()[0].has_stored_credential);
+        assert_eq!(
+            store
+                .save(request(
+                    Some(id),
+                    AuthMethod::Password,
+                    replacement("new-secret")
+                ))
+                .err()
+                .as_deref(),
+            Some(UNAVAILABLE_CREDENTIAL)
+        );
+        backend.0.lock().unwrap().unavailable = false;
+        assert!(
+            matches!(resolve(&store, id, None), Ok((_, Auth::Password(value))) if value == "old-secret")
+        );
+        backend.0.lock().unwrap().entries.clear();
+        assert_eq!(
+            resolve(&store, id, None).err().as_deref(),
+            Some(MISSING_CREDENTIAL)
+        );
+        assert!(resolve(&store, id, Some(password("fallback"))).is_err());
+        assert!(store.list().unwrap()[0].has_stored_credential);
+    }
+
+    #[test]
+    fn only_explicit_clear_detaches_an_existing_reference_for_temporary_auth() {
+        let (_dir, backend, store) = fixture();
+        let id = save_password(&store, None, "old-secret").profile.id;
+        let mut rename = request(Some(id), AuthMethod::Password, CredentialUpdate::Keep);
+        rename.name = "Renamed".into();
+        assert!(store.save(rename).unwrap().profile.has_stored_credential);
+        let mut wrong_host = request(Some(id), AuthMethod::Password, CredentialUpdate::Keep);
+        wrong_host.host = "elsewhere.test".into();
+        assert!(store.save(wrong_host).is_err());
+        let wrong_type = request(Some(id), AuthMethod::PrivateKey, CredentialUpdate::Keep);
+        assert!(store.save(wrong_type).is_err());
+        assert!(
+            matches!(resolve(&store, id, None), Ok((endpoint, Auth::Password(value)))
+            if endpoint.host == "example.test" && value == "old-secret")
+        );
+        let mut clear = request(Some(id), AuthMethod::PrivateKey, CredentialUpdate::Clear);
+        clear.host = "elsewhere.test".into();
+        assert!(!store.save(clear).unwrap().profile.has_stored_credential);
+        assert!(backend.0.lock().unwrap().entries.is_empty());
+        let expected = endpoint("elsewhere.test", "user");
+        assert!(store
+            .resolve(id, &expected, AuthMethod::PrivateKey, None)
+            .is_err());
+        assert!(store
+            .resolve(
+                id,
+                &expected,
+                AuthMethod::PrivateKey,
+                Some(password("wrong-type"))
+            )
+            .is_err());
+        let temporary = HostCredential::PrivateKey {
+            key: "one-time-key".into(),
+            passphrase: None,
+        };
+        assert!(
+            matches!(store.resolve(id, &expected, AuthMethod::PrivateKey, Some(temporary)), Ok((endpoint, Auth::PrivateKey { key, .. }))
+            if endpoint.host == "elsewhere.test" && key == "one-time-key")
+        );
+        assert!(backend.0.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn copied_reference_or_rebound_keyring_entry_cannot_supply_another_hosts_secret() {
+        let (_dir, backend, store) = fixture();
+        let first = save_password(&store, None, "first-secret").profile.id;
+        let second = save_password(&store, None, "second-secret").profile.id;
+        let first_slot = active_slot(&store, first);
+        let second_slot = active_slot(&store, second);
+        {
+            let mut inner = backend.0.lock().unwrap();
+            let copied_bytes = inner.entries[&key(first_slot)].clone();
+            inner.entries.insert(key(second_slot), copied_bytes);
+        }
+        assert_eq!(
+            resolve(&store, second, None).err().as_deref(),
+            Some(INVALID_CREDENTIAL)
+        );
+        let mut file = store.0.read().unwrap();
+        file.hosts.get_mut(&second).unwrap().credential_ref = Some(first_slot.generation);
+        file.hosts.get_mut(&first).unwrap().username = "somebody-else".into();
+        store.0.write(&file).unwrap();
+        assert_eq!(
+            resolve(&store, second, None).err().as_deref(),
+            Some(MISSING_CREDENTIAL)
+        );
+        assert_eq!(
+            store
+                .resolve(
+                    first,
+                    &endpoint("example.test", "somebody-else"),
+                    AuthMethod::Password,
+                    None
+                )
+                .err()
+                .as_deref(),
+            Some(INVALID_CREDENTIAL)
+        );
+    }
+
+    #[test]
+    fn stale_address_or_method_is_rejected_before_keyring_or_temporary_auth() {
+        let (_dir, backend, store) = fixture();
+        let id = save_password(&store, None, "initial-secret").profile.id;
+        let before = endpoint("example.test", "user");
+        backend.0.lock().unwrap().unavailable = true;
+        assert_eq!(
+            store
+                .resolve(id, &before, AuthMethod::PrivateKey, None)
+                .err()
+                .as_deref(),
+            Some(CHANGED_HOST)
+        );
+        let mut moved = request(Some(id), AuthMethod::Password, CredentialUpdate::Clear);
+        moved.host = "elsewhere.test".into();
+        assert!(store.save(moved).unwrap().cleanup_pending);
+        assert_eq!(
+            store
+                .resolve(
+                    id,
+                    &before,
+                    AuthMethod::Password,
+                    Some(password("for-old-target"))
+                )
+                .err()
+                .as_deref(),
+            Some(CHANGED_HOST)
+        );
+        let current = endpoint("elsewhere.test", "user");
+        assert!(
+            matches!(store.resolve(id, &current, AuthMethod::Password, Some(password("for-current-target"))),
+            Ok((_, Auth::Password(value))) if value == "for-current-target")
+        );
+    }
+
+    #[test]
+    fn replacement_and_deletion_keep_retryable_state_when_cleanup_fails() {
+        let (dir, backend, store) = fixture();
+        let id = save_password(&store, None, "old-secret").profile.id;
+        let old = active_slot(&store, id);
+        backend.0.lock().unwrap().fail_delete = true;
+        let saved = save_password(&store, Some(id), "new-secret");
+        assert!(saved.cleanup_pending);
+        let new = active_slot(&store, id);
+        assert!(old != new);
+        assert!(backend.get(old).is_ok());
+        assert!(
+            matches!(resolve(&store, id, None), Ok((_, Auth::Password(value))) if value == "new-secret")
+        );
+        assert!(store.delete(id).unwrap().cleanup_pending);
+        assert!(store.list().unwrap().is_empty());
+        assert_eq!(resolve(&store, id, None).err().as_deref(), Some(NO_HOST));
+        assert!(backend.get(new).is_ok());
+        drop(store);
+        backend.0.lock().unwrap().fail_delete = false;
+        let reopened =
+            HostStore::with_backend(dir.path().join("hosts.json"), Box::new(backend.clone()));
+        assert!(!reopened.delete(id).unwrap().cleanup_pending);
+        assert!(backend.0.lock().unwrap().entries.is_empty());
+        assert!(reopened.0.read().unwrap().cleanup.is_empty());
+    }
+
+    #[test]
+    fn separate_store_instances_do_not_lose_concurrent_saves() {
+        let (dir, backend, first) = fixture();
+        let second =
+            HostStore::with_backend(dir.path().join("hosts.json"), Box::new(backend.clone()));
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            for store in [&first, &second] {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..8 {
+                        assert!(!save_password(store, None, "unique-slot").cleanup_pending);
+                    }
+                });
+            }
+        });
+        assert_eq!(first.list().unwrap().len(), 16);
+        assert_eq!(backend.0.lock().unwrap().entries.len(), 16);
+    }
+
+    #[test]
+    fn interrupted_write_leaves_old_reference_and_reclaims_uncommitted_slot() {
+        let (_dir, backend, store) = fixture();
+        let id = save_password(&store, None, "active-secret").profile.id;
+        let active = active_slot(&store, id);
+        let staged = CredentialSlot {
+            host_id: id,
+            generation: Uuid::new_v4(),
+        };
+        let mut file = store.0.read().unwrap();
+        file.cleanup.push(staged);
+        store.0.write(&file).unwrap();
+        assert!(backend.put(staged, b"uncommitted-secret").is_ok());
+        assert!(
+            matches!(resolve(&store, id, None), Ok((_, Auth::Password(value))) if value == "active-secret")
+        );
+        assert!(
+            !store
+                .save(request(
+                    Some(id),
+                    AuthMethod::Password,
+                    CredentialUpdate::Keep
+                ))
+                .unwrap()
+                .cleanup_pending
+        );
+        assert!(matches!(backend.get(staged), Err(StoreError::Missing)));
+        assert!(backend.get(active).is_ok());
+    }
+}
