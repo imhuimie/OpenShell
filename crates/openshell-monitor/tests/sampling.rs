@@ -332,6 +332,222 @@ fn real_linux_procfs_smoke() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "requires procps free and ps, and a process list under the sampling limit"]
+fn real_linux_overview_and_processes_agree_with_procps() {
+    use std::process::{self, Command};
+
+    fn reference(tool: &str, args: &[&str]) -> String {
+        let output = Command::new(tool)
+            .args(args)
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{tool}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    let Response::Overview(overview) = collect(&Request::Overview).unwrap() else {
+        panic!("expected overview");
+    };
+    let free = reference("free", &["--bytes"]);
+    let total = |label: &str| -> u64 {
+        free.lines()
+            .find_map(|line| line.strip_prefix(label))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(overview.memory.total_bytes, total("Mem:"));
+    assert_eq!(overview.memory.swap_total_bytes, total("Swap:"));
+
+    let pid = process::id();
+    let ps = reference("ps", &["-p", &pid.to_string(), "-o", "euid=,rss="]);
+    let mut fields = ps
+        .split_whitespace()
+        .map(|value| value.parse::<u64>().unwrap());
+    let expected_uid = fields.next().unwrap();
+    let expected_rss_bytes = fields.next().unwrap() * 1024;
+    let Response::Processes(processes) = collect(&Request::Processes { limit: 500 }).unwrap()
+    else {
+        panic!("expected processes");
+    };
+    let this = processes
+        .entries
+        .iter()
+        .find(|entry| entry.pid == pid)
+        .expect("test process must fit within the process sample");
+    assert_eq!(u64::from(this.uid), expected_uid);
+    assert!(this.start_time_ticks > 0);
+    assert!(this.rss_bytes.abs_diff(expected_rss_bytes) <= 8 * 1024 * 1024);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires journalctl and systemd-journal-remote"]
+fn real_linux_journal_filters_and_pages_without_duplicates() {
+    use std::{
+        io::Write,
+        path::Path,
+        process::{Command, Stdio},
+    };
+
+    fn import(file: &Path, indices: std::ops::Range<u64>) {
+        let remote = std::env::var_os("OPENSHELL_TEST_JOURNAL_REMOTE")
+            .unwrap_or_else(|| "/usr/lib/systemd/systemd-journal-remote".into());
+        let mut importer = Command::new(remote)
+            .arg("--output")
+            .arg(file)
+            .args(["--split-mode=none", "-"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = importer.stdin.take().unwrap();
+        for index in indices {
+            let timestamp = 1_700_000_000_000_000u64 + index * 1_000_000;
+            let monotonic = (index + 1) * 1_000_000;
+            let unit = if index % 2 == 1 {
+                "example.service"
+            } else {
+                "other.service"
+            };
+            let priority = index % 3;
+            writeln!(input, "__REALTIME_TIMESTAMP={timestamp}\n__MONOTONIC_TIMESTAMP={monotonic}\n_BOOT_ID=0123456789abcdef0123456789abcdef\n_MACHINE_ID=fedcba9876543210fedcba9876543210\n_HOSTNAME=openshell-fixture\n_SYSTEMD_UNIT={unit}\nPRIORITY={priority}\nMESSAGE=entry-{index}\n").unwrap();
+        }
+        drop(input);
+        let output = importer.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn query(
+        request: Request,
+        files: &[&Path],
+    ) -> Result<Response, openshell_monitor::MonitorError> {
+        let program = request
+            .command()
+            .unwrap()
+            .replace("journalctl --no-pager", "journalctl \"$@\" --no-pager");
+        let program = program.replace(
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH",
+        );
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(program)
+            .arg("openshell-journal-test")
+            .args(files.iter().map(|file| {
+                let mut argument = std::ffi::OsString::from("--file=");
+                argument.push(file);
+                argument
+            }))
+            .output()
+            .unwrap();
+        request.parse(
+            &output.stdout,
+            &output.stderr,
+            output.status.code().unwrap() as u32,
+        )
+    }
+
+    fn read(request: Request, file: &Path) -> openshell_monitor::Journal {
+        let Response::Journal(data) = query(request, &[file]).unwrap() else {
+            panic!("expected journal");
+        };
+        data
+    }
+
+    fn messages(data: &openshell_monitor::Journal) -> Vec<&str> {
+        data.entries
+            .iter()
+            .map(|row| row.message.as_deref().unwrap())
+            .collect()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("test.journal");
+    import(&file, 0..8);
+    let start = read(
+        journal(serde_json::json!({"limit": 2, "until_unix_seconds": 1700000001})),
+        &file,
+    );
+    assert_eq!(messages(&start), ["entry-0", "entry-1"]);
+    let cursor = start.next_cursor.unwrap();
+    let first = read(
+        journal(serde_json::json!({"limit": 2, "after_cursor": cursor})),
+        &file,
+    );
+    assert_eq!(messages(&first), ["entry-2", "entry-3"]);
+    assert!(first.limit_reached);
+    let second = read(
+        journal(serde_json::json!({"limit": 2, "after_cursor": first.next_cursor})),
+        &file,
+    );
+    assert_eq!(messages(&second), ["entry-4", "entry-5"]);
+    let tail = read(
+        journal(serde_json::json!({"limit": 2, "after_cursor": second.next_cursor})),
+        &file,
+    );
+    assert_eq!(messages(&tail), ["entry-6", "entry-7"]);
+    assert!(!tail.limit_reached);
+    let end = read(
+        journal(serde_json::json!({"limit": 2, "after_cursor": tail.next_cursor})),
+        &file,
+    );
+    assert!(end.entries.is_empty());
+    assert_eq!(end.next_cursor, tail.next_cursor);
+
+    let filtered = read(
+        journal(serde_json::json!({
+            "limit": 2, "since_unix_seconds": 1700000002u64, "until_unix_seconds": 1700000007u64,
+            "priority": 1, "unit": "example.service",
+        })),
+        &file,
+    );
+    assert_eq!(messages(&filtered), ["entry-3", "entry-7"]);
+    assert!(filtered.entries.iter().all(|row| row.unit.as_deref() == Some("example.service") && row.priority.unwrap() <= 1));
+    let empty = read(
+        journal(serde_json::json!({"unit":"not-present.service"})),
+        &file,
+    );
+    assert!(empty.entries.is_empty());
+    assert!(!empty.partial);
+
+    let newer = dir.path().join("newer.journal");
+    import(&newer, 8..10);
+    let Response::Journal(appended) = query(
+        journal(serde_json::json!({"limit": 2, "after_cursor": end.next_cursor})),
+        &[&file, &newer],
+    )
+    .unwrap() else {
+        panic!("expected journal");
+    };
+    assert_eq!(messages(&appended), ["entry-8", "entry-9"]);
+    assert!(!appended.limit_reached);
+
+    use std::{fs, io::ErrorKind, os::unix::fs::PermissionsExt};
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&file)
+        .err()
+        .is_some_and(|error| error.kind() == ErrorKind::PermissionDenied)
+    {
+        let error = query(journal(serde_json::json!({})), &[&file]).unwrap_err();
+        assert_eq!(error.kind, MonitorErrorKind::PermissionDenied);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn real_linux_journal_missing_tool_smoke() {
     let has_journalctl = std::process::Command::new("/bin/sh")
         .args([

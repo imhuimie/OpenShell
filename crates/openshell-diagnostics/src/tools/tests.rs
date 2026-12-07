@@ -302,6 +302,50 @@ async fn pipe_reader_handles_unterminated_line_and_enforces_both_limits() {
     assert!(lines.next().await.is_err());
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires iputils ping, traceroute and permitted loopback ICMP"]
+async fn real_linux_loopback_icmp_and_trace_cancellation() {
+    fn path(var: &str, program: &str) -> PathBuf {
+        let path = std::env::var_os(var).map_or_else(
+            || executable(Platform::Linux, program).expect("missing local system tool"),
+            PathBuf::from,
+        );
+        assert!(path.is_absolute() && path.is_file());
+        path
+    }
+
+    let platform = Platform::Linux;
+    let address = IpAddr::from([127, 0, 0, 1]);
+    let token = CancellationToken::new();
+    let ping = path("OPENSHELL_TEST_PING", "ping");
+    let trace = path("OPENSHELL_TEST_TRACEROUTE", "traceroute");
+    let (_, args) = platform.ping_invocation(address);
+    let mut command = tool_command(platform, ping, args, address);
+    let mut result = ping_result(address);
+    collect_ping(platform, address, &token, &mut command, &mut result).await;
+    assert_eq!(result.status, Status::Replied);
+    assert_eq!(result.samples_sent, Some(3));
+    assert_eq!(result.samples_received, Some(3));
+    assert_eq!(result.loss_percent, Some(0.0));
+    assert_eq!(result.rtts_ms.len(), 3);
+
+    let (_, args) = platform.trace_invocation(address);
+    let command = || tool_command(platform, trace.clone(), args.clone(), address);
+    for (keep_going, expected) in [(true, Status::Reached), (false, Status::Cancelled)] {
+        let mut hops = Vec::new();
+        let status = collect_trace(platform, address, &token, &mut command(), |hop| {
+            hops.push(hop);
+            keep_going
+        })
+        .await;
+        assert_eq!(status, expected);
+        assert_eq!(hops.len(), 1);
+        assert_eq!(hops[0].hop, 1);
+        assert_eq!(hops[0].probes[0].address, Some(address));
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn process_stream_reaps_children_after_cancel_or_deadline() {

@@ -72,6 +72,19 @@
 - **对照场景：** 同机、同系统、同远端、相同滚动历史上限（可设置时）和相同输出负载，对比启动后空闲、单会话、10 个会话持续输出；最后关闭会话，观察资源是否回落。
 - **记录口径：** 记下系统、应用版本、负载、采样时长与内存指标；按平台一致口径统计应用及相关子进程，明确 WebView 进程和共享内存的计入方式。同时记录 CPU 峰值和持续输出时的交互流畅度。实测前不设对外性能承诺。
 
+### Linux 本机基线（非竞品对照）
+
+Debian 12 ARM64、WebKitGTK 2.50.6、Xvfb 软件渲染，`0.1.0` 开发构建。连接本机 OpenSSH，所有输出标签均使用 3000 行滚动历史；每条会话标称约 800 行/秒（每 0.2 秒输出 160 行，每行 86 字节，另有 PTY 换行开销）。十会话场景为一个前台标签及九个后台标签。每个场景约 10 秒、11 个内存样本，统计应用和两个 WebKit 子进程的 PSS 之和，不计 SSH 服务端和 Xvfb。CPU 峰值为约 1 秒采样区间中占单核比例的最大值。
+
+| 场景 | PSS 中位数 / 峰值（MiB） | CPU 峰值（单核百分比） |
+| --- | ---: | ---: |
+| 启动后空闲 | 238.4 / 238.9 | 1.0% |
+| 单会话持续输出 | 273.3 / 285.6 | 29.7% |
+| 十会话持续输出 | 374.5 / 381.8 | 80.7% |
+| 关闭全部标签后 | 365.8 / 373.6 | 2.0% |
+
+关闭后服务端确认退出会话，CPU 回落；在该观察窗口内 PSS 未回到启动基线。另在同一应用进程连续开关三轮十会话：OpenSSH 确认 30 个 shell 全部关闭，每轮关闭后应用 socket 数均从 34 回到启动时的 14。整棵进程树的 10 秒 PSS 中位数由启动时的 238.3 MiB 变为各轮关闭后的 381.5、485.4、383.8 MiB，最后一轮结束约 60 秒时为 303.3 MiB；同期应用主进程从启动时的 84.8 MiB 变为 97.6 MiB。该次数据没有呈现逐轮单调增长，也未回到启动基线；不能据此排除长期泄漏或判断比 Termius 更省内存。未测量逐键输入延迟或正式发行包。
+
 ## 服务器运维与监控
 
 在主机详情中提供「概览、进程、系统消息、网络诊断」视图，可与 SSH 终端并用。**首个监控版本面向 Linux 远端**，桌面客户端仍覆盖 Windows、macOS、Linux。默认以只读方式采集，不安装远端 Agent、不自动提权；结束进程、重启服务、抓包和后台长期监控不在本阶段范围内。
@@ -105,9 +118,11 @@
 
 ### 当前验证
 
-- Debian 12 ARM64 的 WebKitGTK 桌面应用连接了本机 OpenSSH 测试服务器：核对首次指纹、使用私钥认证、拒绝变更后的主机密钥且保留原指纹。验证了 `vim`、`tmux`、UTF-8 中文显示和粘贴；窗口调整后远端 `stty size` 从 `29 110` 更新到 `22 85`。连续输出 18 万行完成后可继续输入；两个活动终端可独立输入、输出、切换和关闭。GNOME Secret Service 保存的测试私钥可在应用重启后用于重新登录，档案文件中不含该私钥。
-- Rust 回环测试覆盖加密私钥、暂停接收时的 SSH 背压、取消采集及多会话隔离；Linux 实际 `/proc` 和回环 TCP/UDP 监听也已验证。在桌面通过独立 SSH 通道读取了远端概览。已生成带 D-Bus 运行依赖的 Debian ARM64 调试包；没有将调试包作为发行版发布。
-- 尚未完成 Windows/macOS 实机、中文输入法及复制操作、完整 `journald` 运维验证、ICMP 丢弃场景及 Termius 同机性能对照。不将自动化样例或单平台验证视为其他平台验收。
+- Debian 12 ARM64 的 WebKitGTK 桌面应用连接了本机 OpenSSH 测试服务器：核对首次指纹、使用私钥认证、拒绝变更后的主机密钥且保留原指纹。验证了 `vim`、`tmux`、UTF-8 中文显示和粘贴，以及无选区时 Ctrl+C 中断前台进程；窗口调整后远端 `stty size` 从 `29 110` 更新到 `22 85`。连续输出 18 万行完成后可继续输入；两个活动终端可独立输入、输出、切换和关闭。GNOME Secret Service 保存的测试私钥可在应用重启后用于重新登录，档案文件中不含该私钥。
+- Rust 回环测试覆盖加密私钥、暂停接收时的 SSH 背压、取消采集及多会话隔离。Linux `/proc` 采集的总内存、Swap、测试进程 UID 与 RSS 已与 `free`、`ps` 对照；回环 TCP/UDP 监听归属已验证。桌面实测确认概览连续采样期间终端可交互，关闭监控后 OpenSSH 服务端不再收到采集命令；无日志源明确显示，DNS/TCP/SSH 状态分开显示。已生成带 D-Bus 运行依赖的 Debian ARM64 调试包；没有将调试包作为发行版发布。
+- Linux WebKitGTK 中已用真实剪贴板验证复制终端选区。用 systemd 252 生成的隔离 journal 文件验证了按时间、级别和服务筛选，游标翻页不重复，能从原游标读取新增 journal 文件的记录，末尾与无匹配正常返回空结果；普通用户读取无权限文件也会明确报错。这不等同于有运行中 `journald` 的远端实测。
+- Linux 使用真实 `ping` 和 `traceroute` 在 `127.0.0.1` 上验证了 3/3 ICMP 回包、第一跳到达，以及收到跳点后取消并返回已取消状态。回环不覆盖多跳网络、ICMP 丢弃或权限受限的真实拓扑。
+- 尚未完成 Windows/macOS 实机、中文输入法、远端 `journald` 权限及跟随实测、ICMP 丢弃场景及 Termius 同机性能对照。当前环境只有 Linux ARM64，没有运行中的系统日志服务，也不能创建网络命名空间来隔离防火墙实验。网络诊断 crate 已通过 Windows x64 MSVC 和 macOS ARM64 目标的 `cargo check`；这不验证完整桌面应用构建、平台系统工具或 WebView 运行行为。
 
 ## Termius 功能对标清单
 
@@ -157,6 +172,10 @@ npm run tauri dev
 ```
 
 运行 Rust 检查前先用 `npm run build` 生成前端资源，再执行 `cargo test --workspace --locked`。使用 `npm run tauri build` 构建当前系统的软件包。Linux 网络诊断按需使用系统 `ping` 和 `traceroute`，远端套接字和系统消息分别需要 `ss` 和可读的 `journald`；工具不可用不会改变 SSH 连接状态。
+
+Linux 装有 `journalctl` 和 `systemd-journal-remote` 时，可运行 `cargo test -p openshell-monitor --locked real_linux_journal_filters_and_pages_without_duplicates -- --ignored`。测试仅在临时目录生成 journal，不读系统日志；如果导入工具不在默认的 `/usr/lib/systemd/` 目录，用 `OPENSHELL_TEST_JOURNAL_REMOTE` 指定其绝对路径。
+
+装有 `iputils` 的 `ping`、支持 ICMP 的 `traceroute` 且允许回环 ICMP 时，可运行 `cargo test -p openshell-diagnostics --locked real_linux_loopback_icmp_and_trace_cancellation -- --ignored`。目标固定为本机回环地址；测试可用 `OPENSHELL_TEST_PING` 和 `OPENSHELL_TEST_TRACEROUTE` 指定本机工具的绝对路径，这两个变量不影响应用运行。
 
 ## 版本历史
 

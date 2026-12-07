@@ -1,5 +1,45 @@
 # OpenShell
 
-基于 Tauri、Rust 和 xterm.js 的桌面 SSH 客户端。支持主机指纹核验、交互式终端、本地主机档案、多标签及 Linux 只读监控。
+OpenShell 是一款基于 Tauri 2、Rust 和 xterm.js 的桌面 SSH 客户端，目标平台为 Windows、macOS 和 Linux。当前以本地使用为主，不需要云账号。
 
-[架构、本地运行和验证状态](ARCHITECTURE.md)
+## 功能
+
+- **SSH 终端**：支持密码、私钥和私钥口令，提供交互式远程 PTY、窗口尺寸同步和独立会话标签。首次连接需核对并确认主机指纹，已信任的指纹发生变化时会拒绝连接。
+- **本地主机档案**：保存地址、端口、用户名及认证方式。可选择在系统凭据库中保存秘密；凭据库不可用时不会回退到明文。终端历史默认不落盘。
+- **Linux 远端监控**：查看 CPU、内存、进程、系统日志、网卡速率、连接及监听归属。采集通过独立 SSH 通道按需运行，不安装远端 Agent，不自动提权。
+- **本机网络诊断**：对当前会话目标进行 DNS 查询、SSH 端口连通性检测、ICMP Ping 和 Trace。TCP 和 ICMP 结果分别显示，不用 Ping 结果判断已认证的 SSH 会话是否在线。
+
+当前版本不包含 SFTP、端口转发、分屏或云同步。
+
+## 从源码运行
+
+需要 Node.js 22.12+、npm 和 Rust 1.92+，以及当前系统的桌面构建依赖：
+
+- **Debian 系列 Linux**：`build-essential`、`pkg-config`、`libwebkit2gtk-4.1-dev`、`libdbus-1-dev`、`libxdo-dev`。若要保存凭据，还需要可用的 Secret Service；本机 Ping 和 Trace 分别使用系统 `ping` 和 `traceroute`。
+- **Windows**：MSVC 构建工具和 WebView2。
+- **macOS**：Xcode 命令行工具。
+
+```sh
+npm ci
+npm run tauri dev
+```
+
+运行检查或打包：
+
+```sh
+npm run build
+cargo test --workspace --locked
+npm run tauri build
+```
+
+连接时可新建临时标签，填写主机地址、端口、用户名及凭据。首次出现指纹提示时，应先通过可信渠道核对，再确认连接。连接建立后可从终端工具栏打开「主机监控」；系统日志和套接字信息的可用性取决于远端工具及账号权限。
+
+## 验证状态
+
+已在 Debian 12 ARM64 的 WebKitGTK 桌面环境连接真实 OpenSSH，验证指纹核验与变更阻断、`vim` / `tmux`、多标签隔离、复制粘贴、凭据库恢复、监控与终端并行及十会话负载。网络诊断模块通过了 Windows x64 MSVC 和 macOS ARM64 的编译检查，完整桌面应用还未在这两个平台实测。
+
+中文输入法、运行中的远端 `journald` 权限与跟随、实际 ICMP 丢弃场景及与 Termius 的同机性能对照仍待验证。详见[架构与验收记录](ARCHITECTURE.md)。
+
+## 许可证
+
+[Apache License 2.0](LICENSE)

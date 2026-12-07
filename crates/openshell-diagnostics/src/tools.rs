@@ -160,6 +160,15 @@ fn command(
 ) -> Result<Command, Status> {
     let (name, args) = invocation;
     let executable = executable(platform, name)?;
+    Ok(tool_command(platform, executable, args, address))
+}
+
+fn tool_command(
+    platform: Platform,
+    executable: PathBuf,
+    args: Vec<String>,
+    address: IpAddr,
+) -> Command {
     let mut command = Command::new(&executable);
     command
         .current_dir(executable.parent().expect("absolute diagnostic tool path"))
@@ -170,7 +179,7 @@ fn command(
     }
     #[cfg(windows)]
     command.creation_flags(0x08000000);
-    Ok(command)
+    command
 }
 
 #[derive(Clone, Copy)]
@@ -386,8 +395,18 @@ pub(crate) async fn ping(address: IpAddr, cancel: &CancellationToken, result: &m
             return;
         }
     };
+    collect_ping(platform, address, cancel, &mut command, result).await;
+}
+
+async fn collect_ping(
+    platform: Platform,
+    address: IpAddr,
+    cancel: &CancellationToken,
+    command: &mut Command,
+    result: &mut PingResult,
+) {
     let mut output = PingOutput::default();
-    let completion = run(&mut command, PING_TIMEOUT, cancel, |_, line| {
+    let completion = run(command, PING_TIMEOUT, cancel, |_, line| {
         output.parse(platform, address, line);
         true
     })
@@ -511,8 +530,18 @@ pub(crate) async fn trace(
             return;
         }
     };
+    result.status = collect_trace(platform, address, cancel, &mut command, &mut on_hop).await;
+}
+
+async fn collect_trace(
+    platform: Platform,
+    address: IpAddr,
+    cancel: &CancellationToken,
+    command: &mut Command,
+    mut on_hop: impl FnMut(TraceHop) -> bool,
+) -> Status {
     let mut output = TraceOutput::default();
-    let completion = run(&mut command, TRACE_TIMEOUT, cancel, |is_stdout, line| {
+    let completion = run(command, TRACE_TIMEOUT, cancel, |is_stdout, line| {
         if !is_stdout {
             if let Some(error) = line_error(line) {
                 remember_error(&mut output.error, error);
@@ -524,7 +553,7 @@ pub(crate) async fn trace(
             .is_none_or(&mut on_hop)
     })
     .await;
-    result.status = output.status(completion);
+    output.status(completion)
 }
 
 struct Lines<R> {

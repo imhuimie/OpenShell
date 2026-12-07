@@ -18,6 +18,7 @@ type Operation = { id: string; done: Promise<unknown> | null };
 const sections = [['overview', '概览'], ['processes', '进程'], ['journal', '系统日志'], ['network', '网络']] as const;
 type Section = typeof sections[number][0];
 const sampleInterval = 5_000;
+const busyRetryDelay = 1_000;
 const followInterval = 3_000;
 const chartSamples = 36;
 const maxJournalEntries = 500;
@@ -100,11 +101,23 @@ function useOperation(sessionId: string, connected: boolean) {
 
 function useCollection(sessionId: string, connected: boolean) {
   const { run, cancel, running } = useOperation(sessionId, connected);
-  const collect = useCallback(<T extends MonitorResult,>(request: MonitorRequest & { type: T['type'] }) => run(request.type, async (operationId) => {
-    const value = await invoke<T>('monitor_collect', { id: sessionId, operationId, request });
-    if (value.type !== request.type) throw { kind: 'invalid_output', message: '采集结果类型与请求不符。' };
-    return value;
-  }), [run, sessionId]);
+  const collect = useCallback(async <T extends MonitorResult,>(request: MonitorRequest & { type: T['type'] }) => {
+    const fetch = async (operationId: string) => {
+      const value = await invoke<T>('monitor_collect', { id: sessionId, operationId, request });
+      if (value.type !== request.type) throw { kind: 'invalid_output', message: '采集结果类型与请求不符。' };
+      return value;
+    };
+    return run(request.type, async (operationId, current) => {
+      try {
+        return await fetch(operationId);
+      } catch (error) {
+        if (failureOf(error).kind !== 'busy' || !current()) throw error;
+        await new Promise<void>((resolve) => window.setTimeout(resolve, busyRetryDelay));
+        if (!current()) throw error;
+        return fetch(operationId);
+      }
+    });
+  }, [run, sessionId]);
   return { collect, cancel, running };
 }
 
