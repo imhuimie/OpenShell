@@ -18,7 +18,13 @@ pub(crate) async fn monitor_collect(
     let live = sessions.active(id).ok_or_else(disconnected)?;
     let lease = sessions
         .operations()
-        .acquire(id, operation_id, Lane::Remote, &live)
+        .acquire(
+            id,
+            operation_id,
+            Lane::Remote,
+            &live.endpoint,
+            &live.stopped,
+        )
         .map_err(lease_error)?;
     let result = live
         .monitor
@@ -66,7 +72,7 @@ pub(crate) async fn diagnostic_run(
     })?;
     let lease = sessions
         .operations()
-        .acquire(id, operation_id, Lane::Local, &live)
+        .acquire(id, operation_id, Lane::Local, &live.endpoint, &live.stopped)
         .map_err(lease_error)?;
     let result = match request {
         DiagnosticRequest::Check => {

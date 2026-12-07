@@ -67,9 +67,10 @@ impl Operations {
         id: Uuid,
         operation: Uuid,
         lane: Lane,
-        live: &ActiveSession,
+        endpoint: &Endpoint,
+        stopped: &CancellationToken,
     ) -> Result<Lease, LeaseError> {
-        if live.stopped.is_cancelled() {
+        if stopped.is_cancelled() {
             return Err(LeaseError::Disconnected);
         }
         let mut leases = self.leases.lock().unwrap();
@@ -90,7 +91,7 @@ impl Operations {
         {
             return Err(LeaseError::Busy);
         }
-        let host = (lane == Lane::Remote).then(|| (live.endpoint.host.clone(), live.endpoint.port));
+        let host = (lane == Lane::Remote).then(|| (endpoint.host.clone(), endpoint.port));
         if let Some(host) = &host {
             let now = Instant::now();
             leases.remote.retain(|_, status| {
@@ -114,7 +115,7 @@ impl Operations {
                 },
             );
         }
-        let cancel = live.stopped.child_token();
+        let cancel = stopped.child_token();
         leases.operations.insert(
             key,
             Running {
@@ -157,5 +158,69 @@ impl Drop for Lease {
         if let Some(host) = &self.host {
             leases.remote.get_mut(host).unwrap().running = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint() -> Endpoint {
+        Endpoint {
+            host: "localhost".into(),
+            port: 22,
+            username: "tester".into(),
+        }
+    }
+
+    #[test]
+    fn cancellation_covers_requests_that_have_not_registered() {
+        let state = Arc::new(Operations::default());
+        let stopped = CancellationToken::new();
+        let id = Uuid::new_v4();
+        let cancelled = Uuid::new_v4();
+        state.cancel(id, cancelled);
+        assert!(matches!(
+            state.acquire(id, cancelled, Lane::Remote, &endpoint(), &stopped),
+            Err(LeaseError::Cancelled)
+        ));
+
+        let running = Uuid::new_v4();
+        let lease = state
+            .acquire(id, running, Lane::Remote, &endpoint(), &stopped)
+            .unwrap();
+        state.cancel(id, cancelled);
+        assert!(!lease.cancel.is_cancelled());
+        state.cancel(id, running);
+        assert!(lease.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn remote_probes_are_serialized_per_host_but_local_probes_are_independent() {
+        let state = Arc::new(Operations::default());
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let stopped = CancellationToken::new();
+        let remote = state
+            .acquire(first, Uuid::new_v4(), Lane::Remote, &endpoint(), &stopped)
+            .unwrap();
+        assert!(matches!(
+            state.acquire(second, Uuid::new_v4(), Lane::Remote, &endpoint(), &stopped),
+            Err(LeaseError::Busy)
+        ));
+        let local = state
+            .acquire(first, Uuid::new_v4(), Lane::Local, &endpoint(), &stopped)
+            .unwrap();
+        drop(remote);
+        assert!(matches!(
+            state.acquire(second, Uuid::new_v4(), Lane::Remote, &endpoint(), &stopped),
+            Err(LeaseError::RateLimited)
+        ));
+        stopped.cancel();
+        assert!(local.cancel.is_cancelled());
+        assert!(matches!(
+            state.acquire(second, Uuid::new_v4(), Lane::Local, &endpoint(), &stopped),
+            Err(LeaseError::Disconnected)
+        ));
     }
 }
