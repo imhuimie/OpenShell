@@ -136,6 +136,7 @@ pub(crate) struct HostProfile {
     username: String,
     auth_method: AuthMethod,
     has_stored_credential: bool,
+    needs_passphrase: bool,
 }
 
 #[derive(Serialize)]
@@ -165,6 +166,8 @@ struct HostRecord {
     auth_method: AuthMethod,
     #[serde(skip_serializing_if = "Option::is_none")]
     credential_ref: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    needs_passphrase: bool,
 }
 
 impl HostRecord {
@@ -179,6 +182,7 @@ impl HostRecord {
             username: self.username.clone(),
             auth_method: self.auth_method,
             has_stored_credential: self.credential_ref.is_some(),
+            needs_passphrase: self.credential_ref.is_some() && self.needs_passphrase,
         }
     }
 
@@ -361,6 +365,7 @@ impl HostStore {
         expected: &Endpoint,
         expected_method: AuthMethod,
         supplied: Option<HostCredential>,
+        passphrase: Option<Zeroizing<String>>,
     ) -> Result<(Endpoint, Auth), String> {
         self.run(|store, file| {
             let host = file.hosts.get(&id).ok_or(NO_HOST)?;
@@ -368,7 +373,7 @@ impl HostStore {
             if &endpoint != expected || host.auth_method != expected_method {
                 return Err(CHANGED_HOST.into());
             }
-            let secret = if let Some(slot) = host.slot(id) {
+            let mut secret = if let Some(slot) = host.slot(id) {
                 if supplied.is_some() {
                     return Err("此主机使用已保存的凭据，无法用临时凭据替代。".into());
                 }
@@ -388,6 +393,26 @@ impl HostStore {
                 }
                 secret
             };
+            match (&mut secret, passphrase, host.needs_passphrase) {
+                (
+                    HostCredential::PrivateKey {
+                        passphrase: saved @ None,
+                        ..
+                    },
+                    Some(value),
+                    true,
+                ) if host.credential_ref.is_some()
+                    && !value.is_empty()
+                    && value.len() <= MAX_PASSWORD =>
+                {
+                    *saved = Some(value.to_string());
+                }
+                (_, _, true) => return Err("请输入此主机私钥的有效口令。".into()),
+                (_, Some(_), false) => {
+                    return Err("此主机无需临时私钥口令，请刷新后重新连接。".into())
+                }
+                (_, None, false) => {}
+            }
             Ok((endpoint, secret.into_auth()?))
         })
     }
@@ -434,6 +459,7 @@ impl HostStore {
                 username: endpoint.username.clone(),
                 auth_method: request.auth_method,
                 credential_ref: None,
+                needs_passphrase: false,
             };
             let staged = match request.credential {
                 CredentialUpdate::Keep => {
@@ -445,6 +471,7 @@ impl HostStore {
                             );
                         }
                         host.credential_ref = Some(slot.generation);
+                        host.needs_passphrase = old.unwrap().needs_passphrase;
                     }
                     None
                 }
@@ -462,9 +489,11 @@ impl HostStore {
                             SecretToStore::Password { password }
                         }
                         HostCredential::PrivateKey { key, passphrase } => {
+                            host.needs_passphrase = passphrase.as_deref().is_none_or(str::is_empty)
+                                && openshell_ssh::is_encrypted_openssh_key(key);
                             SecretToStore::PrivateKey {
                                 key,
-                                passphrase: passphrase.as_deref(),
+                                passphrase: passphrase.as_deref().filter(|value| !value.is_empty()),
                             }
                         }
                     };
@@ -760,6 +789,7 @@ mod tests {
             &endpoint("example.test", "user"),
             AuthMethod::Password,
             supplied,
+            None,
         )
     }
 
@@ -978,9 +1008,64 @@ mod tests {
             if endpoint.host == "example.test" && endpoint.port == 22 && endpoint.username == "user" && value == "pw-marker1")
         );
         assert!(
-            matches!(store.resolve(key_id, &endpoint("example.test", "user"), AuthMethod::PrivateKey, None), Ok((_, Auth::PrivateKey { key, passphrase }))
+            matches!(store.resolve(key_id, &endpoint("example.test", "user"), AuthMethod::PrivateKey, None, None), Ok((_, Auth::PrivateKey { key, passphrase }))
             if key == "private-key-marker2\n" && passphrase.as_deref() == Some("passphrase-marker3"))
         );
+    }
+
+    #[test]
+    fn protected_saved_keys_require_only_a_transient_passphrase_when_not_remembered() {
+        use openshell_ssh::{generate_key, KeyAlgorithm};
+        let (dir, backend, store) = fixture();
+        let target = endpoint("example.test", "user");
+        let passphrase = "unlock-fixture-only";
+        let private_key = generate_key(KeyAlgorithm::Rsa2048, Some(passphrase))
+            .unwrap()
+            .private_key;
+        for remembered in [false, true] {
+            let mut input = request(
+                None,
+                AuthMethod::PrivateKey,
+                CredentialUpdate::Replace {
+                    secret: HostCredential::PrivateKey {
+                        key: private_key.to_string(),
+                        passphrase: remembered.then(|| passphrase.to_owned()),
+                    },
+                },
+            );
+            input.host = target.host.clone();
+            input.username = target.username.clone();
+            let profile = store.save(input).unwrap().profile;
+            assert_eq!(profile.needs_passphrase, !remembered);
+            let bytes =
+                backend.0.lock().unwrap().entries[&key(active_slot(&store, profile.id))].clone();
+            assert!(
+                bytes.len() <= 2560,
+                "Windows credential blob: {} bytes",
+                bytes.len()
+            );
+            assert_eq!(
+                std::str::from_utf8(&bytes).unwrap().contains(passphrase),
+                remembered
+            );
+            assert!(!fs::read_to_string(dir.path().join("hosts.json"))
+                .unwrap()
+                .contains(passphrase));
+            let connect = |value: Option<&str>| {
+                store.resolve(
+                    profile.id,
+                    &target,
+                    AuthMethod::PrivateKey,
+                    None,
+                    value.map(|value| Zeroizing::new(value.to_owned())),
+                )
+            };
+            assert_eq!(connect(None).is_ok(), remembered);
+            assert_eq!(connect(Some(passphrase)).is_ok(), !remembered);
+            assert!(
+                matches!(connect((!remembered).then_some(passphrase)), Ok((_, Auth::PrivateKey { passphrase: Some(value), .. })) if value == passphrase)
+            );
+        }
     }
 
     #[test]
@@ -1060,14 +1145,15 @@ mod tests {
         assert!(backend.0.lock().unwrap().entries.is_empty());
         let expected = endpoint("elsewhere.test", "user");
         assert!(store
-            .resolve(id, &expected, AuthMethod::PrivateKey, None)
+            .resolve(id, &expected, AuthMethod::PrivateKey, None, None)
             .is_err());
         assert!(store
             .resolve(
                 id,
                 &expected,
                 AuthMethod::PrivateKey,
-                Some(password("wrong-type"))
+                Some(password("wrong-type")),
+                None
             )
             .is_err());
         let temporary = HostCredential::PrivateKey {
@@ -1075,7 +1161,7 @@ mod tests {
             passphrase: None,
         };
         assert!(
-            matches!(store.resolve(id, &expected, AuthMethod::PrivateKey, Some(temporary)), Ok((endpoint, Auth::PrivateKey { key, .. }))
+            matches!(store.resolve(id, &expected, AuthMethod::PrivateKey, Some(temporary), None), Ok((endpoint, Auth::PrivateKey { key, .. }))
             if endpoint.host == "elsewhere.test" && key == "one-time-key")
         );
         assert!(backend.0.lock().unwrap().entries.is_empty());
@@ -1111,6 +1197,7 @@ mod tests {
                     first,
                     &endpoint("example.test", "somebody-else"),
                     AuthMethod::Password,
+                    None,
                     None
                 )
                 .err()
@@ -1127,7 +1214,7 @@ mod tests {
         backend.0.lock().unwrap().unavailable = true;
         assert_eq!(
             store
-                .resolve(id, &before, AuthMethod::PrivateKey, None)
+                .resolve(id, &before, AuthMethod::PrivateKey, None, None)
                 .err()
                 .as_deref(),
             Some(CHANGED_HOST)
@@ -1141,7 +1228,8 @@ mod tests {
                     id,
                     &before,
                     AuthMethod::Password,
-                    Some(password("for-old-target"))
+                    Some(password("for-old-target")),
+                    None
                 )
                 .err()
                 .as_deref(),
@@ -1149,7 +1237,7 @@ mod tests {
         );
         let current = endpoint("elsewhere.test", "user");
         assert!(
-            matches!(store.resolve(id, &current, AuthMethod::Password, Some(password("for-current-target"))),
+            matches!(store.resolve(id, &current, AuthMethod::Password, Some(password("for-current-target")), None),
             Ok((_, Auth::Password(value))) if value == "for-current-target")
         );
     }

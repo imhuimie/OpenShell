@@ -1,7 +1,10 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
 use openshell_monitor::{MAX_STDERR_BYTES, MonitorErrorKind, Request, Response};
-use openshell_ssh::{Auth, Endpoint, Error, HostTrust, Session, SessionEvent, TerminalSize, open};
+use openshell_ssh::{
+    Auth, Endpoint, Error, HostTrust, KeyAlgorithm, Session, SessionEvent, TerminalSize,
+    generate_key, open,
+};
 use russh::{
     Channel, ChannelId, ChannelWriteHalf, Pty,
     keys::{Algorithm, HashAlg, PrivateKey, PublicKey},
@@ -547,6 +550,29 @@ async fn opens_encrypted_private_key_only_after_validating_host() {
     server.initialized(1).await;
     output(&mut session, b"ready").await;
     within(session.close()).await;
+}
+
+#[tokio::test]
+async fn generated_ecdsa_and_rsa_keys_authenticate_with_their_public_keys() {
+    for algorithm in [KeyAlgorithm::EcdsaP256, KeyAlgorithm::Rsa2048] {
+        let key = generate_key(algorithm, Some(PASSPHRASE)).unwrap();
+        let public_key = PublicKey::from_openssh(&key.public_key).unwrap();
+        let mut server = Server::start(Shell::Echo, Some(public_key)).await;
+        let trust = HostTrust::Known(server.fingerprint.clone());
+        let mut session = server
+            .connect(
+                Auth::PrivateKey {
+                    key: key.private_key.to_string(),
+                    passphrase: Some(PASSPHRASE.into()),
+                },
+                trust,
+            )
+            .await
+            .unwrap();
+        server.initialized(0).await;
+        output(&mut session, b"ready").await;
+        within(session.close()).await;
+    }
 }
 
 #[tokio::test]

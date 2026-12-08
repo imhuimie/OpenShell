@@ -20,7 +20,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const MAX_INPUT: usize = 16 * 1024;
 const MAX_SESSIONS: usize = 16;
@@ -51,10 +51,18 @@ pub(crate) struct SavedConnectRequest {
     username: String,
     auth_method: AuthMethod,
     auth: Option<HostCredential>,
+    #[serde(default, deserialize_with = "deserialize_passphrase")]
+    passphrase: Option<Zeroizing<String>>,
     size: Size,
     confirmed_fingerprint: Option<String>,
     #[serde(default)]
     record_log: bool,
+}
+
+fn deserialize_passphrase<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Zeroizing<String>>, D::Error> {
+    Option::<String>::deserialize(input).map(|value| value.map(Zeroizing::new))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -225,6 +233,7 @@ pub(crate) async fn ssh_connect_saved(
                     &expected,
                     request.auth_method,
                     request.auth,
+                    request.passphrase,
                 )
             })
             .await

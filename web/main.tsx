@@ -195,6 +195,7 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
   const [hasHistory, setHasHistory] = useState(false);
   const [method, setMethod] = useState<AuthMethod>(host?.authMethod ?? 'password');
   const useStored = host?.hasStoredCredential ?? false;
+  const needsPassphrase = useStored && !!host?.needsPassphrase;
   const [secretVersion, setSecretVersion] = useState(0);
   const [monitorSession, setMonitorSession] = useState<string | null>(null);
   const [monitorExpanded, setMonitorExpanded] = useState(false);
@@ -285,7 +286,7 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
   const drawerVisible = active && (showConnection || (reconnect && status.type !== 'ready'));
   useEffect(() => {
     if (!drawerVisible || checkingFingerprint || busy) return;
-    const field = formRef.current?.querySelector<HTMLElement>('input[name=host], input[name=password], input[name=privateKey]');
+    const field = formRef.current?.querySelector<HTMLElement>('input[name=host], input[name=password], input[name=privateKey], input[name=storedKeyPassphrase]');
     (field ?? document.querySelector<HTMLElement>(`button[form="connection-form-${id}"]`))?.focus();
   }, [drawerVisible, checkingFingerprint, busy, draftMount, id]);
   useEffect(() => {
@@ -298,8 +299,10 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
     try {
       const fields = new FormData(event.currentTarget);
       const recordLog = fields.has('recordLog');
+      const passphrase = needsPassphrase ? String(fields.get('storedKeyPassphrase') ?? '') : undefined;
+      if (needsPassphrase && !passphrase) throw new Error('请输入此主机的私钥口令。');
       const next: Connection = host
-        ? { type: 'saved', hostId: host.id, address: host, authMethod: host.authMethod, recordLog, loadAuth: useStored ? async () => null : credentialLoader(fields, method) }
+        ? { type: 'saved', hostId: host.id, address: host, authMethod: host.authMethod, recordLog, passphrase, loadAuth: useStored ? async () => null : credentialLoader(fields, method) }
         : { type: 'manual', address: addressFrom(fields), recordLog, loadAuth: credentialLoader(fields, method) };
       setValidation('');
       void startConnection(next);
@@ -332,7 +335,8 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
               {!host && <AuthMethods value={method} change={setMethod} />}
               {host && <p className="auth-description">认证方式：{method === 'password' ? '密码' : '私钥'}</p>}
               {useStored ? <p className="auth-description">将使用系统凭据库中的凭据。</p> : <CredentialFields key={`${method}-${secretVersion}`} method={method} />}
-              {!useStored && <p className="hint">此处输入的凭据仅用于本次连接。</p>}
+              {needsPassphrase && <label>私钥口令<input key={secretVersion} name="storedKeyPassphrase" type="password" autoComplete="off" required maxLength={256} placeholder="输入此次连接的口令" /></label>}
+              {(!useStored || needsPassphrase) && <p className="hint">此处输入的凭据仅用于本次连接。</p>}
             </div>
             <div className="drawer-section"><h3>会话日志</h3>
               <label className="check-control"><input type="checkbox" name="recordLog" aria-describedby={`record-note-${id}`} checked={recordLog} onChange={(event) => setRecordLog(event.target.checked)} />保存本次会话输出</label>

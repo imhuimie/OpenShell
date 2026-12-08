@@ -262,12 +262,17 @@ function SnippetEditor({ snippet, groups, close, save, remove }: SnippetActions 
   </VaultDrawer>;
 }
 
-export type GeneratedKey = { id: string; label: string; publicKey: string; fingerprint: string };
+const keyAlgorithms = { ed25519: 'Ed25519', ecdsaP256: 'ECDSA P-256', rsa2048: 'RSA 2048' } as const;
+type KeyAlgorithm = keyof typeof keyAlgorithms;
+
+export type GeneratedKey = { id: string; label: string; publicKey: string; fingerprint: string; algorithm: KeyAlgorithm; encrypted: boolean; hasSavedPassphrase: boolean };
 
 export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts: HostProfile[]; desktop: boolean; editHost: (host: HostProfile) => void; addressLabel: (host: HostProfile) => string }) {
   const [search, setSearch] = useState('');
   const [drawer, setDrawer] = useState<{ type: 'choose' | 'generate' } | { type: 'details'; hostId: string } | { type: 'key'; keyId: string } | null>(null);
   const [hostChoice, setHostChoice] = useState('');
+  const [hasPassphrase, setHasPassphrase] = useState(false);
+  const [savePassphrase, setSavePassphrase] = useState(false);
   const [keys, setKeys] = useState<GeneratedKey[]>([]);
   const [loadingKeys, setLoadingKeys] = useState(desktop);
   const [busy, setBusy] = useState(false);
@@ -304,12 +309,16 @@ export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts
   async function generate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
-    const label = String(new FormData(event.currentTarget).get('label') ?? '').trim();
+    const fields = new FormData(event.currentTarget);
+    const label = String(fields.get('label') ?? '').trim();
+    const algorithm = fields.get('algorithm') as KeyAlgorithm;
+    const passphrase = String(fields.get('passphrase') ?? '');
     if (!label) { setFeedback({ text: '请输入密钥名称。', error: true }); return; }
+    if (new TextEncoder().encode(passphrase).length > 256) { setFeedback({ text: '密钥口令不能超过 256 字节。', error: true }); return; }
     setBusy(true);
     setFeedback(null);
     try {
-      const created = await invoke<GeneratedKey>('keys_generate', { label });
+      const created = await invoke<GeneratedKey>('keys_generate', { label, options: { algorithm, passphrase: passphrase || null, savePassphrase: !!passphrase && fields.has('savePassphrase') } });
       setKeys((current) => [...current, created]);
       setDrawer({ type: 'key', keyId: created.id });
     } catch (error) { setFeedback({ text: failureMessage(error, '无法生成密钥。'), error: true }); }
@@ -338,6 +347,8 @@ export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts
       <div className="workspace-toolbar">
         <button ref={newKeyButton} className="tool-button vault-primary" type="button" disabled={!desktop || loadingKeys || !!loadError} onClick={(event) => {
           trigger.current = event.currentTarget;
+          setHasPassphrase(false);
+          setSavePassphrase(false);
           setDrawer({ type: 'generate' });
         }}><Icon name="plus" />生成密钥</button>
         <button className="tool-button" type="button" disabled={!desktop || !hosts.length} onClick={(event) => {
@@ -358,7 +369,7 @@ export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts
             <button type="button" className="item-card" aria-pressed={activeKey?.id === key.id} aria-label={`查看独立密钥 ${key.label}`} onClick={(event) => {
               trigger.current = event.currentTarget;
               setDrawer({ type: 'key', keyId: key.id });
-            }}><span className="item-icon"><Icon name="key" /></span><span className="item-copy"><strong>{key.label}</strong><small>Ed25519 · {key.fingerprint}</small></span></button>
+            }}><span className="item-icon"><Icon name="key" /></span><span className="item-copy"><strong>{key.label}</strong><small>{keyAlgorithms[key.algorithm]} · {key.fingerprint}</small></span></button>
           </li>)}</ul>
         </section>
         <h2 className="section-title">主机凭据</h2>
@@ -379,11 +390,19 @@ export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts
     {drawer?.type === 'generate' && <VaultDrawer title="生成 SSH 密钥" close={closeDrawer} locked={busy}>
       <form className="vault-drawer-form" onSubmit={(event) => { void generate(event); }}>
         <div className="drawer-body">
-          <div className="drawer-section vault-fields">
-            <label>名称<input name="label" required maxLength={80} autoFocus disabled={busy} placeholder="例如：个人开发密钥" /></label>
-            <p className="field-display"><Icon name="key" />Ed25519</p>
-            <p className="hint">私钥仅保存在本机系统凭据库。生成后可复制公钥，并在主机详情中选择这把密钥。</p>
-          </div>
+          <fieldset className="drawer-section vault-fields" disabled={busy}>
+            <label>名称<input name="label" required maxLength={80} autoFocus placeholder="例如：个人开发密钥" /></label>
+            <label>密钥类型<select name="algorithm" defaultValue="ed25519">
+              {Object.entries(keyAlgorithms).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select></label>
+            <label>密钥口令 <span className="vault-optional">可选</span><input name="passphrase" type="password" autoComplete="new-password" maxLength={256} placeholder="设置口令可加密私钥" onChange={(event) => {
+              const filled = event.currentTarget.value.length > 0;
+              setHasPassphrase(filled);
+              if (!filled) setSavePassphrase(false);
+            }} /></label>
+            <label className="check-control"><input name="savePassphrase" type="checkbox" checked={savePassphrase} disabled={!hasPassphrase} onChange={(event) => setSavePassphrase(event.currentTarget.checked)} />保存口令</label>
+            <p className="hint">私钥仅保存在本机系统凭据库。设置但不保存口令时，每次连接都需要输入；若遗忘口令，将无法解锁这把密钥。</p>
+          </fieldset>
           <FeedbackMessage feedback={feedback} />
         </div>
         <footer className="drawer-footer">
@@ -396,6 +415,7 @@ export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts
       <div className="drawer-body">
         <div className="drawer-section">
           <h3>{activeKey.label}</h3>
+          <p className="hint">{keyAlgorithms[activeKey.algorithm]} · {activeKey.encrypted ? (activeKey.hasSavedPassphrase ? '口令已保存到系统凭据库' : '连接时输入口令') : '未设置口令'}</p>
           <code className="fingerprint">{activeKey.fingerprint}</code>
           <pre className="public-key" aria-label="OpenSSH 公钥" tabIndex={0}>{activeKey.publicKey}</pre>
           <p className="hint">将公钥添加到你管理的服务器后，可在主机详情中选用。已绑定主机保存独立的凭据副本。</p>

@@ -6,7 +6,7 @@ import { KeychainView, type GeneratedKey } from './vault-tools';
 import { AuthMethods, CredentialFields, credentialLoader, type AuthMethod } from './credentials';
 import type { Address, Auth } from './session';
 
-export type HostProfile = Address & { id: string; name: string; group?: string; tags?: string[]; authMethod: AuthMethod; hasStoredCredential: boolean };
+export type HostProfile = Address & { id: string; name: string; group?: string; tags?: string[]; authMethod: AuthMethod; hasStoredCredential: boolean; needsPassphrase?: boolean };
 export type LibraryView = 'hosts' | 'keychain' | 'forwarding' | 'snippets' | 'known' | 'logs' | 'sftp';
 type CredentialAction = { type: 'keep' } | { type: 'clear' } | { type: 'replace'; secret: Auth } | { type: 'generated'; keyId: string };
 type SaveResult = { profile: HostProfile; cleanupPending: boolean };

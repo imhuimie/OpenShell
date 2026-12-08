@@ -5,7 +5,7 @@ use keyring::macos::MacCredential as NativeCredential;
 use keyring::secret_service::SsCredential as NativeCredential;
 #[cfg(target_os = "windows")]
 use keyring::windows::WinCredential as NativeCredential;
-use openshell_ssh::{ed25519_key_matches, generate_ed25519_key};
+use openshell_ssh::{generate_key, private_key_matches, KeyAlgorithm};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 
 const SERVICE: &str = "app.openshell.desktop.generated-key";
 const MAX_LABEL_LENGTH: usize = 80;
+const MAX_PASSPHRASE_BYTES: usize = 256;
 const INVALID_LABEL: &str = "SSH 密钥名称无效，最多可输入 80 个字符。";
 const INVALID_FILE: &str = "SSH 密钥档案已损坏，未尝试修改密钥。";
 const WRITE_FAILED: &str = "无法确认 SSH 密钥档案已保存，请刷新后重试。";
@@ -42,6 +43,28 @@ struct KeyRecord {
     label: String,
     public_key: String,
     fingerprint: String,
+    #[serde(default)]
+    algorithm: KeyAlgorithm,
+    #[serde(default)]
+    encrypted: bool,
+    #[serde(default)]
+    has_saved_passphrase: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct KeyOptions {
+    algorithm: KeyAlgorithm,
+    passphrase: Option<String>,
+    #[serde(default)]
+    save_passphrase: bool,
+}
+
+impl Drop for KeyOptions {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.passphrase.zeroize();
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -108,7 +131,7 @@ impl KeyStore {
         })
     }
 
-    fn generate(&self, label: String) -> Result<KeyProfile, String> {
+    fn generate(&self, label: String, options: KeyOptions) -> Result<KeyProfile, String> {
         let label = label.trim();
         if label.is_empty()
             || label.encode_utf16().count() > MAX_LABEL_LENGTH
@@ -116,26 +139,47 @@ impl KeyStore {
         {
             return Err(INVALID_LABEL.into());
         }
-        let generated = generate_ed25519_key().map_err(|_| "无法生成 SSH 密钥。")?;
+        let passphrase = options
+            .passphrase
+            .as_deref()
+            .filter(|value| !value.is_empty());
+        if passphrase
+            .is_some_and(|value| value.len() > MAX_PASSPHRASE_BYTES || value.contains('\0'))
+        {
+            return Err("密钥口令不能超过 256 字节或包含空字符。".into());
+        }
+        let generated =
+            generate_key(options.algorithm, passphrase).map_err(|_| "无法生成 SSH 密钥。")?;
+        let saved_passphrase = passphrase.filter(|_| options.save_passphrase);
         let record = KeyRecord {
             label: label.into(),
             public_key: generated.public_key,
             fingerprint: generated.fingerprint,
+            algorithm: options.algorithm,
+            encrypted: passphrase.is_some(),
+            has_saved_passphrase: saved_passphrase.is_some(),
         };
+        let mut secret = Zeroizing::new(generated.private_key.as_bytes().to_vec());
+        if let Some(passphrase) = saved_passphrase {
+            // OpenSSH text never contains NUL; the old keyring entries need no rewrite.
+            secret.push(0);
+            secret.extend_from_slice(passphrase.as_bytes());
+        }
         self.run(|store, mut file| {
             store.reclaim_staged(&mut file);
             let id = Uuid::new_v4();
             // Journal the slot first so an interrupted generation cannot orphan its private key.
             file.staged.insert(id);
             store.write(&file)?;
-            if store
-                .keyring
-                .put(id, generated.private_key.as_bytes())
-                .is_err()
-            {
+            if let Err(error) = store.keyring.put(id, &secret) {
                 store.reclaim_staged(&mut file);
                 let _ = store.write(&file);
-                return Err(UNAVAILABLE.into());
+                return Err(match error {
+                    keyring::Error::TooLong(_, limit) => {
+                        format!("密钥超过系统凭据库的大小限制（{limit} 字节），未保存。")
+                    }
+                    _ => UNAVAILABLE.into(),
+                });
             }
             file.staged.remove(&id);
             file.keys.insert(id, record.clone());
@@ -162,18 +206,39 @@ impl KeyStore {
     pub(crate) fn credential(&self, id: Uuid) -> Result<HostCredential, String> {
         self.run(|store, file| {
             let record = file.keys.get(&id).ok_or(NO_KEY)?;
-            let private_key = store.keyring.get(id).map_err(|error| match error {
+            let secret = store.keyring.get(id).map_err(|error| match error {
                 keyring::Error::NoEntry => MISSING_SECRET,
                 _ => UNAVAILABLE,
             })?;
-            if !ed25519_key_matches(&private_key, &record.public_key, &record.fingerprint) {
+            let mut parts = secret.splitn(2, |byte| *byte == 0);
+            let private_key = parts.next().unwrap();
+            let passphrase = parts
+                .next()
+                .map(std::str::from_utf8)
+                .transpose()
+                .map_err(|_| INVALID_SECRET)?;
+            if passphrase.is_some() != record.has_saved_passphrase
+                || passphrase.is_some_and(|value| {
+                    !record.encrypted
+                        || value.is_empty()
+                        || value.len() > MAX_PASSPHRASE_BYTES
+                        || value.contains('\0')
+                })
+                || !private_key_matches(
+                    private_key,
+                    record.algorithm,
+                    record.encrypted,
+                    &record.public_key,
+                    &record.fingerprint,
+                )
+            {
                 return Err(INVALID_SECRET.into());
             }
             Ok(HostCredential::PrivateKey {
-                key: std::str::from_utf8(&private_key)
+                key: std::str::from_utf8(private_key)
                     .map_err(|_| INVALID_SECRET)?
                     .to_owned(),
-                passphrase: None,
+                passphrase: passphrase.map(str::to_owned),
             })
         })
     }
@@ -249,9 +314,10 @@ pub(crate) async fn keys_list(state: State<'_, KeyStore>) -> Result<Vec<KeyProfi
 pub(crate) async fn keys_generate(
     state: State<'_, KeyStore>,
     label: String,
+    options: KeyOptions,
 ) -> Result<KeyProfile, String> {
     let store = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || store.generate(label))
+    tauri::async_runtime::spawn_blocking(move || store.generate(label, options))
         .await
         .map_err(|_| "无法生成 SSH 密钥。".to_owned())?
 }
@@ -325,8 +391,12 @@ mod tests {
     #[test]
     fn generated_keys_are_independent_and_only_public_metadata_is_serialized() {
         let (dir, keyring, store) = fixture();
-        let first = store.generate("  Work laptop  ".into()).unwrap();
-        let second = store.generate("Work laptop".into()).unwrap();
+        let first = store
+            .generate("  Work laptop  ".into(), KeyOptions::default())
+            .unwrap();
+        let second = store
+            .generate("Work laptop".into(), KeyOptions::default())
+            .unwrap();
         assert_ne!(first.id, second.id);
         assert_ne!(first.record.public_key, second.record.public_key);
         assert_ne!(first.record.fingerprint, second.record.fingerprint);
@@ -334,7 +404,10 @@ mod tests {
         assert!(first.record.fingerprint.starts_with("SHA256:"));
         assert_eq!(first.record.label, "Work laptop");
         let json = serde_json::to_value(&first).unwrap();
-        assert_eq!(json.as_object().unwrap().len(), 4);
+        assert_eq!(json.as_object().unwrap().len(), 7);
+        assert_eq!(json["algorithm"], "ed25519");
+        assert_eq!(json["encrypted"], false);
+        assert_eq!(json["hasSavedPassphrase"], false);
         assert_eq!(json["id"], first.id.to_string());
         assert_eq!(json["label"], first.record.label);
         assert_eq!(json["publicKey"], first.record.public_key);
@@ -358,21 +431,89 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_keys_keep_only_explicitly_saved_passphrases_in_keyring() {
+        let (dir, keyring, store) = fixture();
+        for save_passphrase in [false, true] {
+            let marker = "unlock-fixture-only";
+            let profile = store
+                .generate(
+                    "Protected".into(),
+                    KeyOptions {
+                        algorithm: KeyAlgorithm::EcdsaP256,
+                        passphrase: Some(marker.into()),
+                        save_passphrase,
+                    },
+                )
+                .unwrap();
+            assert_eq!(profile.record.algorithm, KeyAlgorithm::EcdsaP256);
+            assert!(profile.record.encrypted);
+            assert_eq!(profile.record.has_saved_passphrase, save_passphrase);
+            let entry = keyring.get(profile.id).unwrap();
+            assert_eq!(entry.ends_with(marker.as_bytes()), save_passphrase);
+            assert!(!fs::read_to_string(dir.path().join("keys.json"))
+                .unwrap()
+                .contains(marker));
+            assert!(!serde_json::to_string(&profile).unwrap().contains(marker));
+            assert!(matches!(store.credential(profile.id).as_ref(),
+                Ok(HostCredential::PrivateKey { key, passphrase })
+                if openshell_ssh::is_encrypted_openssh_key(key) && passphrase.as_deref() == save_passphrase.then_some(marker)));
+        }
+    }
+
+    #[test]
+    fn legacy_key_metadata_and_keyring_entry_remain_readable() {
+        let (dir, keyring, store) = fixture();
+        let generated = generate_key(KeyAlgorithm::Ed25519, None).unwrap();
+        let id = Uuid::new_v4();
+        let old_file = serde_json::json!({"keys": {(id.to_string()): {
+            "label": "Existing", "publicKey": generated.public_key, "fingerprint": generated.fingerprint,
+        }}});
+        fs::write(dir.path().join("keys.json"), old_file.to_string()).unwrap();
+        keyring.put(id, generated.private_key.as_bytes()).unwrap();
+        let key = store.list().unwrap().pop().unwrap();
+        assert_eq!(key.record.algorithm, KeyAlgorithm::Ed25519);
+        assert!(!key.record.encrypted && !key.record.has_saved_passphrase);
+        assert!(matches!(
+            store.credential(id).as_ref(),
+            Ok(HostCredential::PrivateKey {
+                passphrase: None,
+                ..
+            })
+        ));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("keys.json")).unwrap(),
+            old_file.to_string()
+        );
+    }
+
+    #[test]
     fn invalid_labels_do_not_touch_metadata_or_keyring() {
         let (dir, keyring, store) = fixture();
         for label in ["  ".into(), "x\ny".into(), "密".repeat(81), "🔒".repeat(41)] {
-            assert_eq!(store.generate(label).err().as_deref(), Some(INVALID_LABEL));
+            assert_eq!(
+                store
+                    .generate(label, KeyOptions::default())
+                    .err()
+                    .as_deref(),
+                Some(INVALID_LABEL)
+            );
         }
         assert!(!dir.path().join("keys.json").exists());
         assert!(keyring.0.lock().unwrap().secrets.is_empty());
-        assert!(store.generate("密".repeat(80)).is_ok());
+        assert!(store
+            .generate("密".repeat(80), KeyOptions::default())
+            .is_ok());
     }
 
     #[test]
     fn wrong_missing_and_unavailable_private_keys_fail_closed() {
         let (_dir, keyring, store) = fixture();
-        let first = store.generate("First".into()).unwrap();
-        let second = store.generate("Second".into()).unwrap();
+        let first = store
+            .generate("First".into(), KeyOptions::default())
+            .unwrap();
+        let second = store
+            .generate("Second".into(), KeyOptions::default())
+            .unwrap();
         let first_secret = keyring.get(first.id).unwrap();
         keyring.put(second.id, &first_secret).unwrap();
         assert_eq!(
@@ -401,14 +542,19 @@ mod tests {
         let (_dir, keyring, store) = fixture();
         keyring.0.lock().unwrap().fail_after_put = true;
         assert_eq!(
-            store.generate("Rejected".into()).err().as_deref(),
+            store
+                .generate("Rejected".into(), KeyOptions::default())
+                .err()
+                .as_deref(),
             Some(UNAVAILABLE)
         );
         assert!(keyring.0.lock().unwrap().secrets.is_empty());
         assert!(store.0.read().unwrap().staged.is_empty());
 
         keyring.0.lock().unwrap().fail_delete = true;
-        assert!(store.generate("Rejected again".into()).is_err());
+        assert!(store
+            .generate("Rejected again".into(), KeyOptions::default())
+            .is_err());
         let file = store.0.read().unwrap();
         let staged = *file.staged.iter().next().unwrap();
         assert!(keyring.get(staged).is_ok());
@@ -421,7 +567,9 @@ mod tests {
             inner.fail_after_put = false;
             inner.fail_delete = false;
         }
-        let active = reopened.generate("Recovered".into()).unwrap();
+        let active = reopened
+            .generate("Recovered".into(), KeyOptions::default())
+            .unwrap();
         assert!(matches!(keyring.get(staged), Err(keyring::Error::NoEntry)));
         assert!(reopened.0.read().unwrap().staged.is_empty());
         assert!(reopened.credential(active.id).is_ok());
@@ -430,7 +578,10 @@ mod tests {
     #[test]
     fn failed_delete_keeps_entry_retryable_and_missing_keyring_entry_can_be_removed() {
         let (_dir, keyring, store) = fixture();
-        let id = store.generate("Delete me".into()).unwrap().id;
+        let id = store
+            .generate("Delete me".into(), KeyOptions::default())
+            .unwrap()
+            .id;
         keyring.0.lock().unwrap().fail_delete = true;
         assert_eq!(store.delete(id).err().as_deref(), Some(UNAVAILABLE));
         assert_eq!(store.list().unwrap()[0].id, id);
@@ -447,13 +598,19 @@ mod tests {
     #[test]
     fn overlapping_staged_and_active_metadata_is_rejected_without_deleting_secret() {
         let (_dir, keyring, store) = fixture();
-        let id = store.generate("Retained".into()).unwrap().id;
+        let id = store
+            .generate("Retained".into(), KeyOptions::default())
+            .unwrap()
+            .id;
         let mut file = store.0.read().unwrap();
         file.staged.insert(id);
         store.0.write(&file).unwrap();
         assert_eq!(store.delete(id).err().as_deref(), Some(INVALID_FILE));
         assert_eq!(
-            store.generate("Other".into()).err().as_deref(),
+            store
+                .generate("Other".into(), KeyOptions::default())
+                .err()
+                .as_deref(),
             Some(INVALID_FILE)
         );
         assert!(keyring.get(id).is_ok());
@@ -470,7 +627,9 @@ mod tests {
                 scope.spawn(move || {
                     start.wait();
                     for _ in 0..4 {
-                        store.generate("Concurrent".into()).unwrap();
+                        store
+                            .generate("Concurrent".into(), KeyOptions::default())
+                            .unwrap();
                     }
                 });
             }

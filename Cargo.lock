@@ -3127,6 +3127,7 @@ dependencies = [
  "rand 0.10.4",
  "russh",
  "rustix",
+ "serde",
  "tokio",
  "zeroize",
 ]

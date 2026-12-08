@@ -173,7 +173,9 @@
   background: var(--panel);
 }
 .vault-workspace.vault-tools .vault-cancel { margin-inline-start: auto; }
-.vault-fields { display: grid; gap: 10px; }
+.vault-fields { display: grid; gap: 10px; min-width: 0; margin-inline: 0; border: 0; }
+.vault-fields .check-control { display: flex; align-items: center; gap: 7px; }
+.vault-fields .check-control input { width: auto; min-height: 0; margin: 0; }
 .vault-fields label { display: block; min-width: 0; color: var(--text); font-size: 12px; font-weight: 650; }
 .vault-fields input, .vault-fields select, .vault-fields textarea {
   display: block;

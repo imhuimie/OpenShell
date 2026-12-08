@@ -10,9 +10,12 @@ use russh::{
     ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect, Preferred, client,
     keys::{
         Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate,
-        decode_secret_key, key::safe_rng, ssh_key::LineEnding,
+        decode_secret_key,
+        key::safe_rng,
+        ssh_key::{EcdsaCurve, LineEnding, private::RsaKeypair},
     },
 };
+use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpStream,
     sync::{Mutex, watch},
@@ -52,25 +55,125 @@ pub struct GeneratedKey {
     pub fingerprint: String,
 }
 
-pub fn generate_ed25519_key() -> Result<GeneratedKey, russh::keys::ssh_key::Error> {
-    let key = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519)?;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeyAlgorithm {
+    #[default]
+    Ed25519,
+    EcdsaP256,
+    Rsa2048,
+}
+
+impl KeyAlgorithm {
+    fn matches(self, key: &PrivateKey) -> bool {
+        match self {
+            Self::Ed25519 => key.algorithm() == Algorithm::Ed25519,
+            Self::EcdsaP256 => {
+                key.algorithm()
+                    == Algorithm::Ecdsa {
+                        curve: EcdsaCurve::NistP256,
+                    }
+            }
+            Self::Rsa2048 => key
+                .public_key()
+                .key_data()
+                .rsa()
+                .is_some_and(|key| key.key_size() == 2048),
+        }
+    }
+}
+
+pub fn generate_key(
+    algorithm: KeyAlgorithm,
+    passphrase: Option<&str>,
+) -> Result<GeneratedKey, russh::keys::ssh_key::Error> {
+    let mut rng = safe_rng();
+    let key = match algorithm {
+        KeyAlgorithm::Ed25519 => PrivateKey::random(&mut rng, Algorithm::Ed25519)?,
+        KeyAlgorithm::EcdsaP256 => PrivateKey::random(
+            &mut rng,
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256,
+            },
+        )?,
+        KeyAlgorithm::Rsa2048 => PrivateKey::new(RsaKeypair::random(&mut rng, 2048)?.into(), "")?,
+    };
+    let public_key = key.public_key().to_openssh()?;
+    let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+    let private_key = match passphrase {
+        Some(passphrase) => key
+            .encrypt(&mut rng, passphrase)?
+            .to_openssh(LineEnding::LF)?,
+        None => key.to_openssh(LineEnding::LF)?,
+    };
     Ok(GeneratedKey {
-        private_key: key.to_openssh(LineEnding::LF)?,
-        public_key: key.public_key().to_openssh()?,
-        fingerprint: key.public_key().fingerprint(HashAlg::Sha256).to_string(),
+        private_key,
+        public_key,
+        fingerprint,
     })
 }
 
-pub fn ed25519_key_matches(private_key: &[u8], public_key: &str, fingerprint: &str) -> bool {
+pub fn private_key_matches(
+    private_key: &[u8],
+    algorithm: KeyAlgorithm,
+    encrypted: bool,
+    public_key: &str,
+    fingerprint: &str,
+) -> bool {
     PrivateKey::from_openssh(private_key).is_ok_and(|key| {
-        !key.is_encrypted()
-            && key.algorithm() == Algorithm::Ed25519
+        key.is_encrypted() == encrypted
+            && algorithm.matches(&key)
             && key.public_key().fingerprint(HashAlg::Sha256).to_string() == fingerprint
             && key
                 .public_key()
                 .to_openssh()
                 .is_ok_and(|key| key == public_key)
     })
+}
+
+pub fn is_encrypted_openssh_key(private_key: &str) -> bool {
+    PrivateKey::from_openssh(private_key).is_ok_and(|key| key.is_encrypted())
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn generates_encrypted_openssh_keys_with_matching_public_metadata() {
+        for (algorithm, prefix) in [
+            (KeyAlgorithm::Ed25519, "ssh-ed25519 "),
+            (KeyAlgorithm::EcdsaP256, "ecdsa-sha2-nistp256 "),
+            (KeyAlgorithm::Rsa2048, "ssh-rsa "),
+        ] {
+            let generated = generate_key(algorithm, Some("test-key-passphrase")).unwrap();
+            assert!(generated.public_key.starts_with(prefix));
+            assert!(generated.private_key.len() < 2048);
+            assert!(is_encrypted_openssh_key(&generated.private_key));
+            assert!(private_key_matches(
+                generated.private_key.as_bytes(),
+                algorithm,
+                true,
+                &generated.public_key,
+                &generated.fingerprint,
+            ));
+            assert!(!private_key_matches(
+                generated.private_key.as_bytes(),
+                algorithm,
+                false,
+                &generated.public_key,
+                &generated.fingerprint,
+            ));
+            assert!(decode_secret_key(&generated.private_key, Some("wrong")).is_err());
+            let decoded =
+                decode_secret_key(&generated.private_key, Some("test-key-passphrase")).unwrap();
+            assert!(algorithm.matches(&decoded));
+            assert_eq!(
+                decoded.public_key().to_openssh().unwrap(),
+                generated.public_key
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

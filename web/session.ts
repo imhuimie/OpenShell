@@ -10,7 +10,7 @@ export type Auth =
   | { type: 'privateKey'; key: string; passphrase: string | null };
 export type Connection =
   | { type: 'manual'; address: Address; recordLog: boolean; loadAuth: () => Promise<Auth> }
-  | { type: 'saved'; address: Address; hostId: string; authMethod: Auth['type']; recordLog: boolean; loadAuth: () => Promise<Auth | null> };
+  | { type: 'saved'; address: Address; hostId: string; authMethod: Auth['type']; recordLog: boolean; passphrase?: string; loadAuth: () => Promise<Auth | null> };
 
 type SessionEvent =
   | { type: 'ready' }
@@ -201,7 +201,7 @@ export class SshWorkspace {
         ? { command: 'ssh_connect', request: { ...address, auth: await connection.loadAuth() } }
         : { command: 'ssh_connect_saved', request: {
           hostId: connection.hostId, host: address.host, port: address.port, username: address.username,
-          authMethod: connection.authMethod, auth: await connection.loadAuth(),
+          authMethod: connection.authMethod, auth: await connection.loadAuth(), passphrase: connection.passphrase,
         } };
       if (this.session !== session) return;
       if (this.terminalUsed) {
