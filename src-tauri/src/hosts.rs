@@ -21,6 +21,7 @@ use zeroize::{Zeroize, Zeroizing};
 const SERVICE: &str = "app.openshell.desktop";
 const MAX_PASSWORD: usize = 16 * 1024;
 const MAX_KEY: usize = 128 * 1024;
+const MAX_GROUP_LENGTH: usize = 80;
 const MISSING_CREDENTIAL: &str = "系统凭据库中找不到已保存的凭据，请重新保存或清除引用。";
 const UNAVAILABLE_CREDENTIAL: &str = "系统凭据库不可用或已锁定，请解锁后重试。";
 const INVALID_CREDENTIAL: &str = "系统凭据与主机档案不匹配或已损坏，请重新保存或清除引用。";
@@ -103,6 +104,7 @@ enum CredentialUpdate {
 pub(crate) struct SaveHostRequest {
     id: Option<Uuid>,
     name: String,
+    group: Option<String>,
     host: String,
     port: u16,
     username: String,
@@ -115,6 +117,8 @@ pub(crate) struct SaveHostRequest {
 pub(crate) struct HostProfile {
     id: Uuid,
     name: String,
+    #[serde(skip_serializing_if = "group_is_empty")]
+    group: Option<String>,
     host: String,
     port: u16,
     username: String,
@@ -139,6 +143,8 @@ pub(crate) struct DeletedHost {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HostRecord {
     name: String,
+    #[serde(skip_serializing_if = "group_is_empty")]
+    group: Option<String>,
     host: String,
     port: u16,
     username: String,
@@ -152,6 +158,7 @@ impl HostRecord {
         HostProfile {
             id,
             name: self.name.clone(),
+            group: self.group.clone(),
             host: self.host.clone(),
             port: self.port,
             username: self.username.clone(),
@@ -173,6 +180,10 @@ impl HostRecord {
             && self.username == other.username
             && self.auth_method == other.auth_method
     }
+}
+
+fn group_is_empty(group: &Option<String>) -> bool {
+    group.as_deref().is_none_or(|group| group.trim().is_empty())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +373,16 @@ impl HostStore {
         if name.is_empty() || name.len() > 255 || name.chars().any(char::is_control) {
             return Err("主机档案名称无效。".into());
         }
+        let group = request
+            .group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if group.is_some_and(|s| {
+            s.encode_utf16().count() > MAX_GROUP_LENGTH || s.chars().any(char::is_control)
+        }) {
+            return Err("主机分组名称无效。".into());
+        }
         self.run(|store, mut file| {
             let (id, old) = match request.id {
                 Some(id) => (id, Some(file.hosts.get(&id).ok_or(NO_HOST)?)),
@@ -370,6 +391,7 @@ impl HostStore {
             let old_slot = old.and_then(|host| host.slot(id));
             let mut host = HostRecord {
                 name: name.into(),
+                group: group.map(str::to_owned),
                 host: endpoint.host.clone(),
                 port: endpoint.port,
                 username: endpoint.username.clone(),
@@ -638,6 +660,7 @@ mod tests {
         SaveHostRequest {
             id,
             name: "Server".into(),
+            group: None,
             host: "EXAMPLE.test".into(),
             port: 22,
             username: "user".into(),
@@ -687,6 +710,98 @@ mod tests {
             AuthMethod::Password,
             supplied,
         )
+    }
+
+    #[test]
+    fn legacy_host_files_and_save_requests_do_not_require_group_metadata() {
+        let (dir, _, store) = fixture();
+        let id = Uuid::new_v4();
+        let path = dir.path().join("hosts.json");
+        let mut record = serde_json::json!({
+            "name": "Legacy host", "host": "example.test", "port": 22, "username": "user",
+            "authMethod": "password"
+        });
+        let legacy_file = serde_json::json!({ "hosts": { (id.to_string()): record } });
+        fs::write(&path, legacy_file.to_string()).unwrap();
+        let profiles = serde_json::to_value(store.list().unwrap()).unwrap();
+        assert_eq!(profiles[0]["id"], id.to_string());
+        assert!(profiles[0].get("group").is_none());
+
+        record["id"] = serde_json::json!(id);
+        record["credential"] = serde_json::json!({ "type": "keep" });
+        let legacy_request = serde_json::from_value(record).unwrap();
+        let saved = serde_json::to_value(store.save(legacy_request).unwrap()).unwrap();
+        assert_eq!(saved["profile"]["id"], id.to_string());
+        assert!(saved["profile"].get("group").is_none());
+        let disk: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(disk["hosts"][id.to_string()].get("group").is_none());
+    }
+
+    #[test]
+    fn group_persists_and_can_be_renamed_or_cleared_without_changing_credentials() {
+        let (dir, backend, store) = fixture();
+        let path = dir.path().join("hosts.json");
+        let mut create = request(None, AuthMethod::Password, replacement("group-secret"));
+        create.group = Some("  生产环境  ".into());
+        let saved = store.save(create).unwrap();
+        assert_eq!(saved.profile.group.as_deref(), Some("生产环境"));
+        let id = saved.profile.id;
+        let slot = active_slot(&store, id);
+        let original_secret = backend.get(slot).ok().unwrap();
+        drop(store);
+
+        let store = HostStore::with_backend(path.clone(), Box::new(backend.clone()));
+        assert_eq!(store.list().unwrap()[0].group.as_deref(), Some("生产环境"));
+        let rename = serde_json::from_value(serde_json::json!({
+            "id": id, "name": "Server", "group": "Production / EU", "host": "example.test",
+            "port": 22, "username": "user", "authMethod": "password",
+            "credential": { "type": "keep" }
+        }))
+        .unwrap();
+        let response = serde_json::to_value(store.save(rename).unwrap()).unwrap();
+        assert_eq!(response["profile"]["group"], "Production / EU");
+        assert_eq!(response["profile"]["hasStoredCredential"], true);
+        assert_eq!(response["cleanupPending"], false);
+        let ipc = response.to_string();
+        assert!(!ipc.contains("credentialRef"));
+        assert!(!ipc.contains("group-secret"));
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains("group-secret"));
+        let disk: serde_json::Value = serde_json::from_str(&disk).unwrap();
+        assert_eq!(disk["hosts"][id.to_string()]["group"], "Production / EU");
+        assert!(active_slot(&store, id) == slot);
+        assert_eq!(
+            backend.get(slot).ok().unwrap().as_slice(),
+            original_secret.as_slice()
+        );
+        assert!(
+            matches!(resolve(&store, id, None), Ok((_, Auth::Password(value))) if value == "group-secret")
+        );
+
+        let mut clear_group = request(Some(id), AuthMethod::Password, CredentialUpdate::Keep);
+        clear_group.group = Some("  \t ".into());
+        let saved = serde_json::to_value(store.save(clear_group).unwrap()).unwrap();
+        assert!(saved["profile"].get("group").is_none());
+        let disk: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(disk["hosts"][id.to_string()].get("group").is_none());
+        assert!(active_slot(&store, id) == slot);
+    }
+
+    #[test]
+    fn group_matches_the_frontend_length_limit_and_rejects_control_characters() {
+        let (_dir, _, store) = fixture();
+        let mut valid = request(None, AuthMethod::Password, CredentialUpdate::Keep);
+        valid.group = Some("组".repeat(80));
+        assert!(store.save(valid).is_ok());
+        for group in ["组".repeat(81), "🖥".repeat(41), "Line\nbreak".into()] {
+            let mut invalid = request(None, AuthMethod::Password, CredentialUpdate::Keep);
+            invalid.group = Some(group);
+            assert_eq!(
+                store.save(invalid).err().as_deref(),
+                Some("主机分组名称无效。")
+            );
+        }
+        assert_eq!(store.list().unwrap().len(), 1);
     }
 
     #[test]

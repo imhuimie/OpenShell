@@ -1,4 +1,5 @@
 use openshell_ssh::{Endpoint, HostTrust};
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
@@ -15,12 +16,32 @@ pub(crate) struct TrustStore {
     pending: HashMap<String, (String, Instant)>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct KnownHost {
+    endpoint: String,
+    fingerprint: String,
+}
+
 impl TrustStore {
     pub(crate) fn new(path: PathBuf) -> Self {
         Self {
             path,
             pending: HashMap::new(),
         }
+    }
+
+    pub(crate) fn list(&self) -> Result<Vec<KnownHost>, String> {
+        let _lock = self
+            .lock()
+            .map_err(|_| "无法锁定主机信任记录。".to_owned())?;
+        Ok(self
+            .read_known()?
+            .into_iter()
+            .map(|(endpoint, fingerprint)| KnownHost {
+                endpoint,
+                fingerprint,
+            })
+            .collect())
     }
 
     pub(crate) fn prepare(
@@ -118,6 +139,39 @@ fn write_known(path: &Path, known: &BTreeMap<String, String>) -> io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_projects_only_persisted_endpoint_and_fingerprint_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known-hosts.json");
+        let mut store = TrustStore::new(path.clone());
+        let mut endpoint = Endpoint {
+            host: "::1".into(),
+            port: 2222,
+            username: "user".into(),
+        };
+        store.challenge(&endpoint, "SHA256:verified".into());
+        assert!(store.list().unwrap().is_empty());
+        assert!(!path.exists());
+        assert!(matches!(
+            store.prepare(&endpoint, Some("SHA256:verified")),
+            Ok(HostTrust::Known(_))
+        ));
+
+        endpoint.port = 22;
+        store.challenge(&endpoint, "SHA256:pending".into());
+        let before = fs::read(&path).unwrap();
+        let listed = serde_json::to_value(store.list().unwrap()).unwrap();
+        assert_eq!(
+            listed,
+            serde_json::json!([{ "endpoint": "[::1]:2222", "fingerprint": "SHA256:verified" }])
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(matches!(
+            store.prepare(&endpoint, Some("SHA256:pending")),
+            Ok(HostTrust::Known(_))
+        ));
+    }
 
     #[test]
     fn trust_requires_exact_challenge_and_persists_per_endpoint() {

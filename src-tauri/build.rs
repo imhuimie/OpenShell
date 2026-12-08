@@ -13,6 +13,7 @@ fn main() {
             "monitor_collect",
             "monitor_cancel",
             "diagnostic_run",
+            "known_hosts_list",
         ]),
     ))
     .expect("failed to prepare openshell desktop build");

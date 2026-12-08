@@ -3,22 +3,24 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="light dark" />
     <title>OpenShell</title>
     <style>
-      html, body { margin: 0; min-height: 100%; color: #e9f0f7; background: #101720; }
-      .startup { display: grid; grid-template-rows: 48px 1fr; min-height: 100vh; font: 14px "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }
-      .startup-header { display: flex; align-items: center; gap: 10px; padding: 0 16px; background: #151e2a; border-bottom: 1px solid #2b3949; }
-      .startup-mark { display: grid; place-items: center; width: 28px; height: 28px; color: #072c26; background: #63e1c0; border-radius: 7px; font: 700 16px Consolas, monospace; }
-      .startup-content { display: grid; place-content: center; text-align: center; }
-      .startup-content p { color: #9baec2; margin: 3px 0; }
+      html, body { margin: 0; min-height: 100%; color: #151a2b; background: #25293a; }
+      .startup { display: grid; grid-template: 44px 1fr / 178px 1fr; min-height: 100vh; background: #ebeff0; font: 14px "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }
+      .startup-header { grid-column: 1 / -1; display: flex; align-items: center; padding: 0 12px; color: #f5f6fa; background: #25293a; }
+      .startup-header strong { padding: 6px 11px; background: #3b4050; border-radius: 10px; }
+      .startup-nav { background: #f4f7f8; border-right: 1px solid #e1e7e9; }
+      .startup-content { display: grid; place-content: center; text-align: center; color: #536b79; }
+      @media (max-width: 870px) { .startup { grid-template-columns: 54px 1fr; } }
     </style>
   </head>
   <body>
     <div id="root">
       <section class="startup" aria-label="OpenShell">
-        <div class="startup-header"><span class="startup-mark" aria-hidden="true">&gt;_</span><strong>OpenShell</strong></div>
-        <div class="startup-content" role="status"><strong>正在打开工作区</strong><p>OpenShell 正在初始化</p></div>
+        <div class="startup-header"><strong>OpenShell</strong></div>
+        <div class="startup-nav" aria-hidden="true"></div>
+        <div class="startup-content" role="status">正在打开工作区…</div>
       </section>
     </div>
     <script type="module" src="/web/main.tsx"></script>

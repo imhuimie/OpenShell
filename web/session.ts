@@ -119,9 +119,9 @@ export class SshWorkspace {
     this.fit = new FitAddon();
     this.terminal = new Terminal({
       theme: {
-        background: '#101821', foreground: '#e6eef3', cursor: '#6dedc5', selectionBackground: '#365d65',
-        black: '#243340', brightBlack: '#8d9da7', red: '#f58287', brightRed: '#ffa9aa',
-        green: '#77d5a3', brightGreen: '#a6efc6', yellow: '#dfc37d', brightYellow: '#f7de9f',
+        background: '#151827', foreground: '#27db82', cursor: '#27db82', selectionBackground: '#254e52',
+        black: '#25293a', brightBlack: '#8d9da7', red: '#f15f91', brightRed: '#ff93ac',
+        green: '#27db82', brightGreen: '#72f0b1', yellow: '#dfc37d', brightYellow: '#f7de9f',
         blue: '#87aef8', brightBlue: '#afc9ff', magenta: '#d4a0ec', brightMagenta: '#e7c6f8',
         cyan: '#77d8dc', brightCyan: '#a0f1f2', white: '#dbe6ed', brightWhite: '#ffffff',
       },

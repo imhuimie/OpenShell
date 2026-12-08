@@ -1,7 +1,7 @@
 use crate::{
     hosts::{AuthMethod, HostCredential, HostStore},
     operations::{ActiveSession, Operations},
-    trust::TrustStore,
+    trust::{KnownHost, TrustStore},
 };
 use openshell_ssh::{self as ssh, Auth, Endpoint, SessionEvent, TerminalSize};
 use serde::{Deserialize, Serialize};
@@ -126,6 +126,14 @@ impl Sessions {
     pub(crate) fn operations(&self) -> &Arc<Operations> {
         &self.0.operations
     }
+}
+
+#[tauri::command]
+pub(crate) async fn known_hosts_list(state: State<'_, Sessions>) -> Result<Vec<KnownHost>, String> {
+    let shared = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || shared.trust.lock().unwrap().list())
+        .await
+        .map_err(|_| "无法读取主机信任记录。".to_owned())?
 }
 
 #[tauri::command]

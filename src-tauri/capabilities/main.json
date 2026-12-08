@@ -14,6 +14,12 @@
     "allow-ssh-close",
     "allow-monitor-collect",
     "allow-monitor-cancel",
-    "allow-diagnostic-run"
+    "allow-diagnostic-run",
+    "allow-known-hosts-list",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-close"
   ]
 }

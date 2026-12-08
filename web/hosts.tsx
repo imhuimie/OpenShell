@@ -1,9 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { Icon } from './icons';
+import { KeychainView } from './vault-tools';
 import { AuthMethods, CredentialFields, credentialLoader, type AuthMethod } from './credentials';
 import type { Address, Auth } from './session';
 
-export type HostProfile = Address & { id: string; name: string; authMethod: AuthMethod; hasStoredCredential: boolean };
+export type HostProfile = Address & { id: string; name: string; group?: string; authMethod: AuthMethod; hasStoredCredential: boolean };
+export type LibraryView = 'hosts' | 'keychain' | 'forwarding' | 'snippets' | 'known' | 'logs' | 'sftp';
 type CredentialAction = { type: 'keep' } | { type: 'clear' } | { type: 'replace'; secret: Auth };
 type SaveResult = { profile: HostProfile; cleanupPending: boolean };
 
@@ -26,10 +29,10 @@ export function errorMessage(error: unknown, fallback: string) {
   return typeof error === 'string' ? error : error instanceof Error ? error.message : fallback;
 }
 
-export function AddressFields({ initial, autoFocus = false }: { initial?: Address; autoFocus?: boolean }) {
+export function AddressFields({ initial }: { initial?: Partial<Address> }) {
   return <>
     <div className="address-fields">
-      <label>主机地址<input name="host" autoFocus={autoFocus} required maxLength={255} defaultValue={initial?.host} placeholder="主机名或 IP" spellCheck={false} autoCapitalize="none" /></label>
+      <label>主机地址<span className="address-entry"><span className="item-icon"><Icon name="server" size={18} /></span><input name="host" required maxLength={255} defaultValue={initial?.host} placeholder="主机名或 IP" spellCheck={false} autoCapitalize="none" /></span></label>
       <label>端口<input type="number" name="port" defaultValue={initial?.port ?? 22} min={1} max={65535} step={1} required /></label>
     </div>
     <label>用户名<input name="username" required maxLength={255} defaultValue={initial?.username} placeholder="SSH 用户名" spellCheck={false} autoCapitalize="none" /></label>
@@ -38,12 +41,16 @@ export function AddressFields({ initial, autoFocus = false }: { initial?: Addres
 
 type EditorState = { type: 'edit'; profile?: HostProfile } | { type: 'delete'; profile: HostProfile };
 
-export function HostLibrary({ desktop, openHost, openManual, openHostIds, atCapacity, connecting, onEditorChange }: {
+export function HostLibrary({ desktop, view, navigate, snippets, openHost, openManual, openHostIds, selectedHostId, atCapacity, connecting, onEditorChange }: {
   onEditorChange: (open: boolean) => void;
   desktop: boolean;
+  view: LibraryView;
+  navigate: (view: LibraryView) => void;
+  snippets: ReactNode;
   openHost: (profile: HostProfile) => void;
-  openManual: () => void;
+  openManual: (initial?: Partial<Address>) => void;
   openHostIds: Set<string>;
+  selectedHostId?: string;
   atCapacity: boolean;
   connecting: boolean;
 }) {
@@ -53,9 +60,13 @@ export function HostLibrary({ desktop, openHost, openManual, openHostIds, atCapa
   const [notice, setNotice] = useState('');
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [search, setSearch] = useState('');
+  const [group, setGroup] = useState<string | null>(null);
+  const [list, setList] = useState(false);
+  const [hostMenu, setHostMenu] = useState<string | null>(null);
   const editorTrigger = useRef<HTMLElement | null>(null);
 
-  function openEditor(next: EditorState, trigger: HTMLElement) {
+  function openEditor(next: EditorState, trigger: HTMLElement | null) {
+    setHostMenu(null);
     editorTrigger.current = trigger;
     setEditor(next);
     onEditorChange(true);
@@ -67,7 +78,30 @@ export function HostLibrary({ desktop, openHost, openManual, openHostIds, atCapa
     window.requestAnimationFrame(() => editorTrigger.current?.focus());
   }
   const query = search.trim().toLowerCase();
-  const visibleHosts = hosts.filter((host) => `${host.name} ${host.username} ${addressLabel(host)}`.toLowerCase().includes(query));
+  const groups = new Map<string, number>();
+  for (const host of hosts) if (host.group) groups.set(host.group, (groups.get(host.group) ?? 0) + 1);
+  const currentGroup = group && groups.has(group) ? group : null;
+  const visibleHosts = hosts.filter((host) => (!currentGroup || host.group === currentGroup)
+    && `${host.name} ${host.username} ${addressLabel(host)} ${host.group ?? ''}`.toLowerCase().includes(query));
+  const exactHosts = visibleHosts.filter((host) => [host.name, host.host, addressLabel(host), `${host.username}@${addressLabel(host)}`, `${host.username}@${host.host}`].some((value) => value.toLowerCase() === query));
+  const matchedHost = exactHosts.length === 1 ? exactHosts[0] : visibleHosts.length === 1 ? visibleHosts[0] : undefined;
+  const ambiguous = exactHosts.length > 1 || (!matchedHost && visibleHosts.length > 1 && !query.includes('@'));
+  const groupColors = Array.from(groups.keys()).sort((a, b) => a.localeCompare(b));
+  const activeId = selectedHostId ?? (editor?.type === 'edit' ? editor.profile?.id : undefined);
+  const canConnect = desktop && !atCapacity && !connecting && !editor;
+  const viewLabel = { hosts: '主机', keychain: '密钥库', forwarding: '端口转发', snippets: '命令片段', known: '已知主机', logs: '会话日志', sftp: 'SFTP' }[view];
+
+  function quickConnect(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!canConnect || !query || ambiguous) return;
+    if (matchedHost) { openHost(matchedHost); return; }
+    const value = search.trim().replace(/^ssh:\/\//i, '');
+    const matchAddress = /^(?:([^@\s]+)@)?(\[[^\]\s]+\]|[^\s@]+)$/.exec(value);
+    if (!matchAddress) { openManual(); return; }
+    const [, username, target] = matchAddress;
+    const withPort = /^(\[[^\]]+\]|[^:]+):(\d+)$/.exec(target!);
+    openManual({ host: (withPort?.[1] ?? target!).replace(/^\[|\]$/g, ''), username, port: withPort ? Number(withPort[2]) : 22 });
+  }
 
   async function load() {
     setLoading(true);
@@ -97,52 +131,134 @@ export function HostLibrary({ desktop, openHost, openManual, openHostIds, atCapa
     setNotice(cleanupPending ? '主机已删除。旧凭据未能立即清理，应用将在以后重试。' : '主机已删除。');
   }
 
-  return <section className="host-library" aria-labelledby="host-library-title">
-    <div className="library-inner">
-    <div className="library-heading">
-      <div><p className="eyebrow">SSH 工作区</p><h1 id="host-library-title">主机</h1><p>查找已保存的主机，或发起一次临时连接。</p></div>
-      <div className="library-actions">
-        <button className="button secondary" type="button" disabled={!desktop || loading || !!loadError || connecting} onClick={(event) => openEditor({ type: 'edit' }, event.currentTarget)}>新建主机</button>
-        <button className="button primary" type="button" disabled={!desktop || atCapacity || connecting || !!editor} onClick={openManual}>临时连接 <span aria-hidden="true">＋</span></button>
+  return <div className="vault-layout">
+    <nav className="vault-nav" aria-label="工作区">
+      {([
+        ['hosts', 'server', '主机'], ['keychain', 'key', '密钥库'], ['forwarding', 'forward', '端口转发'],
+        ['snippets', 'snippet', '命令片段'], ['known', 'fingerprint', '已知主机'], ['logs', 'clock', '会话日志'],
+      ] as const).map(([id, icon, label]) => <button className="nav-entry" type="button" key={id} title={label} disabled={connecting || !!editor}
+        aria-current={view === id ? 'page' : undefined} onClick={() => { setHostMenu(null); navigate(id); }}><Icon name={icon} /><span>{label}</span></button>)}
+    </nav>
+    {view === 'hosts' ? <section className="host-library vault-workspace" aria-labelledby="host-library-title" data-drawer={!!editor || connecting}>
+      <form className="library-search" onSubmit={quickConnect}>
+        <input type="search" aria-label="查找主机或输入 SSH 地址" placeholder="查找主机，或输入 user@hostname…" value={search} onChange={(event) => setSearch(event.target.value)} />
+        <button type="submit" disabled={!canConnect || !query || ambiguous}>连接</button>
+      </form>
+      <div className="workspace-toolbar">
+        <button className="tool-button tool-primary" type="button" disabled={!desktop || loading || !!loadError || connecting || !!editor} onClick={(event) => openEditor({ type: 'edit' }, event.currentTarget)}><Icon name="plus" />新建主机</button>
+        <button className="tool-button" type="button" disabled={!canConnect} onClick={() => openManual()}><Icon name="terminal" />临时连接</button>
+        <div className="toolbar-end">
+          <button className="icon-button" type="button" aria-label="刷新主机" title="刷新主机" disabled={!desktop || loading} onClick={() => { void load(); }}><Icon name="refresh" /></button>
+          <button className="icon-button" type="button" aria-label="网格视图" title="网格视图" aria-pressed={!list} onClick={() => setList(false)}><Icon name="grid" /></button>
+          <button className="icon-button" type="button" aria-label="列表视图" title="列表视图" aria-pressed={list} onClick={() => setList(true)}><Icon name="list" /></button>
+        </div>
+      </div>
+      <div className="library-content">
+        {currentGroup && <div className="breadcrumb"><button type="button" onClick={() => setGroup(null)}>全部主机</button><Icon name="chevronRight" size={12} /><span>{currentGroup}</span></div>}
+        {!currentGroup && !query && groups.size > 0 && <section className="item-section" aria-labelledby="host-groups-title">
+          <h2 className="section-title" id="host-groups-title">分组</h2>
+          <ul className={`item-grid ${list ? 'item-list' : ''}`}>
+            {groupColors.map((name) => <li className="item-card" key={name}>
+              <button className="item-target" type="button" onClick={() => setGroup(name)}>
+                <span className="item-icon"><Icon name="group" size={22} /></span><span className="item-copy"><strong>{name}</strong><small>{groups.get(name)} 台主机</small></span>
+              </button>
+            </li>)}
+          </ul>
+        </section>}
+        <h1 className="section-title" id="host-library-title">主机</h1>
+        {atCapacity && <p className="hint">已打开 16 个标签，请先关闭一个标签。</p>}
+        {loading && <p className="hint" role="status">正在加载主机…</p>}
+        {loadError && <p className="field-error" role="alert">{loadError}</p>}
+        {notice && <p className="library-notice" role="status">{notice}</p>}
+        {!loading && !loadError && !visibleHosts.length && <div className="workspace-empty">
+          <span className="item-icon"><Icon name={query ? 'search' : 'server'} size={22} /></span>
+          <h2>{query ? '没有匹配的主机' : '还没有主机'}</h2>
+          <p>{!desktop ? '请打开 OpenShell 桌面应用连接 SSH。' : query ? '换一个关键词，或直接连接输入的 SSH 地址。' : '新建主机后，即可在此快速连接。可在主机详情中填写分组。'}</p>
+        </div>}
+        <ul className={`item-grid ${list ? 'item-list' : ''}`}>
+          {visibleHosts.map((profile) => {
+            const inUse = openHostIds.has(profile.id);
+            const selected = activeId === profile.id;
+            return <li key={profile.id} className={`item-card host-card${selected ? ' card-selected' : ''}${hostMenu === profile.id ? ' menu-open' : ''}`}>
+              <button className="item-target" type="button" disabled={!canConnect || loading} onClick={() => openHost(profile)} aria-label={`连接 ${profile.name}`}>
+                <span className="item-icon" data-color={profile.group ? groupColors.indexOf(profile.group) % 5 : undefined}><Icon name="server" size={21} /></span>
+                <span className="item-copy"><strong>{profile.name}</strong><small>ssh, {profile.username}, {profile.port === 22 ? profile.host : addressLabel(profile)}</small></span>
+              </button>
+              <div className="card-menu" onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setHostMenu(null); }} onKeyDown={(event) => {
+                if (event.key === 'Escape' && hostMenu === profile.id) { event.currentTarget.querySelector('button')?.focus(); setHostMenu(null); }
+              }}>
+                <button className="icon-button" type="button" title={inUse ? '请先关闭此主机的连接标签' : '主机操作'} aria-label={`${profile.name} 的操作`} aria-expanded={hostMenu === profile.id}
+                  disabled={loading || inUse || connecting || !!editor} onClick={() => setHostMenu((value) => value === profile.id ? null : profile.id)}><Icon name="ellipsis" /></button>
+                {hostMenu === profile.id && <div className="menu-popover">
+                  <button type="button" onClick={(event) => openEditor({ type: 'edit', profile }, event.currentTarget.parentElement?.previousElementSibling as HTMLElement | null)}><Icon name="pencil" />编辑主机</button>
+                  <button type="button" onClick={(event) => openEditor({ type: 'delete', profile }, event.currentTarget.parentElement?.previousElementSibling as HTMLElement | null)}><Icon name="trash" />删除主机</button>
+                </div>}
+              </div>
+            </li>;
+          })}
+        </ul>
+      </div>
+    </section> : view === 'snippets' ? snippets : view === 'keychain' ? <KeychainView hosts={hosts} desktop={desktop} addressLabel={addressLabel} editHost={(profile) => {
+      if (editor || loading || loadError) return;
+      if (!openHostIds.has(profile.id)) openEditor({ type: 'edit', profile }, document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      else setNotice('请先关闭此主机的连接标签，再编辑凭据。');
+    }} /> : view === 'known' ? <KnownHosts desktop={desktop} /> : <section className="vault-workspace" aria-label={viewLabel}>
+      <div className="workspace-toolbar"><h1 className="section-title">{viewLabel}</h1></div>
+      <div className="library-content"><div className="workspace-empty">
+        <span className="item-icon"><Icon name={view === 'sftp' ? 'folder' : view === 'forwarding' ? 'forward' : 'clock'} size={22} /></span>
+        <h2>{view === 'logs' ? '终端历史不写入磁盘' : `${viewLabel}尚未实现`}</h2>
+        <p>{view === 'logs' ? '终端输出可在对应的会话标签内回看。' : '当前版本支持交互式 SSH。'}</p>
+        <button className="tool-button" type="button" onClick={() => navigate('hosts')}>返回主机</button>
+      </div></div>
+    </section>}
+    {notice && view === 'keychain' && <p className="vault-feedback" role="status">{notice}</p>}
+    {editor && <HostEditor editor={editor} defaultGroup={currentGroup} dismiss={dismissEditor} saved={saved} deleted={deleted} />}
+  </div>;
+}
+
+type KnownHost = { endpoint: string; fingerprint: string };
+
+function KnownHosts({ desktop }: { desktop: boolean }) {
+  const [records, setRecords] = useState<KnownHost[]>([]);
+  const [search, setSearch] = useState('');
+  const [loading, setLoading] = useState(desktop);
+  const [error, setError] = useState('');
+  async function load() {
+    setLoading(true);
+    setError('');
+    try { setRecords(await invoke<KnownHost[]>('known_hosts_list')); }
+    catch (reason) { setError(errorMessage(reason, '无法读取已知主机。')); }
+    finally { setLoading(false); }
+  }
+  useEffect(() => { if (desktop) void load(); }, [desktop]);
+  const query = search.trim().toLowerCase();
+  const visible = records.filter(({ endpoint, fingerprint }) => `${endpoint} ${fingerprint}`.toLowerCase().includes(query));
+  return <section className="vault-workspace" aria-labelledby="known-hosts-title">
+    <div className="workspace-toolbar">
+      <h1 className="section-title" id="known-hosts-title">已知主机</h1>
+      <div className="toolbar-end">
+        <label className="known-search"><Icon name="search" /><input type="search" aria-label="搜索已知主机" placeholder="搜索主机或指纹" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
+        <button type="button" className="icon-button" aria-label="刷新已知主机" title="刷新已知主机" disabled={!desktop || loading} onClick={() => { void load(); }}><Icon name="refresh" /></button>
       </div>
     </div>
-    <label className="library-search">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
-      <input type="search" aria-label="搜索主机" placeholder="搜索主机" value={search} onChange={(event) => setSearch(event.target.value)} />
-    </label>
-    {!desktop && <p className="library-empty">浏览器只能预览界面，请打开桌面应用连接 SSH。</p>}
-    {atCapacity && <p className="hint">已打开 16 个标签，请先关闭一个标签。</p>}
-    {desktop && <div className="library-list-heading"><p className="library-label">已保存的主机</p>
-      {!loadError && <button className="button secondary small" type="button" disabled={loading} onClick={() => { void load(); }}>刷新</button>}
-    </div>}
-    {loading && <p className="hint" role="status">正在加载主机…</p>}
-    {loadError && <><p className="field-error" role="alert">{loadError}</p><button className="button secondary small" type="button" onClick={() => { void load(); }}>重新加载</button></>}
-    {desktop && !loading && !loadError && !visibleHosts.length && <p className="library-empty">{hosts.length ? '没有匹配的主机。' : '还没有保存的主机。新建后就能从这里发起连接。'}</p>}
-    {notice && <p className="library-notice" role="status">{notice}</p>}
-    <ul className="host-list">
-      {visibleHosts.map((profile) => {
-        const inUse = openHostIds.has(profile.id);
-        return <li key={profile.id} className="host-card">
-          <button className="host-target" type="button" disabled={loading || atCapacity || connecting || !!editor} onClick={() => openHost(profile)} aria-label={`连接 ${profile.name}`}>
-            <span className="host-icon" aria-hidden="true"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h1m-1 10h1"/></svg></span>
-            <span className="host-text"><strong>{profile.name}</strong><span>{profile.username}@{addressLabel(profile)}</span></span>
-            <span className="host-arrow" aria-hidden="true">↗</span>
-          </button>
-          <div className="host-actions">
-            <span>{profile.hasStoredCredential ? '有已存凭据' : '需输入凭据'}</span>
-            <button type="button" disabled={loading || inUse || connecting || !!editor} title={inUse ? '请先关闭此主机的连接标签' : undefined} aria-label={`编辑 ${profile.name}`} onClick={(event) => openEditor({ type: 'edit', profile }, event.currentTarget)}>编辑</button>
-            <button type="button" disabled={loading || inUse || connecting || !!editor} title={inUse ? '请先关闭此主机的连接标签' : undefined} aria-label={`删除 ${profile.name}`} onClick={(event) => openEditor({ type: 'delete', profile }, event.currentTarget)}>删除</button>
-          </div>
-        </li>;
-      })}
-    </ul>
+    <div className="library-content">
+      {loading && <p className="hint" role="status">正在读取主机指纹…</p>}
+      {error && <p className="field-error" role="alert">{error}</p>}
+      {!loading && !error && !visible.length && <div className="workspace-empty">
+        <span className="item-icon"><Icon name="fingerprint" size={22} /></span>
+        <h2>{query ? '没有匹配的主机指纹' : '还没有已知主机'}</h2>
+        <p>{desktop ? '首次连接时核对并确认的 SSH 指纹会显示在这里。' : '请在桌面应用中查看已信任的指纹。'}</p>
+      </div>}
+      <ul className="known-list">{!error && visible.map(({ endpoint, fingerprint }) => <li className="item-card" key={endpoint}>
+        <span className="item-icon"><Icon name="fingerprint" size={21} /></span><div><strong>{endpoint}</strong><code>{fingerprint}</code></div>
+      </li>)}</ul>
     </div>
-    {editor && <HostEditor editor={editor} dismiss={dismissEditor} saved={saved} deleted={deleted} />}
   </section>;
 }
 
-function HostEditor({ editor, dismiss, saved, deleted }: {
+function HostEditor({ editor, defaultGroup, dismiss, saved, deleted }: {
   editor: EditorState;
+  defaultGroup: string | null;
   dismiss: () => void;
   saved: (result: SaveResult) => void;
   deleted: (id: string, cleanupPending: boolean) => void;
@@ -154,11 +270,12 @@ function HostEditor({ editor, dismiss, saved, deleted }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const dialog = useRef<HTMLDialogElement>(null);
+  const drawer = useRef<HTMLElement>(null);
   const canKeep = sameEndpoint && method === profile?.authMethod;
 
   useEffect(() => {
     const element = dialog.current;
-    if (!element) return;
+    if (!element) { drawer.current?.querySelector('input')?.focus(); return; }
     element.showModal();
     return () => { element.close(); };
   }, []);
@@ -185,7 +302,7 @@ function HostEditor({ editor, dismiss, saved, deleted }: {
         ? { type: 'replace', secret: await credentialLoader(fields, method)() }
         : { type: credential };
       saved(await invoke<SaveResult>('hosts_save', {
-        request: { id: profile?.id ?? null, name, ...address, authMethod: method, credential: action },
+        request: { id: profile?.id ?? null, name, group: String(fields.get('group') ?? '').trim() || null, ...address, authMethod: method, credential: action },
       }));
     } catch (reason) {
       setError(errorMessage(reason, '无法更新主机资料，请重试。'));
@@ -201,23 +318,31 @@ function HostEditor({ editor, dismiss, saved, deleted }: {
       setSameEndpoint(String(fields.get('host') ?? '').trim() === profile.host
         && Number(fields.get('port')) === profile.port && String(fields.get('username') ?? '').trim() === profile.username);
     }}>
-      {editor.type === 'delete' ? <p>删除「{editor.profile.name}」的主机记录及其已保存的凭据？已信任的主机指纹不会随记录删除。</p> :
-        <fieldset className="form-fields" disabled={busy}>
-          <AddressFields initial={profile} autoFocus />
-          <label>名称<input name="name" maxLength={120} required defaultValue={profile?.name} placeholder="例如：开发服务器" /></label>
-          <AuthMethods value={method} change={setMethod} />
-          <fieldset className="credential-options">
-            <legend>凭据存储</legend>
-            {profile?.hasStoredCredential && <label><input type="radio" name="credential" checked={credential === 'keep'} disabled={!canKeep} onChange={() => setCredential('keep')} />保留已保存的凭据</label>}
-            <label><input type="radio" name="credential" checked={credential === 'clear'} onChange={() => setCredential('clear')} />{profile?.hasStoredCredential ? '移除旧凭据，以后连接时输入' : '不保存，连接时输入'}</label>
-            <label><input type="radio" name="credential" checked={credential === 'replace'} onChange={() => setCredential('replace')} />{profile?.hasStoredCredential ? '替换为新凭据' : '将凭据保存到系统凭据库'}</label>
-            {profile?.hasStoredCredential && !canKeep && <p className="hint">连接身份已变更，请明确选择移除或替换旧凭据。</p>}
+      <div className={editor.type === 'delete' ? undefined : 'drawer-body'}>
+        {editor.type === 'delete' ? <p>删除「{editor.profile.name}」的主机记录及其已保存的凭据？已信任的主机指纹不会随记录删除。</p> : <>
+          <div className="drawer-vault"><Icon name="vault" />本地工作区</div>
+          <fieldset className="form-fields" disabled={busy}>
+            <div className="drawer-section"><h3>地址</h3><AddressFields initial={profile} /></div>
+            <div className="drawer-section"><h3>常规</h3>
+              <label>名称<input name="name" maxLength={120} required defaultValue={profile?.name} placeholder="例如：开发服务器" /></label>
+              <label>分组<input name="group" maxLength={80} defaultValue={profile?.group ?? (profile ? undefined : defaultGroup ?? undefined)} placeholder="输入分组名称（可选）" /></label>
+            </div>
+            <div className="drawer-section"><h3>SSH 凭据</h3>
+              <AuthMethods value={method} change={setMethod} />
+              <fieldset className="credential-options">
+                <legend>凭据存储</legend>
+                {profile?.hasStoredCredential && <label><input type="radio" name="credential" checked={credential === 'keep'} disabled={!canKeep} onChange={() => setCredential('keep')} />保留已保存的凭据</label>}
+                <label><input type="radio" name="credential" checked={credential === 'clear'} onChange={() => setCredential('clear')} />{profile?.hasStoredCredential ? '移除旧凭据，以后连接时输入' : '不保存，连接时输入'}</label>
+                <label><input type="radio" name="credential" checked={credential === 'replace'} onChange={() => setCredential('replace')} />{profile?.hasStoredCredential ? '替换为新凭据' : '将凭据保存到系统凭据库'}</label>
+                {profile?.hasStoredCredential && !canKeep && <p className="hint">连接身份已变更，请明确选择移除或替换旧凭据。</p>}
+              </fieldset>
+              {credential === 'replace' && <CredentialFields key={method} method={method} />}
+            </div>
           </fieldset>
-          {credential === 'replace' && <CredentialFields key={method} method={method} />}
-        </fieldset>
-      }
-      {error && <p className="field-error" role="alert">{error}</p>}
-      <div className="dialog-actions">
+        </>}
+        {error && <p className="field-error" role="alert">{error}</p>}
+      </div>
+      <div className={editor.type === 'delete' ? 'dialog-actions' : 'drawer-footer'}>
         <button className="button secondary" type="button" onClick={dismiss} disabled={busy}>取消</button>
         <button className={`button ${editor.type === 'delete' ? 'destructive' : 'primary'}`} type="submit" disabled={busy}>
           {editor.type === 'delete' ? busy ? '正在删除…' : '删除主机' : busy ? '正在保存…' : '保存主机'}
@@ -230,13 +355,13 @@ function HostEditor({ editor, dismiss, saved, deleted }: {
     if (!busy) dismiss();
   }}>{heading}{form}</dialog>;
 
-  return <aside className="side-drawer host-editor" aria-labelledby="host-dialog-title" onKeyDown={(event) => {
+  return <aside className="side-drawer host-editor" ref={drawer} aria-labelledby="host-dialog-title" onKeyDown={(event) => {
     if (event.key === 'Escape' && !busy) { event.stopPropagation(); dismiss(); }
   }}>
     <div className="drawer-header">
-      <div className="connection-heading"><p className="eyebrow">主机档案</p>{heading}<p>保存连接信息，便于下次直接选用。</p></div>
-      <button type="button" className="drawer-close" aria-label="关闭主机面板" disabled={busy} onClick={dismiss}>×</button>
+      {heading}
+      <button type="button" className="icon-button drawer-close" aria-label="关闭主机面板" disabled={busy} onClick={dismiss}><Icon name="collapse" size={19} /></button>
     </div>
-    <div className="drawer-body">{form}</div>
+    {form}
   </aside>;
 }
