@@ -7,6 +7,7 @@ const shapes = {
   terminal: <><rect x="3" y="5" width="18" height="14" rx="3" /><path d="m7 9 3 3-3 3m6 0h4" /></>,
   folder: <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />,
   group: <><rect x="3" y="3" width="11" height="11" rx="1.5" /><rect x="10" y="10" width="11" height="11" rx="1.5" /><path d="M3 17v3a1 1 0 0 0 1 1h3m10-18h3a1 1 0 0 1 1 1v3" /></>,
+  tag: <><path d="M3 4h8l10 10-7 7L3 10V4Z" /><path d="M7 8h.01" strokeWidth="3" /></>,
   key: <><circle cx="9" cy="7.5" r="4.5" /><path d="M9 12v9m0-4h3m-3 3h3" /></>,
   forward: <><path d="M4 18v-2a5 5 0 0 1 5-5h9m-4-4 4 4-4 4m4-12 4 4-4 4" /></>,
   snippet: <path d="M9 4H8a2 2 0 0 0-2 2v3l-3 3 3 3v3a2 2 0 0 0 2 2h1m6-16h1a2 2 0 0 1 2 2v3l3 3-3 3v3a2 2 0 0 1-2 2h-1" />,

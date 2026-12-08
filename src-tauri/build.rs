@@ -14,6 +14,12 @@ fn main() {
             "monitor_cancel",
             "diagnostic_run",
             "known_hosts_list",
+            "keys_list",
+            "keys_generate",
+            "keys_delete",
+            "session_logs_list",
+            "session_logs_read",
+            "session_logs_delete",
         ]),
     ))
     .expect("failed to prepare openshell desktop build");

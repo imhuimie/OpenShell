@@ -9,12 +9,13 @@ export type Auth =
   | { type: 'password'; password: string }
   | { type: 'privateKey'; key: string; passphrase: string | null };
 export type Connection =
-  | { type: 'manual'; address: Address; loadAuth: () => Promise<Auth> }
-  | { type: 'saved'; address: Address; hostId: string; authMethod: Auth['type']; loadAuth: () => Promise<Auth | null> };
+  | { type: 'manual'; address: Address; recordLog: boolean; loadAuth: () => Promise<Auth> }
+  | { type: 'saved'; address: Address; hostId: string; authMethod: Auth['type']; recordLog: boolean; loadAuth: () => Promise<Auth | null> };
 
 type SessionEvent =
   | { type: 'ready' }
   | { type: 'output'; sequence: number; bytes: number[] }
+  | { type: 'logWarning'; message: string }
   | { type: 'unknownHost'; fingerprint: string }
   | { type: 'hostKeyChanged'; expected: string; actual: string }
   | { type: 'closed'; code: number | null }
@@ -106,6 +107,7 @@ export class SshWorkspace {
     private readonly showStatus: (status: Status) => void,
     private readonly showOverflow: (overflow: boolean) => void,
     private readonly mac: boolean,
+    private readonly showLogWarning: (message: string) => void,
   ) {
     this.openTerminal();
     this.observer = new ResizeObserver(this.scheduleMeasure);
@@ -216,7 +218,7 @@ export class SshWorkspace {
       const onEvent = new Channel<SessionEvent>((event) => this.receive(session, event));
       session.registration = invoke<void>(connectionArgs.command, {
         id: session.id,
-        request: { ...connectionArgs.request, size, confirmedFingerprint },
+        request: { ...connectionArgs.request, size, confirmedFingerprint, recordLog: connection.recordLog },
         onEvent,
       });
       this.showStatus({ type: 'connecting', address });
@@ -231,6 +233,7 @@ export class SshWorkspace {
   private receive(session: Session, event: SessionEvent) {
     if (this.session !== session) return;
     const { address } = session;
+    if (event.type === 'logWarning') { this.showLogWarning(event.message); return; }
     if (session.phase === 'closing' || session.phase === 'closeFailed') {
       if (event.type === 'closed' || event.type === 'error' || event.type === 'unknownHost' || event.type === 'hostKeyChanged') {
         this.finishClose(session);

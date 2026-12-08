@@ -1,6 +1,7 @@
 use crate::{
     hosts::{AuthMethod, HostCredential, HostStore},
     operations::{ActiveSession, Operations},
+    session_logs::{LogSummary, Recorder, SessionLogs},
     trust::{KnownHost, TrustStore},
 };
 use openshell_ssh::{self as ssh, Auth, Endpoint, SessionEvent, TerminalSize};
@@ -37,6 +38,8 @@ pub(crate) struct ConnectRequest {
     auth: HostCredential,
     size: Size,
     confirmed_fingerprint: Option<String>,
+    #[serde(default)]
+    record_log: bool,
 }
 
 #[derive(Deserialize)]
@@ -50,6 +53,8 @@ pub(crate) struct SavedConnectRequest {
     auth: Option<HostCredential>,
     size: Size,
     confirmed_fingerprint: Option<String>,
+    #[serde(default)]
+    record_log: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -85,6 +90,7 @@ pub(crate) enum Event {
     HostKeyChanged { expected: String, actual: String },
     Closed { code: Option<u32> },
     Error { message: String },
+    LogWarning { message: String },
 }
 
 pub(crate) struct Sessions(Arc<Shared>);
@@ -93,6 +99,7 @@ struct Shared {
     entries: Mutex<HashMap<Uuid, Control>>,
     trust: Mutex<TrustStore>,
     operations: Arc<Operations>,
+    logs: SessionLogs,
 }
 
 struct Control {
@@ -111,11 +118,12 @@ struct Receivers {
 }
 
 impl Sessions {
-    pub(crate) fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(trust_path: PathBuf, log_path: PathBuf) -> Self {
         Self(Arc::new(Shared {
             entries: Mutex::new(HashMap::new()),
-            trust: Mutex::new(TrustStore::new(path)),
+            trust: Mutex::new(TrustStore::new(trust_path)),
             operations: Arc::new(Operations::default()),
+            logs: SessionLogs::new(log_path),
         }))
     }
 
@@ -137,6 +145,41 @@ pub(crate) async fn known_hosts_list(state: State<'_, Sessions>) -> Result<Vec<K
 }
 
 #[tauri::command]
+pub(crate) async fn session_logs_list(
+    state: State<'_, Sessions>,
+) -> Result<Vec<LogSummary>, String> {
+    let logs = state.0.logs.clone();
+    tauri::async_runtime::spawn_blocking(move || logs.list())
+        .await
+        .map_err(|_| "无法列出本地会话日志。".to_owned())?
+        .map_err(str::to_owned)
+}
+
+#[tauri::command]
+pub(crate) async fn session_logs_read(
+    state: State<'_, Sessions>,
+    id: Uuid,
+) -> Result<String, String> {
+    let logs = state.0.logs.clone();
+    tauri::async_runtime::spawn_blocking(move || logs.read(id))
+        .await
+        .map_err(|_| "无法读取本地会话日志。".to_owned())?
+        .map_err(str::to_owned)
+}
+
+#[tauri::command]
+pub(crate) async fn session_logs_delete(
+    state: State<'_, Sessions>,
+    id: Uuid,
+) -> Result<(), String> {
+    let logs = state.0.logs.clone();
+    tauri::async_runtime::spawn_blocking(move || logs.delete(id))
+        .await
+        .map_err(|_| "无法删除本地会话日志。".to_owned())?
+        .map_err(str::to_owned)
+}
+
+#[tauri::command]
 pub(crate) async fn ssh_connect(
     state: State<'_, Sessions>,
     id: Uuid,
@@ -151,6 +194,7 @@ pub(crate) async fn ssh_connect(
         id,
         size,
         request.confirmed_fingerprint,
+        request.record_log,
         on_event,
         async move { Ok((endpoint, auth)) },
     )
@@ -172,6 +216,7 @@ pub(crate) async fn ssh_connect_saved(
         id,
         size,
         request.confirmed_fingerprint,
+        request.record_log,
         on_event,
         async move {
             tauri::async_runtime::spawn_blocking(move || {
@@ -193,6 +238,7 @@ fn start_session(
     id: Uuid,
     size: Size,
     confirmed_fingerprint: Option<String>,
+    record_log: bool,
     on_event: Channel<Event>,
     resolve: impl std::future::Future<Output = Result<(Endpoint, Auth), String>> + Send + 'static,
 ) -> Result<(), String> {
@@ -248,7 +294,10 @@ fn start_session(
                 size: size_rx,
                 ack,
             };
-            run(&shared, id, endpoint, auth, trust, receivers, &on_event).await
+            run(
+                &shared, id, endpoint, auth, trust, receivers, record_log, &on_event,
+            )
+            .await
         };
         let result = tokio::select! {
             biased;
@@ -367,6 +416,7 @@ async fn run(
     auth: Auth,
     trust: ssh::HostTrust,
     mut rx: Receivers,
+    record_log: bool,
     events: &Channel<Event>,
 ) -> Option<Event> {
     let size = (*rx.size.borrow_and_update()).into();
@@ -394,12 +444,22 @@ async fn run(
         live
     };
     events.send(Event::Ready).ok()?;
+    let mut recorder = if record_log {
+        let events = events.clone();
+        shared.logs.record(&live.endpoint, move |message| {
+            let _ = events.send(Event::LogWarning {
+                message: message.into(),
+            });
+        })
+    } else {
+        None
+    };
 
     let writer = session.writer();
     let mut input = rx.input;
     let mut size = rx.size;
     let result = tokio::select! {
-        event = forward_output(&mut session, rx.ack, events) => event,
+        event = forward_output(&mut session, rx.ack, events, recorder.as_mut()) => event,
         event = async {
             while let Some(bytes) = input.recv().await {
                 match time::timeout(IO_TIMEOUT, writer.write(&bytes)).await {
@@ -422,6 +482,7 @@ async fn run(
             None
         } => event,
     };
+    drop(recorder);
     live.stopped.cancel();
     drop(live);
     drop(writer);
@@ -433,6 +494,7 @@ async fn forward_output(
     session: &mut ssh::Session,
     mut ack: mpsc::Receiver<u32>,
     events: &Channel<Event>,
+    mut recorder: Option<&mut Recorder>,
 ) -> Option<Event> {
     let mut sequence = 0u32;
     loop {
@@ -456,6 +518,9 @@ async fn forward_output(
                 }
                 Err(_) => break,
             }
+        }
+        if let Some(recorder) = recorder.as_deref_mut() {
+            recorder.output(&bytes);
         }
         sequence = sequence.wrapping_add(1);
         events.send(Event::Output { sequence, bytes }).ok()?;
@@ -498,6 +563,41 @@ fn message(text: &str) -> Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_requests_only_record_with_explicit_opt_in() {
+        let base = serde_json::json!({
+            "host": "example.test", "port": 22, "username": "demo",
+            "size": { "cols": 80, "rows": 24 },
+        });
+        let mut manual = base.clone();
+        manual["auth"] = serde_json::json!({ "type": "password", "password": "fake" });
+        let mut saved = base;
+        saved["hostId"] = serde_json::json!(Uuid::new_v4());
+        saved["authMethod"] = serde_json::json!("password");
+        assert!(
+            !serde_json::from_value::<ConnectRequest>(manual.clone())
+                .unwrap()
+                .record_log
+        );
+        assert!(
+            !serde_json::from_value::<SavedConnectRequest>(saved.clone())
+                .unwrap()
+                .record_log
+        );
+        manual["recordLog"] = serde_json::json!(true);
+        saved["recordLog"] = serde_json::json!(true);
+        assert!(
+            serde_json::from_value::<ConnectRequest>(manual)
+                .unwrap()
+                .record_log
+        );
+        assert!(
+            serde_json::from_value::<SavedConnectRequest>(saved)
+                .unwrap()
+                .record_log
+        );
+    }
 
     #[test]
     fn endpoints_are_canonicalized_and_reject_invalid_hosts() {

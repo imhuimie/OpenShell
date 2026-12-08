@@ -1,5 +1,7 @@
-import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { HostProfile } from './hosts';
+import { DismissibleDrawer } from './drawer';
 import { Icon } from './icons';
 import './vault-tools.css';
 
@@ -80,17 +82,15 @@ function SearchBox({ value, change, label, disabled }: { value: string; change: 
   </label>;
 }
 
-function Drawer({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
+export function VaultDrawer({ title, close, children, locked = false }: { title: string; close: () => void; children: ReactNode; locked?: boolean }) {
   const titleId = useId();
-  return <aside className="side-drawer vault-drawer" aria-labelledby={titleId} onKeyDown={(event) => {
-    if (event.key === 'Escape') { event.stopPropagation(); close(); }
-  }}>
+  return <DismissibleDrawer className="side-drawer vault-drawer" aria-labelledby={titleId} dismiss={close} lockOutside={locked}>
     <header className="drawer-header">
       <h2 id={titleId}>{title}</h2>
-      <button className="icon-button vault-close" type="button" aria-label={`关闭${title}面板`} onClick={close}>×</button>
+      <button className="icon-button vault-close" type="button" aria-label={`关闭${title}面板`} disabled={locked} onClick={close}>×</button>
     </header>
     {children}
-  </aside>;
+  </DismissibleDrawer>;
 }
 
 function FeedbackMessage({ feedback }: { feedback: Feedback | null }) {
@@ -229,7 +229,7 @@ function SnippetEditor({ snippet, groups, close, save, remove }: SnippetActions 
     }
   }
 
-  return <Drawer title={snippet.id ? '编辑片段' : '新建片段'} close={close}>
+  return <VaultDrawer title={snippet.id ? '编辑片段' : '新建片段'} close={close} locked={confirmDelete}>
     <form className="vault-drawer-form" noValidate onSubmit={submit}>
       <div className="drawer-body">
         <div className="drawer-section vault-fields">
@@ -259,24 +259,72 @@ function SnippetEditor({ snippet, groups, close, save, remove }: SnippetActions 
         <button className="tool-button vault-primary" type="submit" disabled={confirmDelete}>保存片段</button>
       </footer>
     </form>
-  </Drawer>;
+  </VaultDrawer>;
 }
+
+export type GeneratedKey = { id: string; label: string; publicKey: string; fingerprint: string };
 
 export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts: HostProfile[]; desktop: boolean; editHost: (host: HostProfile) => void; addressLabel: (host: HostProfile) => string }) {
   const [search, setSearch] = useState('');
-  const [drawer, setDrawer] = useState<{ type: 'choose' } | { type: 'details'; hostId: string } | null>(null);
+  const [drawer, setDrawer] = useState<{ type: 'choose' | 'generate' } | { type: 'details'; hostId: string } | { type: 'key'; keyId: string } | null>(null);
   const [hostChoice, setHostChoice] = useState('');
+  const [keys, setKeys] = useState<GeneratedKey[]>([]);
+  const [loadingKeys, setLoadingKeys] = useState(desktop);
+  const [busy, setBusy] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [loadError, setLoadError] = useState('');
   const trigger = useRef<HTMLButtonElement | null>(null);
+  const newKeyButton = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   const privateKeyHosts = desktop ? hosts.filter((host) => host.authMethod === 'privateKey') : [];
   const query = search.trim().toLowerCase();
   const visible = privateKeyHosts.filter((host) => `${host.name} ${host.username} ${addressLabel(host)}`.toLowerCase().includes(query));
   const selected = drawer?.type === 'details' ? privateKeyHosts.find(({ id }) => id === drawer.hostId) : undefined;
   const chosen = hosts.find(({ id }) => id === hostChoice);
+  const visibleKeys = keys.filter((key) => `${key.label} ${key.fingerprint}`.toLowerCase().includes(query));
+  const activeKey = drawer?.type === 'key' ? keys.find(({ id }) => id === drawer.keyId) : undefined;
+
+  async function loadKeys() {
+    setLoadingKeys(true);
+    setLoadError('');
+    try { setKeys(await invoke<GeneratedKey[]>('keys_list')); }
+    catch (error) { setLoadError(failureMessage(error, '无法读取独立密钥。')); }
+    finally { setLoadingKeys(false); }
+  }
+  useEffect(() => { if (desktop) void loadKeys(); }, [desktop]);
 
   function closeDrawer() {
     setDrawer(null);
-    requestAnimationFrame(() => trigger.current?.focus());
+    setConfirmDelete(false);
+    setFeedback(null);
+    requestAnimationFrame(() => (trigger.current?.isConnected ? trigger.current : newKeyButton.current)?.focus());
+  }
+
+  async function generate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    const label = String(new FormData(event.currentTarget).get('label') ?? '').trim();
+    if (!label) { setFeedback({ text: '请输入密钥名称。', error: true }); return; }
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const created = await invoke<GeneratedKey>('keys_generate', { label });
+      setKeys((current) => [...current, created]);
+      setDrawer({ type: 'key', keyId: created.id });
+    } catch (error) { setFeedback({ text: failureMessage(error, '无法生成密钥。'), error: true }); }
+    finally { setBusy(false); }
+  }
+
+  async function remove(key: GeneratedKey) {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await invoke('keys_delete', { id: key.id });
+      setKeys((current) => current.filter(({ id }) => id !== key.id));
+      closeDrawer();
+    } catch (error) { setFeedback({ text: failureMessage(error, '无法删除此密钥。'), error: true }); }
+    finally { setBusy(false); }
   }
 
   function chooseHost(host: HostProfile) {
@@ -288,7 +336,11 @@ export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts
   return <section className="vault-workspace vault-tools" aria-labelledby={titleId}>
     <div className="vault-library">
       <div className="workspace-toolbar">
-        <button className="tool-button vault-primary" type="button" disabled={!desktop || !hosts.length} onClick={(event) => {
+        <button ref={newKeyButton} className="tool-button vault-primary" type="button" disabled={!desktop || loadingKeys || !!loadError} onClick={(event) => {
+          trigger.current = event.currentTarget;
+          setDrawer({ type: 'generate' });
+        }}><Icon name="plus" />生成密钥</button>
+        <button className="tool-button" type="button" disabled={!desktop || !hosts.length} onClick={(event) => {
           trigger.current = event.currentTarget;
           setHostChoice(hosts.length === 1 ? hosts[0]!.id : '');
           setDrawer({ type: 'choose' });
@@ -297,6 +349,19 @@ export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts
       </div>
       <div className="library-content">
         <h1 className="section-title" id={titleId}>SSH 私钥</h1>
+        <section className="item-section" aria-label="独立密钥">
+          <h2 className="section-title">独立密钥</h2>
+          {loadingKeys && <p className="hint" role="status">正在加载密钥…</p>}
+          {loadError && <><p className="field-error" role="alert">{loadError}</p><button className="tool-button" type="button" onClick={() => { void loadKeys(); }}>重试读取密钥</button></>}
+          {!loadingKeys && !loadError && !visibleKeys.length && <p className="vault-empty">{query ? '没有匹配的独立密钥。' : '还没有独立密钥。生成的私钥只存入系统凭据库。'}</p>}
+          <ul className="item-grid">{!loadError && visibleKeys.map((key) => <li key={key.id}>
+            <button type="button" className="item-card" aria-pressed={activeKey?.id === key.id} aria-label={`查看独立密钥 ${key.label}`} onClick={(event) => {
+              trigger.current = event.currentTarget;
+              setDrawer({ type: 'key', keyId: key.id });
+            }}><span className="item-icon"><Icon name="key" /></span><span className="item-copy"><strong>{key.label}</strong><small>Ed25519 · {key.fingerprint}</small></span></button>
+          </li>)}</ul>
+        </section>
+        <h2 className="section-title">主机凭据</h2>
         {visible.length > 0 ? <ul className="item-grid" aria-label="配置了私钥认证的主机">
           {visible.map((host) => <li key={host.id}>
             <button className="item-card" type="button" aria-label={`查看 ${host.name} 的私钥引用，${host.hasStoredCredential ? '已保存' : '未保存'}`} aria-pressed={selected?.id === host.id} onClick={(event) => {
@@ -308,10 +373,51 @@ export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts
             </button>
           </li>)}
         </ul> : <p className="vault-empty">{!desktop ? '请在桌面应用中查看和设置主机私钥。' : !hosts.length ? '还没有主机。请先在主机页添加主机。' : query ? '没有匹配的私钥引用。请更换搜索词。' : '还没有主机使用私钥认证。请选择「设置私钥」，为主机配置私钥。'}</p>}
-        <p className="vault-note"><Icon name="lock" />这里只显示主机的私钥引用状态，不读取或显示私钥内容。保存的私钥由系统凭据库管理。</p>
+        <p className="vault-note"><Icon name="lock" />界面只显示公钥及主机凭据的保存状态，不读取或显示私钥。</p>
       </div>
     </div>
-    {desktop && drawer?.type === 'choose' && <Drawer title="设置主机私钥" close={closeDrawer}>
+    {drawer?.type === 'generate' && <VaultDrawer title="生成 SSH 密钥" close={closeDrawer} locked={busy}>
+      <form className="vault-drawer-form" onSubmit={(event) => { void generate(event); }}>
+        <div className="drawer-body">
+          <div className="drawer-section vault-fields">
+            <label>名称<input name="label" required maxLength={80} autoFocus disabled={busy} placeholder="例如：个人开发密钥" /></label>
+            <p className="field-display"><Icon name="key" />Ed25519</p>
+            <p className="hint">私钥仅保存在本机系统凭据库。生成后可复制公钥，并在主机详情中选择这把密钥。</p>
+          </div>
+          <FeedbackMessage feedback={feedback} />
+        </div>
+        <footer className="drawer-footer">
+          <button className="tool-button vault-cancel" type="button" disabled={busy} onClick={closeDrawer}>取消</button>
+          <button className="tool-button vault-primary" type="submit" disabled={busy}>{busy ? '正在生成…' : '生成并保存'}</button>
+        </footer>
+      </form>
+    </VaultDrawer>}
+    {activeKey && <VaultDrawer title="独立密钥详情" close={closeDrawer} locked={busy || confirmDelete}>
+      <div className="drawer-body">
+        <div className="drawer-section">
+          <h3>{activeKey.label}</h3>
+          <code className="fingerprint">{activeKey.fingerprint}</code>
+          <pre className="public-key" aria-label="OpenSSH 公钥" tabIndex={0}>{activeKey.publicKey}</pre>
+          <p className="hint">将公钥添加到你管理的服务器后，可在主机详情中选用。已绑定主机保存独立的凭据副本。</p>
+        </div>
+        <FeedbackMessage feedback={feedback} />
+        {confirmDelete && <div className="notice danger"><p>删除这把独立密钥？服务器上的公钥和已绑定主机的凭据副本不会被移除。</p>
+          <div className="notice-actions">
+            <button className="button secondary" type="button" disabled={busy} onClick={() => { setConfirmDelete(false); setFeedback(null); }}>保留密钥</button>
+            <button className="button destructive" type="button" disabled={busy} onClick={() => { void remove(activeKey); }}>确认删除密钥</button>
+          </div>
+        </div>}
+      </div>
+      <footer className="drawer-footer">
+        <button className="tool-button vault-danger" type="button" disabled={busy || confirmDelete} onClick={() => setConfirmDelete(true)}>删除密钥</button>
+        <button className="tool-button vault-primary vault-cancel" type="button" disabled={busy || confirmDelete} onClick={() => {
+          void navigator.clipboard?.writeText(activeKey.publicKey).then(() => setFeedback({ text: '已复制公钥。' }),
+            () => setFeedback({ text: '无法访问剪贴板，请手动复制公钥。', error: true }));
+          if (!navigator.clipboard) setFeedback({ text: '无法访问剪贴板，请手动复制公钥。', error: true });
+        }}><Icon name="copy" />复制公钥</button>
+      </footer>
+    </VaultDrawer>}
+    {desktop && drawer?.type === 'choose' && <VaultDrawer title="设置主机私钥" close={closeDrawer}>
       <form className="vault-drawer-form" onSubmit={(event) => {
         event.preventDefault();
         if (chosen) chooseHost(chosen);
@@ -330,8 +436,8 @@ export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts
           <button className="tool-button vault-primary" type="submit" disabled={!chosen}>编辑主机</button>
         </footer>
       </form>
-    </Drawer>}
-    {selected && <Drawer title="私钥引用" close={closeDrawer}>
+    </VaultDrawer>}
+    {selected && <VaultDrawer title="私钥引用" close={closeDrawer}>
       <div className="drawer-body">
         <div className="drawer-section vault-key-detail">
           <span className="item-icon vault-key"><Icon name="key" /></span><strong>{selected.name}</strong>
@@ -345,7 +451,7 @@ export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts
       <footer className="drawer-footer">
         <button className="tool-button vault-primary vault-cancel" type="button" autoFocus onClick={() => chooseHost(selected)}>{selected.hasStoredCredential ? '编辑主机以替换私钥' : '编辑主机以保存私钥'}</button>
       </footer>
-    </Drawer>}
+    </VaultDrawer>}
   </section>;
 }
 

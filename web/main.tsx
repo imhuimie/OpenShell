@@ -5,7 +5,9 @@ import { createRoot } from 'react-dom/client';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AuthMethods, CredentialFields, credentialLoader, type AuthMethod } from './credentials';
 import { AddressFields, HostLibrary, addressFrom, addressLabel, errorMessage, type HostProfile, type LibraryView } from './hosts';
+import { DismissibleDrawer } from './drawer';
 import { Icon } from './icons';
+import { SessionLogs } from './session-logs';
 import { useSnippets, SnippetsView, TerminalSnippets, type Snippet } from './vault-tools';
 import type { Address, SshWorkspace, Connection, Status } from './session';
 import './styles.css';
@@ -172,7 +174,7 @@ function App() {
     </header>
     <section className="session-area" aria-label="会话工作区">
       <div className="library-workspace" role="tabpanel" id="panel-library" aria-labelledby={`tab-${homeTab}`} hidden={!showLibrary}>
-        <HostLibrary onEditorChange={setEditingHost} desktop={desktop} view={view} navigate={navigate} snippets={<SnippetsView {...snippetStore} />}
+        <HostLibrary onEditorChange={setEditingHost} desktop={desktop} view={view} navigate={navigate} snippets={<SnippetsView {...snippetStore} />} logs={<SessionLogs desktop={desktop} />}
           openManual={(initial) => openTab(undefined, initial)} openHost={openTab} selectedHostId={draft?.host?.id} connecting={!!draft}
           openHostIds={new Set(tabs.flatMap((tab) => tab.host ? [tab.host.id] : []))} atCapacity={tabs.length >= MAX_TABS} />
         <div ref={setDraftMount} className="draft-slot" />
@@ -199,6 +201,8 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
   const [toolsOpen, setToolsOpen] = useState(true);
   const [tool, setTool] = useState<'snippets' | 'session'>('snippets');
   const [validation, setValidation] = useState('');
+  const [logWarning, setLogWarning] = useState('');
+  const [recordLog, setRecordLog] = useState(false);
   const [reconnect, setReconnect] = useState(false);
   const terminalHost = useRef<HTMLDivElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
@@ -209,7 +213,7 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
   activeRef.current = active;
 
   const setSessionStatus = useCallback((next: Status) => {
-    if (next.type === 'ready') { setHasHistory(true); setReconnect(false); }
+    if (next.type === 'ready') { setHasHistory(true); setReconnect(false); setRecordLog(false); }
     if (next.type === 'preparing') {
       setHasHistory(false);
       setMonitorSession(null);
@@ -238,13 +242,14 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
   }, [closeSession, id, panes]);
 
   async function startConnection(next: Connection, fingerprint: string | null = null) {
+    setLogWarning('');
     connection.current = next;
     if (!workspace.current) {
       setSessionStatus({ type: 'preparing', address: next.address });
       try {
         const { SshWorkspace } = await loadTerminal();
         if (connection.current !== next || !terminalHost.current) return;
-        const controller = new SshWorkspace(terminalHost.current, setSessionStatus, setOverflow, mac);
+        const controller = new SshWorkspace(terminalHost.current, setSessionStatus, setOverflow, mac, setLogWarning);
         controller.setActive(activeRef.current);
         workspace.current = controller;
       } catch {
@@ -272,6 +277,7 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
     else {
       if (checkingFingerprint) setSessionStatus({ type: 'cancelled', address: status.address });
       else if (busy) void closeSession();
+      setRecordLog(false);
       setReconnect(false);
     }
   }
@@ -291,9 +297,10 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
     if (!desktop || connection.current || busy || checkingFingerprint) return;
     try {
       const fields = new FormData(event.currentTarget);
+      const recordLog = fields.has('recordLog');
       const next: Connection = host
-        ? { type: 'saved', hostId: host.id, address: host, authMethod: host.authMethod, loadAuth: useStored ? async () => null : credentialLoader(fields, method) }
-        : { type: 'manual', address: addressFrom(fields), loadAuth: credentialLoader(fields, method) };
+        ? { type: 'saved', hostId: host.id, address: host, authMethod: host.authMethod, recordLog, loadAuth: useStored ? async () => null : credentialLoader(fields, method) }
+        : { type: 'manual', address: addressFrom(fields), recordLog, loadAuth: credentialLoader(fields, method) };
       setValidation('');
       void startConnection(next);
     } catch (error) {
@@ -302,9 +309,8 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
   }
 
   const formId = `connection-form-${id}`;
-  const connectionDrawer = <aside className="connection side-drawer" aria-labelledby={`connection-title-${id}`} hidden={!drawerVisible} onKeyDown={(event) => {
-    if (event.key === 'Escape' && status.type !== 'closing') { event.stopPropagation(); dismissConnection(); }
-  }}>
+  const connectionDrawer = <DismissibleDrawer className="connection side-drawer" aria-labelledby={`connection-title-${id}`} hidden={!drawerVisible}
+    dismiss={dismissConnection} lockOutside={busy || checkingFingerprint}>
       <div className="drawer-header">
         <h2 id={`connection-title-${id}`}>{host ? '主机详情' : '新建 SSH 连接'}</h2>
         <button className="icon-button drawer-close" type="button" aria-label="关闭连接面板" disabled={status.type === 'closing'} onClick={dismissConnection}><Icon name="collapse" size={19} /></button>
@@ -319,6 +325,7 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
             {host && <div className="drawer-section"><h3>常规</h3>
               <div className="field-display"><Icon name="server" />{host.name}</div>
               {host.group && <div className="field-display"><Icon name="group" />{host.group}</div>}
+              {!!host.tags?.length && <div className="field-display"><Icon name="tag" /><span className="host-tags tags-wrap">{host.tags.map((label) => <span key={label}>{label}</span>)}</span></div>}
               <div className="field-display"><Icon name="terminal" />SSH · {host.username} · 端口 {host.port}</div>
             </div>}
             <div className="drawer-section"><h3>SSH 凭据</h3>
@@ -326,6 +333,10 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
               {host && <p className="auth-description">认证方式：{method === 'password' ? '密码' : '私钥'}</p>}
               {useStored ? <p className="auth-description">将使用系统凭据库中的凭据。</p> : <CredentialFields key={`${method}-${secretVersion}`} method={method} />}
               {!useStored && <p className="hint">此处输入的凭据仅用于本次连接。</p>}
+            </div>
+            <div className="drawer-section"><h3>会话日志</h3>
+              <label className="check-control"><input type="checkbox" name="recordLog" aria-describedby={`record-note-${id}`} checked={recordLog} onChange={(event) => setRecordLog(event.target.checked)} />保存本次会话输出</label>
+              <p className="hint" id={`record-note-${id}`}>明文保存在本机。不会单独记录键盘输入，但远端回显可能包含密码、令牌或其他敏感内容。</p>
             </div>
           </fieldset>
           {validation && <p className="field-error" role="alert">{validation}</p>}
@@ -362,7 +373,7 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
           <button className="button primary" type="submit" form={formId} disabled={!desktop}>{status.type === 'idle' ? '连接' : '重试连接'}</button>
         </>}
       </div>}
-  </aside>;
+  </DismissibleDrawer>;
 
   const showTools = !tab.draft && toolsOpen && !monitorExpanded;
   return <section className={`session-pane${tab.draft ? ' session-draft' : ''}`} role={tab.draft ? undefined : 'tabpanel'} aria-labelledby={tab.draft ? undefined : `tab-${id}`} id={`panel-${id}`} hidden={!active}>
@@ -377,6 +388,7 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
             {!toolsOpen && <button className="terminal-button" type="button" aria-label="终端侧栏" title="打开终端侧栏" onClick={() => setToolsOpen(true)}><Icon name="panel" /></button>}
           </div>
         </div>}
+        {logWarning && <div className="terminal-log-warning" role="alert"><span>{logWarning}</span><button className="terminal-button" type="button" onClick={() => setLogWarning('')}>知道了</button></div>}
         <div className="terminal-body">
           <div className="terminal-mount" ref={terminalHost} />
           {status.type === 'closed' && <p className="terminal-ended" role="status">远程会话已结束{status.code === null ? '。' : `，退出码 ${status.code}。`}</p>}

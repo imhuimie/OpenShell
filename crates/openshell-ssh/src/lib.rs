@@ -8,7 +8,10 @@ use std::{collections::VecDeque, fmt, io::ErrorKind, net::Shutdown, sync::Arc, t
 
 use russh::{
     ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect, Preferred, client,
-    keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key},
+    keys::{
+        Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate,
+        decode_secret_key, key::safe_rng, ssh_key::LineEnding,
+    },
 };
 use tokio::{
     net::TcpStream,
@@ -41,6 +44,33 @@ pub enum Auth {
         key: String,
         passphrase: Option<String>,
     },
+}
+
+pub struct GeneratedKey {
+    pub private_key: Zeroizing<String>,
+    pub public_key: String,
+    pub fingerprint: String,
+}
+
+pub fn generate_ed25519_key() -> Result<GeneratedKey, russh::keys::ssh_key::Error> {
+    let key = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519)?;
+    Ok(GeneratedKey {
+        private_key: key.to_openssh(LineEnding::LF)?,
+        public_key: key.public_key().to_openssh()?,
+        fingerprint: key.public_key().fingerprint(HashAlg::Sha256).to_string(),
+    })
+}
+
+pub fn ed25519_key_matches(private_key: &[u8], public_key: &str, fingerprint: &str) -> bool {
+    PrivateKey::from_openssh(private_key).is_ok_and(|key| {
+        !key.is_encrypted()
+            && key.algorithm() == Algorithm::Ed25519
+            && key.public_key().fingerprint(HashAlg::Sha256).to_string() == fingerprint
+            && key
+                .public_key()
+                .to_openssh()
+                .is_ok_and(|key| key == public_key)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

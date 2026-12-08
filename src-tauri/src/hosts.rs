@@ -1,4 +1,4 @@
-use crate::bridge::checked_endpoint;
+use crate::{bridge::checked_endpoint, keys::KeyStore};
 #[cfg(target_os = "macos")]
 use keyring::macos::MacCredential as NativeCredential;
 #[cfg(target_os = "linux")]
@@ -8,7 +8,7 @@ use keyring::windows::WinCredential as NativeCredential;
 use openshell_ssh::{Auth, Endpoint};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, BufReader},
     path::{Path, PathBuf},
@@ -22,6 +22,8 @@ const SERVICE: &str = "app.openshell.desktop";
 const MAX_PASSWORD: usize = 16 * 1024;
 const MAX_KEY: usize = 128 * 1024;
 const MAX_GROUP_LENGTH: usize = 80;
+const MAX_TAGS: usize = 12;
+const MAX_TAG_LENGTH: usize = 32;
 const MISSING_CREDENTIAL: &str = "系统凭据库中找不到已保存的凭据，请重新保存或清除引用。";
 const UNAVAILABLE_CREDENTIAL: &str = "系统凭据库不可用或已锁定，请解锁后重试。";
 const INVALID_CREDENTIAL: &str = "系统凭据与主机档案不匹配或已损坏，请重新保存或清除引用。";
@@ -96,7 +98,13 @@ impl Drop for HostCredential {
 enum CredentialUpdate {
     Keep,
     Clear,
-    Replace { secret: HostCredential },
+    Replace {
+        secret: HostCredential,
+    },
+    Generated {
+        #[serde(rename = "keyId")]
+        key_id: Uuid,
+    },
 }
 
 #[derive(Deserialize)]
@@ -105,6 +113,8 @@ pub(crate) struct SaveHostRequest {
     id: Option<Uuid>,
     name: String,
     group: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
     host: String,
     port: u16,
     username: String,
@@ -119,6 +129,8 @@ pub(crate) struct HostProfile {
     name: String,
     #[serde(skip_serializing_if = "group_is_empty")]
     group: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
     host: String,
     port: u16,
     username: String,
@@ -145,6 +157,8 @@ struct HostRecord {
     name: String,
     #[serde(skip_serializing_if = "group_is_empty")]
     group: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
     host: String,
     port: u16,
     username: String,
@@ -159,6 +173,7 @@ impl HostRecord {
             id,
             name: self.name.clone(),
             group: self.group.clone(),
+            tags: self.tags.clone(),
             host: self.host.clone(),
             port: self.port,
             username: self.username.clone(),
@@ -184,6 +199,26 @@ impl HostRecord {
 
 fn group_is_empty(group: &Option<String>) -> bool {
     group.as_deref().is_none_or(|group| group.trim().is_empty())
+}
+
+fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, String> {
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::new();
+    for tag in tags {
+        let trimmed = tag.trim();
+        if tag.chars().any(char::is_control) || trimmed.encode_utf16().count() > MAX_TAG_LENGTH {
+            return Err(
+                "主机标签无效：不能包含控制字符，每个标签最多 32 个 UTF-16 代码单元。".into(),
+            );
+        }
+        if !trimmed.is_empty() && seen.insert(trimmed.to_lowercase()) {
+            if normalized.len() == MAX_TAGS {
+                return Err("每个主机最多可添加 12 个标签。".into());
+            }
+            normalized.push(trimmed.to_owned());
+        }
+    }
+    Ok(normalized)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,6 +418,7 @@ impl HostStore {
         }) {
             return Err("主机分组名称无效。".into());
         }
+        let tags = normalize_tags(request.tags)?;
         self.run(|store, mut file| {
             let (id, old) = match request.id {
                 Some(id) => (id, Some(file.hosts.get(&id).ok_or(NO_HOST)?)),
@@ -392,6 +428,7 @@ impl HostStore {
             let mut host = HostRecord {
                 name: name.into(),
                 group: group.map(str::to_owned),
+                tags,
                 host: endpoint.host.clone(),
                 port: endpoint.port,
                 username: endpoint.username.clone(),
@@ -451,6 +488,7 @@ impl HostStore {
                     host.credential_ref = Some(slot.generation);
                     Some(slot)
                 }
+                CredentialUpdate::Generated { .. } => return Err("无法读取密钥库凭据。".into()),
             };
             if let Some(slot) = staged {
                 file.cleanup.retain(|item| *item != slot);
@@ -569,12 +607,24 @@ pub(crate) async fn hosts_list(state: State<'_, HostStore>) -> Result<Vec<HostPr
 #[tauri::command]
 pub(crate) async fn hosts_save(
     state: State<'_, HostStore>,
-    request: SaveHostRequest,
+    keys: State<'_, KeyStore>,
+    mut request: SaveHostRequest,
 ) -> Result<SavedHost, String> {
     let store = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || store.save(request))
-        .await
-        .map_err(|_| "无法保存主机档案。".to_owned())?
+    let keys = keys.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let CredentialUpdate::Generated { key_id } = &request.credential {
+            if request.auth_method != AuthMethod::PrivateKey {
+                return Err("生成的密钥只能用于私钥认证。".into());
+            }
+            request.credential = CredentialUpdate::Replace {
+                secret: keys.credential(*key_id)?,
+            };
+        }
+        store.save(request)
+    })
+    .await
+    .map_err(|_| "无法保存主机档案。".to_owned())?
 }
 
 #[tauri::command]
@@ -661,6 +711,7 @@ mod tests {
             id,
             name: "Server".into(),
             group: None,
+            tags: Vec::new(),
             host: "EXAMPLE.test".into(),
             port: 22,
             username: "user".into(),
@@ -713,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_host_files_and_save_requests_do_not_require_group_metadata() {
+    fn legacy_host_files_and_save_requests_do_not_require_group_or_tags() {
         let (dir, _, store) = fixture();
         let id = Uuid::new_v4();
         let path = dir.path().join("hosts.json");
@@ -726,6 +777,7 @@ mod tests {
         let profiles = serde_json::to_value(store.list().unwrap()).unwrap();
         assert_eq!(profiles[0]["id"], id.to_string());
         assert!(profiles[0].get("group").is_none());
+        assert!(profiles[0].get("tags").is_none());
 
         record["id"] = serde_json::json!(id);
         record["credential"] = serde_json::json!({ "type": "keep" });
@@ -733,8 +785,10 @@ mod tests {
         let saved = serde_json::to_value(store.save(legacy_request).unwrap()).unwrap();
         assert_eq!(saved["profile"]["id"], id.to_string());
         assert!(saved["profile"].get("group").is_none());
+        assert!(saved["profile"].get("tags").is_none());
         let disk: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert!(disk["hosts"][id.to_string()].get("group").is_none());
+        assert!(disk["hosts"][id.to_string()].get("tags").is_none());
     }
 
     #[test]
@@ -802,6 +856,86 @@ mod tests {
             );
         }
         assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tags_round_trip_and_can_be_changed_or_cleared_without_rebinding_credentials() {
+        let (dir, backend, store) = fixture();
+        let path = dir.path().join("hosts.json");
+        let id = save_password(&store, None, "tag-secret").profile.id;
+        let slot = active_slot(&store, id);
+        let original_secret = backend.get(slot).ok().unwrap();
+        let mut update = serde_json::json!({
+            "id": id, "name": "Server", "host": "example.test", "port": 22,
+            "username": "user", "authMethod": "password", "credential": { "type": "keep" },
+            "tags": ["  Prod ", "prod", "  ", "EU", "eu", " Étage ", "étage", "核心"]
+        });
+        let expected = serde_json::json!(["Prod", "EU", "Étage", "核心"]);
+        let mut invalid = update.clone();
+        invalid["tags"] = serde_json::json!("not an array");
+        assert!(serde_json::from_value::<SaveHostRequest>(invalid).is_err());
+        let request = serde_json::from_value(update.clone()).unwrap();
+        let saved = serde_json::to_value(store.save(request).unwrap()).unwrap();
+        assert_eq!(saved["profile"]["tags"], expected);
+        assert_eq!(saved["profile"]["hasStoredCredential"], true);
+        assert_eq!(saved["cleanupPending"], false);
+        let disk: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["hosts"][id.to_string()]["tags"], expected);
+        drop(store);
+
+        let store = HostStore::with_backend(path.clone(), Box::new(backend.clone()));
+        let listed = serde_json::to_value(store.list().unwrap()).unwrap();
+        assert_eq!(listed[0]["tags"], expected);
+        assert!(active_slot(&store, id) == slot);
+        assert_eq!(backend.get(slot).ok().unwrap(), original_secret);
+        assert!(
+            matches!(resolve(&store, id, None), Ok((_, Auth::Password(value))) if value == "tag-secret")
+        );
+
+        update["tags"] = serde_json::json!([]);
+        let request = serde_json::from_value(update).unwrap();
+        let saved = serde_json::to_value(store.save(request).unwrap()).unwrap();
+        assert!(saved["profile"].get("tags").is_none());
+        let disk: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(disk["hosts"][id.to_string()].get("tags").is_none());
+        assert!(active_slot(&store, id) == slot);
+        assert_eq!(backend.get(slot).ok().unwrap(), original_secret);
+    }
+
+    #[test]
+    fn tag_validation_caps_distinct_values_and_utf16_length_and_rejects_controls() {
+        let (dir, backend, store) = fixture();
+        let path = dir.path().join("hosts.json");
+        let mut valid = request(None, AuthMethod::Password, CredentialUpdate::Keep);
+        let max_length = "🖥".repeat(16);
+        valid.tags = (1..MAX_TAGS).map(|n| format!("tag {n}")).collect();
+        valid
+            .tags
+            .extend([format!(" {max_length} "), "TAG 1".into(), " ".into()]);
+        let saved = store.save(valid).unwrap();
+        assert_eq!(saved.profile.tags.len(), MAX_TAGS);
+        assert_eq!(saved.profile.tags.last(), Some(&max_length));
+        let before = fs::read(&path).unwrap();
+
+        let mut invalid_tags = vec![
+            vec!["🖥".repeat(17)],
+            vec!["组".repeat(33)],
+            vec!["line\nbreak".into()],
+            vec!["\ttrimmed control".into()],
+            vec!["c1\u{0085}control".into()],
+        ];
+        invalid_tags.push((0..=MAX_TAGS).map(|n| n.to_string()).collect());
+        for tags in invalid_tags {
+            let mut invalid = request(
+                Some(saved.profile.id),
+                AuthMethod::Password,
+                replacement("unused-secret"),
+            );
+            invalid.tags = tags;
+            assert!(store.save(invalid).is_err());
+        }
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert!(backend.0.lock().unwrap().entries.is_empty());
     }
 
     #[test]
