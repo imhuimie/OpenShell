@@ -9,6 +9,10 @@ mod trust;
 use tauri::Manager;
 
 fn main() {
+    // WebView2's controller color is applied too late to prevent an initial white flash.
+    #[cfg(windows)]
+    std::env::set_var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "FF101720");
+
     tauri::Builder::default()
         .setup(|app| {
             let dir = app.path().app_local_data_dir()?;

@@ -1,6 +1,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
+import '@xterm/xterm/css/xterm.css';
 
 export type Address = { host: string; port: number; username: string };
 type Size = { cols: number; rows: number };
@@ -33,8 +34,6 @@ export type Status =
 const INPUT_BATCH_BYTES = 16_384;
 const INPUT_CAPACITY = 64 * 1024;
 const MAX_DIMENSION = 1000;
-export const MAX_KEY_BYTES = 128 * 1024;
-export const MAX_CREDENTIAL_BYTES = 16_384;
 const encoder = new TextEncoder();
 
 const sameSize = (a: Size, b: Size) => a.cols === b.cols && a.rows === b.rows;
@@ -105,7 +104,6 @@ export class SshWorkspace {
   constructor(
     private readonly element: HTMLElement,
     private readonly showStatus: (status: Status) => void,
-    private readonly showMeasured: (measured: boolean) => void,
     private readonly showOverflow: (overflow: boolean) => void,
     private readonly mac: boolean,
   ) {
@@ -181,9 +179,7 @@ export class SshWorkspace {
       this.fit.fit();
     }
     const size = { cols: this.terminal.cols, rows: this.terminal.rows };
-    const first = this.measured === null;
     this.measured = size;
-    if (first) this.showMeasured(true);
     if (this.session?.phase === 'ready') void this.sendResize(this.session);
     return size;
   }

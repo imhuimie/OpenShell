@@ -142,16 +142,40 @@ function usePolling(enabled: boolean, cycle: number, collect: (current: () => bo
   }, [enabled, cycle, collect]);
 }
 
-function Button({ children, onClick, disabled, submit, primary = false }: {
-  children: ReactNode; onClick?: () => void; disabled?: boolean; submit?: boolean; primary?: boolean;
-}) {
-  return <button className={`button ${primary ? 'primary' : 'secondary'}`} type={submit ? 'submit' : 'button'} onClick={onClick} disabled={disabled}>{children}</button>;
+const iconPaths = {
+  overview: 'M2 13h12M4 10V7m4 3V4m4 6V2',
+  processes: 'M2 3h12v10H2zM5 6l2 2-2 2m4 0h2',
+  journal: 'M4 2h5l3 3v9H4zM9 2v3h3M6 8h4m-4 3h4',
+  network: 'M8 6v3m-5 2V9h10v2M6 2h4v4H6zM1 11h4v3H1zm10 0h4v3h-4z',
+  refresh: 'M13 6a5 5 0 1 0 0 4m0-7v3h-3',
+  search: 'M11 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0zm-1 3 3 3',
+} as const;
+
+function Icon({ name }: { name: keyof typeof iconPaths }) {
+  return <svg className="mon-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d={iconPaths[name]} /></svg>;
 }
 
-function Heading({ title, description, children }: { title: string; description?: string; children?: ReactNode }) {
-  return <header className="mon-heading"><div><h3>{title}</h3>{description && <p>{description}</p>}</div>
+function Button({ children, onClick, disabled, submit, primary = false, icon }: {
+  children: ReactNode; onClick?: () => void; disabled?: boolean; submit?: boolean; primary?: boolean; icon?: keyof typeof iconPaths;
+}) {
+  return <button className={`button ${primary ? 'primary' : 'secondary'}`} type={submit ? 'submit' : 'button'} onClick={onClick} disabled={disabled}>{icon && <Icon name={icon} />}{children}</button>;
+}
+
+function Heading({ title, description, observation, children }: { title: string; description?: string; observation?: ReactNode; children?: ReactNode }) {
+  return <header className="mon-heading">
+    <div className="mon-heading-main">
+      <div className="mon-heading-line"><h3>{title}</h3>{observation}</div>
+      {description && <p>{description}</p>}
+    </div>
     {children && <div className="mon-actions">{children}</div>}
   </header>;
+}
+
+const timeFormat = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' });
+function SampleClock({ seconds }: { seconds: number }) {
+  const date = new Date(seconds * 1000);
+  const full = clock(seconds);
+  return <time dateTime={date.toISOString()} title={full}>{date.toDateString() === new Date().toDateString() ? timeFormat.format(date) : full}</time>;
 }
 
 function SnapshotStatus({ sample, connected, busy, continuous = false }: {
@@ -159,16 +183,17 @@ function SnapshotStatus({ sample, connected, busy, continuous = false }: {
 }) {
   const { value, error } = sample;
   const stale = !!value && (!connected || !!error || (continuous && sample.receivedAt !== undefined && performance.now() - sample.receivedAt > sampleInterval * 3));
-  return <>
-    <div className="mon-observation">
-      {value && <span>最后采样：<time dateTime={new Date(value.sampled_at_unix_seconds * 1000).toISOString()}>{clock(value.sampled_at_unix_seconds)}</time></span>}
-      {stale && <span className="mon-badge mon-warn">已过期</span>}
-      {busy && <span role="status">{value ? '正在更新…' : '正在采集…'}</span>}
-      {!busy && !value && !error && connected && <span>尚无样本</span>}
-    </div>
-    {!connected && <p className="mon-state mon-warn" role="status">SSH 会话已断开，已停止采集。{value && '下方为最后一次成功采样。'}</p>}
-    {connected && error && <Failure error={error} />}
-  </>;
+  return <div className="mon-observation">
+    {value && <span>采样 <SampleClock seconds={value.sampled_at_unix_seconds} /></span>}
+    {stale && <span className="mon-badge mon-warn">已过期</span>}
+    {busy && <span role="status">{value ? '正在更新…' : '正在采集…'}</span>}
+    {!busy && !value && !error && connected && <span>尚无样本</span>}
+  </div>;
+}
+
+function SnapshotNotice({ sample, connected }: { sample: Snapshot<Sampled>; connected: boolean }) {
+  if (!connected) return <p className="mon-state mon-warn" role="status">SSH 会话已断开，已停止采集。{sample.value && '下方为最后一次成功采样。'}</p>;
+  return sample.error ? <Failure error={sample.error} /> : null;
 }
 
 function Failure({ error }: { error: MonitorFailure }) {
@@ -179,9 +204,9 @@ function Empty({ children }: { children: ReactNode }) {
   return <p className="mon-state">{children}</p>;
 }
 
-function DataTable({ label, children }: { label: string; children: ReactNode }) {
+function DataTable({ label, columns, children }: { label: string; columns?: 'process' | 'journal' | 'interfaces' | 'sockets'; children: ReactNode }) {
   return <div className="mon-table-frame" tabIndex={0} role="region" aria-label={label}>
-    <table aria-label={label}>{children}</table>
+    <table className={columns ? `mon-table-${columns}` : undefined} aria-label={label}>{children}</table>
   </div>;
 }
 
@@ -196,8 +221,6 @@ function Trend({ title, value, points, field }: { title: string; value: string; 
   const dots = points.filter((point) => point[field] !== null);
   const min = points[0]?.time ?? 0;
   const max = points.at(-1)?.time ?? min;
-  const firstTime = min ? clock(min) : '—';
-  const lastTime = max ? clock(max) : '—';
   const position = (point: OverviewPoint, index: number) => ({
     x: index / Math.max(points.length - 1, 1) * 280 + 2,
     y: 62 - (point[field] ?? 0) / 100 * 60,
@@ -211,14 +234,16 @@ function Trend({ title, value, points, field }: { title: string; value: string; 
   const last = dots.at(-1);
   const marker = last && position(last, points.indexOf(last));
   return <article className={`mon-trend mon-trend-${field}`}>
-    <div><h4>{title}</h4><strong>{value}</strong></div>
+    <div className="mon-trend-heading"><h4>{title}</h4><strong>{value}</strong></div>
     {marker ? <>
-      <svg viewBox="0 0 284 64" preserveAspectRatio="none" aria-hidden="true">
-        <path className="mon-grid-lines" d="M2,2 H282 M2,32 H282 M2,62 H282" />
-        <path d={line} vectorEffect="non-scaling-stroke" />
-        <circle cx={marker.x} cy={marker.y} r="2.5" />
-      </svg>
-      <div className="mon-trend-legend"><span>{firstTime}</span><span>0–100% · {dots.length} 个点</span><span>{lastTime}</span></div>
+      <div className="mon-trend-plot" aria-hidden="true">
+        <svg viewBox="0 0 284 64" preserveAspectRatio="none">
+          <path className="mon-grid-lines" d="M2,2 H282 M2,32 H282 M2,62 H282" />
+          <path d={line} vectorEffect="non-scaling-stroke" />
+        </svg>
+        <span className="mon-trend-marker" style={{ left: `${marker.x / 284 * 100}%`, top: `${marker.y / 64 * 100}%` }} />
+      </div>
+      <div className="mon-trend-legend"><span><SampleClock seconds={min} />{min !== max && <> – <SampleClock seconds={max} /></>}</span><span>0–100% · {dots.length} 个点</span></div>
     </> : <p>等待可用样本，趋势将在采集后显示。</p>}
   </article>;
 }
@@ -252,10 +277,10 @@ function OverviewSection({ sample, save, collect, busy, connected }: {
   const data = sample.value;
   const memoryRate = data?.points.at(-1)?.memory ?? null;
   return <>
-    <Heading title="资源概览" description="远端 Linux · CPU、内存、负载与运行时间。">
-      <Button disabled={!connected || busy} onClick={() => setCycle((current) => current + 1)}>立即采样</Button>
+    <Heading title="资源概览" observation={<SnapshotStatus sample={sample} busy={busy} connected={connected} continuous />}>
+      <Button icon="refresh" disabled={!connected || busy} onClick={() => setCycle((current) => current + 1)}>立即采样</Button>
     </Heading>
-    <SnapshotStatus sample={sample} busy={busy} connected={connected} continuous />
+    <SnapshotNotice sample={sample} connected={connected} />
     {data && <>
       <div className="mon-trends">
         <Trend title="CPU 总利用率" value={percent(data.cpu)} points={data.points} field="cpu" />
@@ -310,14 +335,14 @@ function ProcessSection({ sample, save, sockets, collect, busy, connected, selec
     column, descending: last.column === column ? !last.descending : column === 'cpu_percent' || column === 'rss_bytes',
   }));
   return <>
-    <Heading title="进程" description="远端 Linux · CPU 为进程自启动以来的平均占用率。">
-      <Button disabled={!connected || busy} onClick={() => void load()}>刷新进程</Button>
+    <Heading title="进程" observation={<SnapshotStatus sample={sample} busy={busy} connected={connected} />}>
+      {data && <label className="mon-search"><Icon name="search" /><input ref={searchInput} type="search" aria-label="搜索进程" placeholder="PID、名称或用户" value={search} onChange={(event) => setSearch(event.target.value)} /></label>}
+      <Button icon="refresh" disabled={!connected || busy} onClick={() => void load()}>刷新进程</Button>
     </Heading>
-    <SnapshotStatus sample={sample} busy={busy} connected={connected} />
+    <SnapshotNotice sample={sample} connected={connected} />
     {data && <>
       {(data.partial || data.limit_reached) && <p className="mon-state mon-warn">{data.partial && (data.entries.length ? '仅部分进程可见。' : '当前快照不完整，未返回进程。')}{data.limit_reached && ' 已达到采集上限（200 项）。'}</p>}
-      <div className="mon-filters"><label>搜索进程<input ref={searchInput} type="search" placeholder="PID、名称或用户" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
-        <span className="mon-muted">显示 {entries.length} / {data.entries.length} 项</span></div>
+      <div className="mon-observation mon-table-summary"><span>显示 {entries.length} / {data.entries.length} 项</span><span>CPU 为进程启动后的平均占用率</span></div>
       {selected && <section ref={inspector} tabIndex={-1} className="mon-card" aria-label="进程详情">
         <Heading title={detail ? `${detail.name} · PID ${detail.pid}` : `PID ${selected.pid} · 无匹配快照`}>
           <Button onClick={() => { select(null); searchInput.current?.focus(); }}>收起详情</Button>
@@ -338,12 +363,12 @@ function ProcessSection({ sample, save, sockets, collect, busy, connected, selec
           </div>
         </> : <Empty>已采集的进程列表没有匹配相同启动时间的进程；进程可能已退出、不可见，或该 PID 已被复用。</Empty>}
       </section>}
-      {entries.length ? <DataTable label="进程列表"><thead><tr>{processColumns.map(([column, label]) =>
-        <th key={column} scope="col" aria-sort={sort.column === column ? (sort.descending ? 'descending' : 'ascending') : undefined}>
-          <button className="mon-sort" type="button" onClick={() => changeSort(column)}>{label}{sort.column === column && <span aria-hidden="true"> {sort.descending ? '↓' : '↑'}</span>}</button>
+      {entries.length ? <DataTable label="进程列表" columns="process"><thead><tr>{processColumns.map(([column, label]) =>
+        <th key={column} className={column === 'cpu_percent' || column === 'rss_bytes' ? 'mon-align-end' : undefined} scope="col" aria-sort={sort.column === column ? (sort.descending ? 'descending' : 'ascending') : undefined}>
+          <button className="mon-sort" type="button" onClick={() => changeSort(column)}>{label}{sort.column === column && <span aria-hidden="true">{sort.descending ? '↓' : '↑'}</span>}</button>
         </th>)}</tr></thead><tbody>{entries.map((entry) => <tr key={processKey(entry)} aria-current={detail && processKey(detail) === processKey(entry) ? 'true' : undefined}>
-          <td className="mon-num">{entry.pid}</td><td><button className="mon-inline" type="button" onClick={() => select(entry)}>{entry.name}</button></td><td>{username(entry)}</td>
-          <td>{entry.state}</td><td className="mon-num">{percent(entry.cpu_percent)}</td><td className="mon-num">{bytes(entry.rss_bytes)}</td>
+          <td className="mon-num">{entry.pid}</td><th scope="row"><button className="mon-inline" type="button" onClick={() => select(entry)}>{entry.name}</button></th><td>{username(entry)}</td>
+          <td><span className="mon-cell-chip">{entry.state}</span></td><td className="mon-num mon-align-end">{percent(entry.cpu_percent)}</td><td className="mon-num mon-align-end">{bytes(entry.rss_bytes)}</td>
         </tr>)}</tbody></DataTable> : !data.partial && <Empty>{query ? '没有匹配搜索条件的进程。' : '此快照没有可显示的进程。'}</Empty>}
     </>}
   </>;
@@ -450,36 +475,36 @@ function JournalSection({ sample, save, collect, cancel, busy, connected }: {
   }
 
   return <>
-    <Heading title="系统日志" description="远端系统日志（journald），不是 SSH 终端历史。筛选时间以本机时区输入。" />
+    <Heading title="系统日志" description="远端 journald，非终端历史 · 按本机时间筛选" observation={<SnapshotStatus sample={sample} busy={busy} connected={connected} />} />
+    <SnapshotNotice sample={sample} connected={connected} />
     <form onSubmit={refresh} className="mon-log-form">
       <div className="mon-filters">
-        <label>起始时间<input type="datetime-local" value={draft.since} disabled={following} onChange={(e) => setDraft({ ...draft, since: e.target.value })} /></label>
-        <label>结束时间<input type="datetime-local" value={draft.until} disabled={following} onChange={(e) => setDraft({ ...draft, until: e.target.value })} /></label>
+        <label className="mon-date">起始时间<input type="datetime-local" value={draft.since} disabled={following} onChange={(e) => setDraft({ ...draft, since: e.target.value })} /></label>
+        <label className="mon-date">结束时间<input type="datetime-local" value={draft.until} disabled={following} onChange={(e) => setDraft({ ...draft, until: e.target.value })} /></label>
         <label>最低优先级<select value={draft.priority} disabled={following} onChange={(e) => setDraft({ ...draft, priority: e.target.value })}>
           <option value="">所有级别</option>{priorities.map((priority, i) => <option value={i} key={i}>{priority}及以上</option>)}
         </select></label>
         <label>服务单元<input value={draft.unit} maxLength={255} disabled={following} placeholder="sshd.service" onChange={(e) => setDraft({ ...draft, unit: e.target.value })} /></label>
       </div>
       <div className="mon-actions">
-        <Button submit primary disabled={!connected || busy || following}>应用筛选 / 刷新</Button>
+        <Button submit primary disabled={!connected || busy || following}>应用筛选</Button>
         {following ? <Button onClick={() => { stopFollow(); cancel(); setFollowing(false); }}>停止跟随</Button>
           : <Button disabled={!connected || busy} onClick={startFollow}>跟随新消息</Button>}
         {following && <span role="status" className="mon-muted">正在跟随 · 每 {followInterval / 1000} 秒检查新消息</span>}
       </div>
       {validation && <p className="mon-state mon-warn" role="alert">{validation}</p>}
     </form>
-    <SnapshotStatus sample={sample} busy={busy} connected={connected} />
     {data && <>
-      <div className="mon-observation">
+      <div className="mon-observation mon-table-summary">
         <span>显示 {data.entries.length} 条 · {data.query.since_unix_seconds === null ? '不限起始' : clock(data.query.since_unix_seconds)} 至 {data.query.until_unix_seconds === null ? '不限结束' : clock(data.query.until_unix_seconds)}</span>
         <span>{data.query.priority === null ? '所有级别' : `${priorities[data.query.priority]}及以上`} · {data.query.unit || '所有服务'}</span>
       </div>
       {(data.partial || data.limit_reached) && <p className="mon-state mon-warn">{data.partial && '此快照可能不完整。'}{data.limit_reached && ' 已达到单次采集上限（100 条）。'}</p>}
       {data.entries.length === 0 ? <Empty>{data.partial ? '日志源未返回可显示的记录，结果可能不完整。' : '当前筛选范围没有日志记录。'}</Empty>
-        : <DataTable label="系统日志记录"><thead><tr><th scope="col">时间</th><th scope="col">级别</th><th scope="col">服务</th><th scope="col">消息</th></tr></thead>
+        : <DataTable label="系统日志记录" columns="journal"><thead><tr><th scope="col">时间</th><th scope="col">级别</th><th scope="col">服务单元</th><th scope="col">消息</th></tr></thead>
           <tbody>{data.entries.map((entry) => <tr key={entry.cursor}>
             <td className="mon-num">{clock(entry.timestamp_unix_micros / 1_000_000)}</td>
-            <td>{entry.priority === null ? '未标注' : priorities[entry.priority] ?? entry.priority}</td><td>{entry.unit ?? '未标注'}</td>
+            <td><span className="mon-cell-chip" data-priority={entry.priority ?? undefined}>{entry.priority === null ? '未标注' : priorities[entry.priority] ?? entry.priority}</span></td><td>{entry.unit ?? '未标注'}</td>
             <td className="mon-log-message">{entry.message ?? '未提供消息内容'}</td>
           </tr>)}</tbody></DataTable>}
     </>}
@@ -521,17 +546,17 @@ function InterfaceSection({ sample, save, collect, busy, connected }: {
   usePolling(connected, cycle, poll);
   const data = sample.value;
   return <>
-    <Heading title="网卡流量" description="远端 Linux · 速率按相邻计数计算，累计值自网卡计数开始。">
-      <Button disabled={!connected || busy} onClick={() => setCycle((current) => current + 1)}>立即采样</Button>
+    <Heading title="网卡流量" description="速率基于相邻采样 · 流量为网卡累计计数" observation={<SnapshotStatus sample={sample} connected={connected} busy={busy} continuous />}>
+      <Button icon="refresh" disabled={!connected || busy} onClick={() => setCycle((current) => current + 1)}>立即采样</Button>
     </Heading>
-    <SnapshotStatus sample={sample} connected={connected} busy={busy} continuous />
-    {data && (data.interfaces.length ? <DataTable label="网卡流量与计数"><thead><tr>
-      <th scope="col">网卡</th><th scope="col">方向</th><th scope="col">速率</th><th scope="col">流量</th><th scope="col">数据包</th><th scope="col">错误</th><th scope="col">丢弃</th>
+    <SnapshotNotice sample={sample} connected={connected} />
+    {data && (data.interfaces.length ? <DataTable label="网卡流量与计数" columns="interfaces"><thead><tr>
+      <th scope="col">网卡</th><th scope="col">方向</th><th scope="col" className="mon-align-end">速率</th><th scope="col" className="mon-align-end">累计流量</th><th scope="col" className="mon-align-end">数据包</th><th scope="col" className="mon-align-end">错误</th><th scope="col" className="mon-align-end">丢弃</th>
     </tr></thead>
       {data.interfaces.map((entry) => <tbody key={entry.name}>{(['rx', 'tx'] as const).map((direction) => <tr key={direction}>
-        {direction === 'rx' && <th scope="rowgroup" rowSpan={2}>{entry.name}</th>}
-        <td>{direction === 'rx' ? '接收' : '发送'}</td><td className="mon-num">{rate(data.rates.get(entry.name)?.[direction])}</td>
-        {(['bytes', 'packets', 'errors', 'dropped'] as const).map((key) => <td key={key} className="mon-num">
+        {direction === 'rx' && <th scope="rowgroup" rowSpan={2} className="mon-endpoint">{entry.name}</th>}
+        <td><span className="mon-cell-chip" data-direction={direction}>{direction === 'rx' ? '接收' : '发送'}</span></td><td className="mon-num mon-align-end">{rate(data.rates.get(entry.name)?.[direction])}</td>
+        {(['bytes', 'packets', 'errors', 'dropped'] as const).map((key) => <td key={key} className="mon-num mon-align-end">
           {key === 'bytes' ? bytes(entry[direction][key]) : count(entry[direction][key])}
         </td>)}
       </tr>)}</tbody>)}
@@ -549,10 +574,10 @@ function SocketSection({ sample, save, collect, busy, connected, filter, selectF
   const data = sample.value;
   const entries = data?.entries.filter((entry) => (!listenerOnly && !filter || isListener(entry)) && (!filter || ownsProcess(entry, filter)));
   return <>
-    <Heading title="连接与监听" description="远端 Linux · 同时显示 TCP 和 UDP；归属受账号权限与网络命名空间限制。">
-      <Button disabled={!connected || busy} onClick={() => void load()}>刷新连接</Button>
+    <Heading title="连接与监听" description="TCP / UDP · 进程归属受权限与网络命名空间限制" observation={<SnapshotStatus sample={sample} connected={connected} busy={busy} />}>
+      <Button icon="refresh" disabled={!connected || busy} onClick={() => void load()}>刷新连接</Button>
     </Heading>
-    <SnapshotStatus sample={sample} connected={connected} busy={busy} />
+    <SnapshotNotice sample={sample} connected={connected} />
     {filter && <div className="mon-actions mon-filter-summary"><span>筛选：PID {filter.pid} 的可确认监听 / 绑定端点</span><Button onClick={() => selectFilter(null)}>清除进程筛选</Button></div>}
     {data && <>
       {data.partial && <p className="mon-state mon-warn">连接或进程归属仅部分可见；缺少端点不表示没有监听。</p>}
@@ -560,10 +585,10 @@ function SocketSection({ sample, save, collect, busy, connected, filter, selectF
         <label className="mon-checkbox"><input type="checkbox" checked={listenerOnly || !!filter} disabled={!!filter} onChange={(event) => setListenerOnly(event.target.checked)} /> 只看监听 / 绑定</label>
         <span className="mon-muted">显示 {entries?.length} / {data.entries.length} 项</span>
       </div>
-      {entries?.length ? <DataTable label="TCP 与 UDP 连接"><thead><tr>
+      {entries?.length ? <DataTable label="TCP 与 UDP 连接" columns="sockets"><thead><tr>
         <th scope="col">协议</th><th scope="col">本地端点</th><th scope="col">对端</th><th scope="col">用途</th><th scope="col">TCP 状态</th><th scope="col">进程归属</th>
       </tr></thead><tbody>{entries.map((entry, index) => <tr key={index}>
-        <td>{entry.protocol.toUpperCase()}</td><td className="mon-endpoint">{endpoint(entry.local_address, entry.local_port)}</td>
+        <td><span className="mon-cell-chip">{entry.protocol.toUpperCase()}</span></td><th scope="row" className="mon-endpoint">{endpoint(entry.local_address, entry.local_port)}</th>
         <td className="mon-endpoint">{endpoint(entry.remote_address, entry.remote_port)}</td>
         <td>{{ listening: '监听', bound: '绑定', connected: '连接', other: '其他' }[entry.role]}</td>
         <td>{entry.protocol === 'tcp' ? entry.state ?? '未知' : '不适用'}</td>
@@ -587,15 +612,12 @@ function SocketOwners({ entry, openProcess }: { entry: SocketEntry; openProcess:
 }
 
 function DiagnosticStatus({ sample, running, connected }: { sample: DiagnosticSnapshot<unknown>; running: boolean; connected: boolean }) {
-  return <>
-    <div className="mon-observation">
-      {sample.sampled_at_unix_seconds !== undefined && <span>最后结果：{clock(sample.sampled_at_unix_seconds)}</span>}
-      {sample.sampled_at_unix_seconds !== undefined && (!connected || running || sample.error || sample.cancelled) && <span className="mon-badge mon-warn">已过期</span>}
-      {running && <span role="status">正在探测…</span>}
-      {sample.cancelled && !running && <span role="status">已停止</span>}
-    </div>
-    {sample.error && <Failure error={sample.error} />}
-  </>;
+  return <div className="mon-observation">
+    {sample.sampled_at_unix_seconds !== undefined && <span>结果 <SampleClock seconds={sample.sampled_at_unix_seconds} /></span>}
+    {sample.sampled_at_unix_seconds !== undefined && (!connected || running || sample.error || sample.cancelled) && <span className="mon-badge mon-warn">已过期</span>}
+    {running && <span role="status">正在探测…</span>}
+    {sample.cancelled && !running && <span role="status">已停止</span>}
+  </div>;
 }
 
 function DiagnosticSection({ sessionId, connected, check, saveCheck, ping, savePing, trace, saveTrace, run, cancel, running }: {
@@ -647,14 +669,14 @@ function DiagnosticSection({ sessionId, connected, check, saveCheck, ping, saveP
   const latestPing = ping.value;
   const latestTrace = trace.value;
   return <>
-    <Heading title="本机诊断" description="从本机直连当前 SSH 会话的目标。DNS、TCP 端口探测和已认证的 SSH 会话状态相互独立。" />
-    <p className="mon-state">探测目标：{target ? endpoint(target.host, target.port) : '当前已打开的 SSH 会话'}。诊断不执行远端命令。</p>
+    <Heading title="本机诊断" description="DNS、TCP 与 SSH 会话状态相互独立 · 不执行远端命令" observation={<span className="mon-observation">目标：{target ? endpoint(target.host, target.port) : '当前 SSH 会话'}</span>} />
     {!connected && <p className="mon-state mon-warn" role="status">SSH 会话已断开，已停止本机探测。已有结果仅供参考。</p>}
     <section className="mon-card">
-      <Heading title="DNS / TCP / SSH"><Button disabled={disabled} onClick={() => void diagnose('check')}>检测 DNS 和 TCP</Button>
+      <Heading title="DNS / TCP / SSH" observation={<DiagnosticStatus sample={check} running={running === 'check'} connected={connected} />}>
+        <Button disabled={disabled} onClick={() => void diagnose('check')}>检测 DNS 和 TCP</Button>
         {running === 'check' && <Button onClick={() => { cancel(); saveCheck((last) => ({ ...last, cancelled: true })); }}>停止检测</Button>}
       </Heading>
-      <DiagnosticStatus sample={check} running={running === 'check'} connected={connected} />
+      {check.error && <Failure error={check.error} />}
       <Metrics values={[
         ['DNS 解析', latestCheck ? <>{probeLabels[latestCheck.dns.status]} · {millis(latestCheck.dns.elapsedMs)}
           {latestCheck.dns.addresses.length > 0 && <small>{latestCheck.dns.addresses.join('、')}</small>}</> : '未检测'],
@@ -664,11 +686,11 @@ function DiagnosticSection({ sessionId, connected, check, saveCheck, ping, saveP
       ]} />
     </section>
     <section className="mon-card">
-      <Heading title="Ping · ICMP" description="ICMP 不可用或无响应并不代表 SSH 离线。">
+      <Heading title="Ping · ICMP" description="ICMP 无响应不代表 SSH 离线" observation={<DiagnosticStatus sample={ping} running={running === 'ping'} connected={connected} />}>
         <Button disabled={disabled} onClick={() => void diagnose('ping')}>运行 Ping</Button>
         {running === 'ping' && <Button onClick={() => { cancel(); savePing((last) => ({ ...last, cancelled: true })); }}>停止 Ping</Button>}
       </Heading>
-      <DiagnosticStatus sample={ping} running={running === 'ping'} connected={connected} />
+      {ping.error && <Failure error={ping.error} />}
       {latestPing ? <>
         <Metrics values={[
           ['结果', probeLabels[latestPing.status]], ['目标地址', latestPing.address ?? '—'],
@@ -681,11 +703,11 @@ function DiagnosticSection({ sessionId, connected, check, saveCheck, ping, saveP
       </> : !ping.error && running !== 'ping' && <Empty>尚未运行 ICMP 探测。</Empty>}
     </section>
     <section className="mon-card">
-      <Heading title="Trace · 路由跟踪" description="从本机探测，逐跳显示结果；中间跳点无响应时不推断目标离线。">
+      <Heading title="Trace · 路由跟踪" description="逐跳显示结果 · 中间跳点无响应不代表目标离线" observation={<DiagnosticStatus sample={trace} running={running === 'trace'} connected={connected} />}>
         <Button disabled={disabled} onClick={() => void diagnose('trace')}>开始 Trace</Button>
         {running === 'trace' && <Button onClick={() => { cancel(); saveTrace((last) => ({ ...last, cancelled: true })); }}>停止 Trace</Button>}
       </Heading>
-      <DiagnosticStatus sample={trace} running={running === 'trace'} connected={connected} />
+      {trace.error && <Failure error={trace.error} />}
       {(latestTrace || running === 'trace' || trace.hops.length > 0) && <Metrics values={[
         ['探测协议', latestTrace?.protocol?.toUpperCase() ?? (running === 'trace' ? 'ICMP' : '—')],
         ['结果', running === 'trace' ? '运行中' : trace.cancelled ? '已停止' : latestTrace ? probeLabels[latestTrace.status] : '—'],
@@ -744,9 +766,9 @@ function MonitorWorkspace({ sessionId, connected }: { sessionId: string; connect
     setNetworkView(next);
   }
 
-  return <section className="mon-panel" aria-label="主机监控">
+  return <div className="mon-panel">
     <nav aria-label="监控视图" className="mon-tabs">{sections.map(([key, label]) =>
-      <button key={key} type="button" aria-pressed={section === key} aria-controls={bodyId} onClick={() => switchSection(key)}>{label}</button>
+      <button key={key} type="button" aria-pressed={section === key} aria-controls={bodyId} onClick={() => switchSection(key)}><Icon name={key} />{label}</button>
     )}</nav>
     <div className="mon-body" ref={scroll} id={bodyId}>
       {section === 'overview' && <OverviewSection {...common} sample={overview} save={saveOverview} />}
@@ -764,7 +786,7 @@ function MonitorWorkspace({ sessionId, connected }: { sessionId: string; connect
           ping={ping} savePing={savePing} trace={trace} saveTrace={saveTrace} />}
       </>}
     </div>
-  </section>;
+  </div>;
 }
 
 export function MonitorPanel({ sessionId, connected }: { sessionId: string; connected: boolean }) {

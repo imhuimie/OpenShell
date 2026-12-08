@@ -1,5 +1,8 @@
 import { useId, useState } from 'react';
-import { MAX_CREDENTIAL_BYTES, MAX_KEY_BYTES, type Auth } from './session';
+import type { Auth } from './session';
+
+const MAX_CREDENTIAL_BYTES = 16_384;
+const MAX_KEY_BYTES = 128 * 1024;
 
 export type AuthMethod = Auth['type'];
 const encoder = new TextEncoder();

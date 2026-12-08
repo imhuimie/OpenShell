@@ -16,6 +16,7 @@
         "title": "openshell",
         "width": 1180,
         "height": 760,
+        "backgroundColor": "#101720",
         "minWidth": 780,
         "minHeight": 500
       }

@@ -26,10 +26,10 @@ export function errorMessage(error: unknown, fallback: string) {
   return typeof error === 'string' ? error : error instanceof Error ? error.message : fallback;
 }
 
-export function AddressFields({ initial }: { initial?: Address }) {
+export function AddressFields({ initial, autoFocus = false }: { initial?: Address; autoFocus?: boolean }) {
   return <>
     <div className="address-fields">
-      <label>主机地址<input name="host" required maxLength={255} defaultValue={initial?.host} placeholder="主机名或 IP" spellCheck={false} autoCapitalize="none" /></label>
+      <label>主机地址<input name="host" autoFocus={autoFocus} required maxLength={255} defaultValue={initial?.host} placeholder="主机名或 IP" spellCheck={false} autoCapitalize="none" /></label>
       <label>端口<input type="number" name="port" defaultValue={initial?.port ?? 22} min={1} max={65535} step={1} required /></label>
     </div>
     <label>用户名<input name="username" required maxLength={255} defaultValue={initial?.username} placeholder="SSH 用户名" spellCheck={false} autoCapitalize="none" /></label>
@@ -38,18 +38,36 @@ export function AddressFields({ initial }: { initial?: Address }) {
 
 type EditorState = { type: 'edit'; profile?: HostProfile } | { type: 'delete'; profile: HostProfile };
 
-export function HostLibrary({ desktop, openHost, openManual, openHostIds, atCapacity }: {
+export function HostLibrary({ desktop, openHost, openManual, openHostIds, atCapacity, connecting, onEditorChange }: {
+  onEditorChange: (open: boolean) => void;
   desktop: boolean;
   openHost: (profile: HostProfile) => void;
   openManual: () => void;
   openHostIds: Set<string>;
   atCapacity: boolean;
+  connecting: boolean;
 }) {
   const [hosts, setHosts] = useState<HostProfile[]>([]);
   const [loading, setLoading] = useState(desktop);
   const [loadError, setLoadError] = useState('');
   const [notice, setNotice] = useState('');
   const [editor, setEditor] = useState<EditorState | null>(null);
+  const [search, setSearch] = useState('');
+  const editorTrigger = useRef<HTMLElement | null>(null);
+
+  function openEditor(next: EditorState, trigger: HTMLElement) {
+    editorTrigger.current = trigger;
+    setEditor(next);
+    onEditorChange(true);
+  }
+
+  function dismissEditor() {
+    setEditor(null);
+    onEditorChange(false);
+    window.requestAnimationFrame(() => editorTrigger.current?.focus());
+  }
+  const query = search.trim().toLowerCase();
+  const visibleHosts = hosts.filter((host) => `${host.name} ${host.username} ${addressLabel(host)}`.toLowerCase().includes(query));
 
   async function load() {
     setLoading(true);
@@ -69,46 +87,58 @@ export function HostLibrary({ desktop, openHost, openManual, openHostIds, atCapa
     setHosts((current) => current.some(({ id }) => id === result.profile.id)
       ? current.map((profile) => profile.id === result.profile.id ? result.profile : profile)
       : [...current, result.profile]);
-    setEditor(null);
+    dismissEditor();
     setNotice(result.cleanupPending ? '主机已保存。旧凭据未能立即清理，应用将在以后重试。' : '主机已保存。');
   }
 
   function deleted(id: string, cleanupPending: boolean) {
     setHosts((current) => current.filter((profile) => profile.id !== id));
-    setEditor(null);
+    dismissEditor();
     setNotice(cleanupPending ? '主机已删除。旧凭据未能立即清理，应用将在以后重试。' : '主机已删除。');
   }
 
-  return <aside className="host-library" aria-labelledby="host-library-title">
-    <div className="library-heading"><div><p className="eyebrow">工作区</p><h2 id="host-library-title">主机</h2></div>
-      <button className="button secondary small" type="button" disabled={!desktop || loading || !!loadError} onClick={() => setEditor({ type: 'edit' })}>新建主机</button>
+  return <section className="host-library" aria-labelledby="host-library-title">
+    <div className="library-inner">
+    <div className="library-heading">
+      <div><p className="eyebrow">SSH 工作区</p><h1 id="host-library-title">主机</h1><p>查找已保存的主机，或发起一次临时连接。</p></div>
+      <div className="library-actions">
+        <button className="button secondary" type="button" disabled={!desktop || loading || !!loadError || connecting} onClick={(event) => openEditor({ type: 'edit' }, event.currentTarget)}>新建主机</button>
+        <button className="button primary" type="button" disabled={!desktop || atCapacity || connecting || !!editor} onClick={openManual}>临时连接 <span aria-hidden="true">＋</span></button>
+      </div>
     </div>
-    <button className="button primary action library-connect" type="button" disabled={!desktop || atCapacity} onClick={openManual}>临时连接 <span aria-hidden="true">＋</span></button>
+    <label className="library-search">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
+      <input type="search" aria-label="搜索主机" placeholder="搜索主机" value={search} onChange={(event) => setSearch(event.target.value)} />
+    </label>
+    {!desktop && <p className="library-empty">浏览器只能预览界面，请打开桌面应用连接 SSH。</p>}
     {atCapacity && <p className="hint">已打开 16 个标签，请先关闭一个标签。</p>}
     {desktop && <div className="library-list-heading"><p className="library-label">已保存的主机</p>
       {!loadError && <button className="button secondary small" type="button" disabled={loading} onClick={() => { void load(); }}>刷新</button>}
     </div>}
     {loading && <p className="hint" role="status">正在加载主机…</p>}
     {loadError && <><p className="field-error" role="alert">{loadError}</p><button className="button secondary small" type="button" onClick={() => { void load(); }}>重新加载</button></>}
-    {desktop && !loading && !loadError && !hosts.length && <p className="hint">还没有保存的主机。</p>}
+    {desktop && !loading && !loadError && !visibleHosts.length && <p className="library-empty">{hosts.length ? '没有匹配的主机。' : '还没有保存的主机。新建后就能从这里发起连接。'}</p>}
     {notice && <p className="library-notice" role="status">{notice}</p>}
     <ul className="host-list">
-      {hosts.map((profile) => {
+      {visibleHosts.map((profile) => {
         const inUse = openHostIds.has(profile.id);
         return <li key={profile.id} className="host-card">
-          <button className="host-target" type="button" disabled={loading || atCapacity} onClick={() => openHost(profile)} aria-label={`连接 ${profile.name}`}>
-            <strong>{profile.name}</strong><span>{profile.username}@{addressLabel(profile)}</span>
+          <button className="host-target" type="button" disabled={loading || atCapacity || connecting || !!editor} onClick={() => openHost(profile)} aria-label={`连接 ${profile.name}`}>
+            <span className="host-icon" aria-hidden="true"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h1m-1 10h1"/></svg></span>
+            <span className="host-text"><strong>{profile.name}</strong><span>{profile.username}@{addressLabel(profile)}</span></span>
+            <span className="host-arrow" aria-hidden="true">↗</span>
           </button>
           <div className="host-actions">
             <span>{profile.hasStoredCredential ? '有已存凭据' : '需输入凭据'}</span>
-            <button type="button" disabled={loading || inUse} title={inUse ? '请先关闭此主机的连接标签' : undefined} aria-label={`编辑 ${profile.name}`} onClick={() => setEditor({ type: 'edit', profile })}>编辑</button>
-            <button type="button" disabled={loading || inUse} title={inUse ? '请先关闭此主机的连接标签' : undefined} aria-label={`删除 ${profile.name}`} onClick={() => setEditor({ type: 'delete', profile })}>删除</button>
+            <button type="button" disabled={loading || inUse || connecting || !!editor} title={inUse ? '请先关闭此主机的连接标签' : undefined} aria-label={`编辑 ${profile.name}`} onClick={(event) => openEditor({ type: 'edit', profile }, event.currentTarget)}>编辑</button>
+            <button type="button" disabled={loading || inUse || connecting || !!editor} title={inUse ? '请先关闭此主机的连接标签' : undefined} aria-label={`删除 ${profile.name}`} onClick={(event) => openEditor({ type: 'delete', profile }, event.currentTarget)}>删除</button>
           </div>
         </li>;
       })}
     </ul>
-    {editor && <HostEditor editor={editor} dismiss={() => setEditor(null)} saved={saved} deleted={deleted} />}
-  </aside>;
+    </div>
+    {editor && <HostEditor editor={editor} dismiss={dismissEditor} saved={saved} deleted={deleted} />}
+  </section>;
 }
 
 function HostEditor({ editor, dismiss, saved, deleted }: {
@@ -127,7 +157,8 @@ function HostEditor({ editor, dismiss, saved, deleted }: {
   const canKeep = sameEndpoint && method === profile?.authMethod;
 
   useEffect(() => {
-    const element = dialog.current!;
+    const element = dialog.current;
+    if (!element) return;
     element.showModal();
     return () => { element.close(); };
   }, []);
@@ -162,12 +193,9 @@ function HostEditor({ editor, dismiss, saved, deleted }: {
     }
   }
 
-  return <dialog className="host-dialog" ref={dialog} aria-labelledby="host-dialog-title" onCancel={(event) => {
-    event.preventDefault();
-    if (!busy) dismiss();
-  }}>
-    <h2 id="host-dialog-title">{editor.type === 'delete' ? '删除主机' : profile ? '编辑主机' : '新建主机'}</h2>
-    <form onSubmit={(event) => { void save(event); }} onChange={(event) => {
+  const title = editor.type === 'delete' ? '删除主机' : profile ? '编辑主机' : '新建主机';
+  const heading = <h2 id="host-dialog-title">{title}</h2>;
+  const form = <form onSubmit={(event) => { void save(event); }} onChange={(event) => {
       if (!profile?.hasStoredCredential) return;
       const fields = new FormData(event.currentTarget);
       setSameEndpoint(String(fields.get('host') ?? '').trim() === profile.host
@@ -175,8 +203,8 @@ function HostEditor({ editor, dismiss, saved, deleted }: {
     }}>
       {editor.type === 'delete' ? <p>删除「{editor.profile.name}」的主机记录及其已保存的凭据？已信任的主机指纹不会随记录删除。</p> :
         <fieldset className="form-fields" disabled={busy}>
+          <AddressFields initial={profile} autoFocus />
           <label>名称<input name="name" maxLength={120} required defaultValue={profile?.name} placeholder="例如：开发服务器" /></label>
-          <AddressFields initial={profile} />
           <AuthMethods value={method} change={setMethod} />
           <fieldset className="credential-options">
             <legend>凭据存储</legend>
@@ -195,6 +223,20 @@ function HostEditor({ editor, dismiss, saved, deleted }: {
           {editor.type === 'delete' ? busy ? '正在删除…' : '删除主机' : busy ? '正在保存…' : '保存主机'}
         </button>
       </div>
-    </form>
-  </dialog>;
+    </form>;
+
+  if (editor.type === 'delete') return <dialog className="host-dialog" ref={dialog} aria-labelledby="host-dialog-title" onCancel={(event) => {
+    event.preventDefault();
+    if (!busy) dismiss();
+  }}>{heading}{form}</dialog>;
+
+  return <aside className="side-drawer host-editor" aria-labelledby="host-dialog-title" onKeyDown={(event) => {
+    if (event.key === 'Escape' && !busy) { event.stopPropagation(); dismiss(); }
+  }}>
+    <div className="drawer-header">
+      <div className="connection-heading"><p className="eyebrow">主机档案</p>{heading}<p>保存连接信息，便于下次直接选用。</p></div>
+      <button type="button" className="drawer-close" aria-label="关闭主机面板" disabled={busy} onClick={dismiss}>×</button>
+    </div>
+    <div className="drawer-body">{form}</div>
+  </aside>;
 }
