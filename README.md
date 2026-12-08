@@ -11,6 +11,10 @@ OpenShell 是一款基于 Tauri 2、Rust 和 xterm.js 的桌面 SSH 客户端，
 
 当前版本不包含 SFTP、端口转发、分屏或云同步。
 
+## Windows 下载安装
+
+从 [GitHub Releases](https://github.com/imhuimie/OpenShell/releases) 下载最新 Windows x64 预发行版的 `*_x64-setup.exe`。运行安装包后，从开始菜单打开 OpenShell。此预览包未做代码签名，Windows SmartScreen 可能显示警告；安装前可用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 与 Release 说明核对文件。
+
 ## 从源码运行
 
 需要 Node.js 22.12+、npm 和 Rust 1.92+，以及当前系统的桌面构建依赖：

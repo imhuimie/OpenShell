@@ -1,0 +1,71 @@
+name: Windows release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 55
+    permissions:
+      contents: write
+    env:
+      WINDOWS_TARGET: x86_64-pc-windows-msvc
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: Set up Rust
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          rustup target add $env:WINDOWS_TARGET
+
+      - name: Build Windows x64 installer
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm ci --no-audit --no-fund
+          npm run tauri build -- --target $env:WINDOWS_TARGET --bundles nsis --no-sign --ci -- --locked
+
+      - name: Test Windows Rust workspace
+        shell: pwsh
+        run: cargo test --workspace --locked --target $env:WINDOWS_TARGET
+
+      - name: Publish Windows pre-release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          if ($config.version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a numeric app version.' }
+          $tag = "v$($config.version)"
+          $dir = "target/$env:WINDOWS_TARGET/release/bundle/nsis"
+          $installers = @(Get-ChildItem -LiteralPath $dir -Filter '*_x64-setup.exe' -File)
+          if ($installers.Count -ne 1 -or $installers[0].Length -eq 0) { throw 'Expected one Windows x64 NSIS installer.' }
+
+          $installer = $installers[0].FullName
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          $notes = @"
+          Windows x64 preview build. Download the ``.exe`` installer from Assets. It is not code signed, so Windows SmartScreen may display a warning. Native Windows desktop acceptance testing is still pending.
+
+          SHA-256 (``$($installers[0].Name)``): ``$hash``
+          "@
+          gh release create $tag $installer --repo $env:GH_REPO --target $env:GITHUB_SHA --title "OpenShell $tag — Windows x64" --prerelease --notes $notes
