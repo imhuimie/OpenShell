@@ -8,6 +8,7 @@ mod keys;
 mod monitor;
 mod operations;
 mod session_logs;
+mod sftp;
 mod trust;
 
 use tauri::Manager;
@@ -31,6 +32,8 @@ fn main() {
     };
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(sftp::Connections::default())
         .setup(|app| {
             let dir = app.path().app_local_data_dir()?;
             app.manage(bridge::Sessions::new(
@@ -59,6 +62,11 @@ fn main() {
             bridge::ssh_resize,
             bridge::ssh_ack,
             bridge::ssh_close,
+            sftp::sftp_connect,
+            sftp::sftp_disconnect,
+            sftp::sftp_list,
+            sftp::sftp_download,
+            sftp::sftp_cancel_download,
             monitor::monitor_collect,
             monitor::monitor_cancel,
             monitor::diagnostic_run,

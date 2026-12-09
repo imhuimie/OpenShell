@@ -7,7 +7,7 @@ import { AuthMethods, CredentialFields, credentialLoader, type AuthMethod } from
 import type { Address, Auth } from './session';
 
 export type HostProfile = Address & { id: string; name: string; group?: string; tags?: string[]; authMethod: AuthMethod; hasStoredCredential: boolean; needsPassphrase?: boolean };
-export type LibraryView = 'hosts' | 'keychain' | 'forwarding' | 'snippets' | 'known' | 'logs' | 'sftp';
+export type LibraryView = 'hosts' | 'keychain' | 'forwarding' | 'snippets' | 'known' | 'logs';
 type CredentialAction = { type: 'keep' } | { type: 'clear' } | { type: 'replace'; secret: Auth } | { type: 'generated'; keyId: string };
 type SaveResult = { profile: HostProfile; cleanupPending: boolean };
 
@@ -42,7 +42,7 @@ export function AddressFields({ initial }: { initial?: Partial<Address> }) {
 
 type EditorState = { type: 'edit'; profile?: HostProfile } | { type: 'delete'; profile: HostProfile };
 
-export function HostLibrary({ desktop, view, navigate, snippets, logs, openHost, openManual, openHostIds, selectedHostId, atCapacity, connecting, onEditorChange }: {
+export function HostLibrary({ desktop, view, navigate, snippets, logs, openHost, openFiles, openManual, openHostIds, selectedHostId, atCapacity, connecting, onEditorChange }: {
   onEditorChange: (open: boolean) => void;
   desktop: boolean;
   view: LibraryView;
@@ -50,6 +50,7 @@ export function HostLibrary({ desktop, view, navigate, snippets, logs, openHost,
   snippets: ReactNode;
   logs: ReactNode;
   openHost: (profile: HostProfile) => void;
+  openFiles: (profile: HostProfile) => void;
   openManual: (initial?: Partial<Address>) => void;
   openHostIds: Set<string>;
   selectedHostId?: string;
@@ -98,7 +99,7 @@ export function HostLibrary({ desktop, view, navigate, snippets, logs, openHost,
   const groupColors = Array.from(groups.keys()).sort((a, b) => a.localeCompare(b));
   const activeId = selectedHostId ?? (editor?.type === 'edit' ? editor.profile?.id : undefined);
   const canConnect = desktop && !atCapacity && !connecting && !editor;
-  const viewLabel = { hosts: '主机', keychain: '密钥库', forwarding: '端口转发', snippets: '命令片段', known: '已知主机', logs: '会话日志', sftp: 'SFTP' }[view];
+  const viewLabel = { hosts: '主机', keychain: '密钥库', forwarding: '端口转发', snippets: '命令片段', known: '已知主机', logs: '会话日志' }[view];
 
   function quickConnect(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -199,6 +200,8 @@ export function HostLibrary({ desktop, view, navigate, snippets, logs, openHost,
                   {!!profile.tags?.length && <span className="host-tags" title={profile.tags.join('、')}>{profile.tags.map((label) => <span key={label}>{label}</span>)}</span>}
                 </span>
               </button>
+              <button className="tool-button host-files" type="button" title="SFTP 文件" aria-label={`${profile.name} 的 SFTP 文件`}
+                disabled={!desktop || loading || connecting || !!editor} onClick={() => openFiles(profile)}><Icon name="folder" /><span>文件</span></button>
               <div className="card-menu" onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setHostMenu(null); }} onKeyDown={(event) => {
                 if (event.key === 'Escape' && hostMenu === profile.id) { event.currentTarget.querySelector('button')?.focus(); setHostMenu(null); }
               }}>
@@ -220,7 +223,7 @@ export function HostLibrary({ desktop, view, navigate, snippets, logs, openHost,
     }} /> : view === 'known' ? <KnownHosts desktop={desktop} /> : view === 'logs' ? logs : <section className="vault-workspace" aria-label={viewLabel}>
       <div className="workspace-toolbar"><h1 className="section-title">{viewLabel}</h1></div>
       <div className="library-content"><div className="workspace-empty">
-        <span className="item-icon"><Icon name={view === 'sftp' ? 'folder' : view === 'forwarding' ? 'forward' : 'clock'} size={22} /></span>
+        <span className="item-icon"><Icon name="forward" size={22} /></span>
         <h2>{viewLabel}尚未实现</h2>
         <p>当前版本支持交互式 SSH。</p>
         <button className="tool-button" type="button" onClick={() => navigate('hosts')}>返回主机</button>

@@ -45,6 +45,17 @@ pub(crate) struct ConnectRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SavedConnectRequest {
+    #[serde(flatten)]
+    host: SavedHostRequest,
+    size: Size,
+    confirmed_fingerprint: Option<String>,
+    #[serde(default)]
+    record_log: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedHostRequest {
     host_id: Uuid,
     host: String,
     port: u16,
@@ -53,10 +64,30 @@ pub(crate) struct SavedConnectRequest {
     auth: Option<HostCredential>,
     #[serde(default, deserialize_with = "deserialize_passphrase")]
     passphrase: Option<Zeroizing<String>>,
-    size: Size,
-    confirmed_fingerprint: Option<String>,
-    #[serde(default)]
-    record_log: bool,
+}
+
+impl SavedHostRequest {
+    pub(crate) fn endpoint(&self) -> Result<Endpoint, String> {
+        checked_endpoint(self.host.clone(), self.port, self.username.clone())
+    }
+
+    pub(crate) async fn resolve(
+        self,
+        hosts: HostStore,
+        expected: Endpoint,
+    ) -> Result<(Endpoint, Auth), String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            hosts.resolve(
+                self.host_id,
+                &expected,
+                self.auth_method,
+                self.auth,
+                self.passphrase,
+            )
+        })
+        .await
+        .map_err(|_| "无法读取已保存的主机档案。".to_owned())?
+    }
 }
 
 fn deserialize_passphrase<'de, D: serde::Deserializer<'de>>(
@@ -105,7 +136,7 @@ pub(crate) struct Sessions(Arc<Shared>);
 
 struct Shared {
     entries: Mutex<HashMap<Uuid, Control>>,
-    trust: Mutex<TrustStore>,
+    trust: Arc<Mutex<TrustStore>>,
     operations: Arc<Operations>,
     logs: SessionLogs,
 }
@@ -129,7 +160,7 @@ impl Sessions {
     pub(crate) fn new(trust_path: PathBuf, log_path: PathBuf) -> Self {
         Self(Arc::new(Shared {
             entries: Mutex::new(HashMap::new()),
-            trust: Mutex::new(TrustStore::new(trust_path)),
+            trust: Arc::new(Mutex::new(TrustStore::new(trust_path))),
             operations: Arc::new(Operations::default()),
             logs: SessionLogs::new(log_path),
         }))
@@ -141,6 +172,10 @@ impl Sessions {
 
     pub(crate) fn operations(&self) -> &Arc<Operations> {
         &self.0.operations
+    }
+
+    pub(crate) fn trust(&self) -> Arc<Mutex<TrustStore>> {
+        Arc::clone(&self.0.trust)
     }
 }
 
@@ -217,8 +252,7 @@ pub(crate) async fn ssh_connect_saved(
     on_event: Channel<Event>,
 ) -> Result<(), String> {
     let size = request.size.checked()?;
-    let expected = checked_endpoint(request.host, request.port, request.username)?;
-    let hosts = hosts.inner().clone();
+    let expected = request.host.endpoint()?;
     start_session(
         &state,
         id,
@@ -226,19 +260,7 @@ pub(crate) async fn ssh_connect_saved(
         request.confirmed_fingerprint,
         request.record_log,
         on_event,
-        async move {
-            tauri::async_runtime::spawn_blocking(move || {
-                hosts.resolve(
-                    request.host_id,
-                    &expected,
-                    request.auth_method,
-                    request.auth,
-                    request.passphrase,
-                )
-            })
-            .await
-            .map_err(|_| "无法读取已保存的主机档案。".to_owned())?
-        },
+        request.host.resolve(hosts.inner().clone(), expected),
     )
 }
 

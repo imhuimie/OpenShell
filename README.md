@@ -10,14 +10,15 @@ OpenShell 是一款基于 Tauri 2、Rust 和 xterm.js 的桌面 SSH 客户端，
 - **会话日志**：默认不落盘。可在连接时选择将本次远端输出保存为本地明文日志，在日志页查找、回看或删除；远端回显可能包含敏感信息。
 - **Linux 远端监控**：查看 CPU、内存、进程、系统日志、网卡速率、连接及监听归属。采集通过独立 SSH 通道按需运行，不安装远端 Agent，不自动提权。
 - **本机网络诊断**：对当前会话目标进行 DNS 查询、SSH 端口连通性检测、ICMP Ping 和 Trace。TCP 和 ICMP 结果分别显示，不用 Ping 结果判断已认证的 SSH 会话是否在线。
+- **SFTP 文件**：从已保存主机的「文件」入口连接，不必打开 SSH 终端。可浏览目录、下载普通文件、查看进度和取消。下载使用系统保存对话框，不覆盖本机已有文件。切换标签不取消下载。
 
-当前版本不包含 SFTP、端口转发、分屏或云同步。
+当前版本不包含 SFTP 上传、远程编辑、端口转发、分屏或云同步。
 
 ## Windows 下载安装
 
 从 [GitHub Releases](https://github.com/imhuimie/OpenShell/releases) 下载最新 Windows x64 预发行版的 `*_x64-setup.exe`。运行安装包后，从开始菜单打开 OpenShell。此预览包未做代码签名，Windows SmartScreen 可能显示警告；安装前可用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 与 Release 说明核对文件。
 
-新源码构建的 Windows 安装包将应用数据和 WebView2 缓存保存到所选安装目录下的 `data`。前端静态资源嵌入同一目录下的 `openshell.exe`，不会另存到 C 盘。请选择当前账号可写、支持 Windows 访问权限的独立目录（建议 NTFS）。升级前退出旧版；首次启动保留旧文件并复制已有档案和片段。此行为尚未包含在 `v0.1.1` 安装包。
+新源码构建的 Windows 安装包将应用数据和 WebView2 缓存保存到所选安装目录下的 `data`。前端静态资源嵌入同一目录下的 `openshell.exe`，不会另存到 C 盘。请选择当前账号可写、支持 Windows 访问权限的独立目录（建议 NTFS）。升级前退出旧版；首次启动保留旧文件并复制已有档案和片段。此行为自 `v0.1.2` 起生效。
 
 ## 从源码运行
 
@@ -44,7 +45,7 @@ npm run tauri build
 
 ## 验证状态
 
-已在 Debian 12 ARM64 的 WebKitGTK 桌面环境连接真实 OpenSSH，验证指纹核验与变更阻断、`vim` / `tmux`、多标签隔离、复制粘贴、凭据库恢复、监控与终端并行及十会话负载。`v0.1.1` 已通过 Windows x64 构建和工作区测试，且用户实测启动无闪白；最新源码中的日志、独立密钥和标签还未随该安装包发布。
+已在 Debian 12 ARM64 的 WebKitGTK 桌面环境连接真实 OpenSSH，验证指纹核验与变更阻断、`vim` / `tmux`、多标签隔离、复制粘贴、凭据库恢复、监控与终端并行及十会话负载。`v0.1.1` 已通过 Windows x64 构建和工作区测试，且用户实测启动无闪白。`v0.1.2` 加入会话日志、独立密钥、主机标签和独立 SFTP；SFTP 已通过本机 OpenSSH 回环和浏览器模拟测试，原生保存对话框与 Windows 实机下载仍待验收。
 
 中文输入法、运行中的远端 `journald` 权限与跟随、实际 ICMP 丢弃场景及与 Termius 的同机性能对照仍待验证。详见[架构与验收记录](ARCHITECTURE.md)。
 

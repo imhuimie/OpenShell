@@ -8,6 +8,7 @@ import { AddressFields, HostLibrary, addressFrom, addressLabel, errorMessage, ty
 import { DismissibleDrawer } from './drawer';
 import { Icon } from './icons';
 import { SessionLogs } from './session-logs';
+import { SftpWorkspace, type SftpWorkspaceHandle } from './sftp';
 import { useSnippets, SnippetsView, TerminalSnippets, type Snippet } from './vault-tools';
 import type { Address, SshWorkspace, Connection, Status } from './session';
 import './styles.css';
@@ -63,6 +64,8 @@ function App() {
   const panes = useRef(new Map<string, Pick<SshWorkspace, 'close'>>());
   const draft = tabs.find((tab) => tab.draft);
   const showLibrary = selected === null || tabs.some((tab) => tab.id === selected && tab.draft);
+  const showSftp = selected === 'sftp';
+  const sftp = useRef<SftpWorkspaceHandle>(null);
   const tabButtons = useRef(new Map<string, HTMLButtonElement>());
   const [editingHost, setEditingHost] = useState(false);
   const [view, setView] = useState<LibraryView>('hosts');
@@ -73,10 +76,17 @@ function App() {
   const workspaceTabs = ['hosts', 'sftp', ...visibleTabs.map((tab) => tab.id)];
   const draftTrigger = useRef<HTMLElement | null>(null);
 
-  function navigate(next: LibraryView) {
+  function navigate(next: LibraryView | 'sftp') {
     if (draft || editingHost) return;
-    setView(next);
-    setSelected(null);
+    if (next !== 'sftp') setView(next);
+    setSelected(next === 'sftp' ? 'sftp' : null);
+  }
+
+  function openFiles(host: HostProfile) {
+    if (!desktop || draft || editingHost) return;
+    setSelected('sftp');
+    sftp.current?.open(host);
+    tabButtons.current.get('sftp')?.focus();
   }
 
   function openTab(host?: HostProfile, initial?: Partial<Address>) {
@@ -101,13 +111,15 @@ function App() {
     }
     const tab = tabs.find((item) => item.id === id);
     const remaining = tabs.filter((item) => item.id !== id);
-    const fallback = tab?.draft ? remaining.find((item) => item.id === tab.returnTo)?.id : remaining.find((item) => !item.draft)?.id;
+    const fallback = tab?.draft
+      ? tab.returnTo === 'sftp' ? 'sftp' : remaining.find((item) => item.id === tab.returnTo)?.id
+      : remaining.find((item) => !item.draft)?.id;
     setTabs((current) => current.filter((item) => item.id !== id));
     setSelected((current) => current === id ? fallback ?? null : current);
     if (selected === id) window.requestAnimationFrame(() => {
       const trigger = tab?.draft ? draftTrigger.current : null;
       if (trigger?.isConnected && !trigger.closest('[hidden]')) trigger.focus();
-      else if (!fallback) tabButtons.current.get('hosts')?.focus();
+      else if (!fallback || fallback === 'sftp') tabButtons.current.get(fallback ?? 'hosts')?.focus();
     });
   }
 
@@ -142,13 +154,13 @@ function App() {
     tabButtons.current.get(id)?.focus();
   }
 
-  const homeTab = view === 'sftp' ? 'sftp' : 'hosts';
-  return <main className={`application${showLibrary ? '' : ' terminal-mode'}${navCollapsed ? ' nav-collapsed' : ''}`}>
+  const homeTab = showSftp ? 'sftp' : 'hosts';
+  return <main className={`application${showLibrary || showSftp ? '' : ' terminal-mode'}${navCollapsed ? ' nav-collapsed' : ''}`}>
     <header className="session-chrome" aria-label="OpenShell">
       <button className="chrome-button" type="button" aria-pressed={navCollapsed} aria-label="折叠工作区导航" title="折叠工作区导航" disabled={!showLibrary} onClick={() => setNavCollapsed((value) => !value)}><Icon name="menu" /></button>
       <div className="tab-strip" role="tablist" aria-label="标签页">
-        {(['hosts', 'sftp'] as const).map((id, index) => <div className={`session-tab home-tab ${showLibrary && homeTab === id ? 'selected' : ''}`} key={id}>
-          <button type="button" role="tab" id={`tab-${id}`} aria-controls="panel-library" aria-selected={showLibrary && homeTab === id} tabIndex={showLibrary && homeTab === id ? 0 : -1}
+        {(['hosts', 'sftp'] as const).map((id, index) => <div className={`session-tab home-tab ${(showLibrary || showSftp) && homeTab === id ? 'selected' : ''}`} key={id}>
+          <button type="button" role="tab" id={`tab-${id}`} aria-controls={id === 'sftp' ? 'panel-sftp' : 'panel-library'} aria-selected={(showLibrary || showSftp) && homeTab === id} tabIndex={(showLibrary || showSftp) && homeTab === id ? 0 : -1}
             ref={(node) => { if (node) tabButtons.current.set(id, node); else tabButtons.current.delete(id); }} onClick={() => {
               if (id === 'hosts' && draft) setSelected(draft.id);
               else if (id === 'hosts' && editingHost) setSelected(null);
@@ -173,12 +185,16 @@ function App() {
       <WindowControls />
     </header>
     <section className="session-area" aria-label="会话工作区">
-      <div className="library-workspace" role="tabpanel" id="panel-library" aria-labelledby={`tab-${homeTab}`} hidden={!showLibrary}>
+      <div className="library-workspace" role="tabpanel" id="panel-library" aria-labelledby="tab-hosts" hidden={!showLibrary}>
         <HostLibrary onEditorChange={setEditingHost} desktop={desktop} view={view} navigate={navigate} snippets={<SnippetsView {...snippetStore} />} logs={<SessionLogs desktop={desktop} />}
-          openManual={(initial) => openTab(undefined, initial)} openHost={openTab} selectedHostId={draft?.host?.id} connecting={!!draft}
+          openManual={(initial) => openTab(undefined, initial)} openHost={openTab} openFiles={openFiles} selectedHostId={draft?.host?.id} connecting={!!draft}
           openHostIds={new Set(tabs.flatMap((tab) => tab.host ? [tab.host.id] : []))} atCapacity={tabs.length >= MAX_TABS} />
         <div ref={setDraftMount} className="draft-slot" />
       </div>
+      <SftpWorkspace ref={sftp} active={showSftp} desktop={desktop} openHosts={() => {
+        navigate('hosts');
+        tabButtons.current.get('hosts')?.focus();
+      }} />
       {tabs.map((tab) => <SessionPane key={tab.id} tab={tab} active={selected === tab.id} panes={panes.current} updateTab={updateTab}
         draftMount={draftMount} snippets={snippetStore.snippets} onManageSnippets={() => navigate('snippets')} dismissDraft={() => { void removeTab(tab.id); }} />)}
     </section>

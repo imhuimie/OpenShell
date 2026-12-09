@@ -3,10 +3,10 @@ use std::{future::Future, sync::Arc, time::Duration};
 use openshell_monitor::{MAX_STDERR_BYTES, MonitorErrorKind, Request, Response};
 use openshell_ssh::{
     Auth, Endpoint, Error, HostTrust, KeyAlgorithm, Session, SessionEvent, TerminalSize,
-    generate_key, open,
+    generate_key, open, sftp,
 };
 use russh::{
-    Channel, ChannelId, ChannelWriteHalf, Pty,
+    Channel, ChannelId, Pty,
     keys::{Algorithm, HashAlg, PrivateKey, PublicKey},
     server::{self, ChannelOpenHandle, Msg, VerifiedPublicKey},
 };
@@ -34,6 +34,7 @@ enum Event {
     MonitorOpening,
     MonitorRequested,
     MonitorClosed,
+    Sftp(usize),
     Disconnected(usize),
 }
 
@@ -110,7 +111,9 @@ struct Handler {
     events: UnboundedSender<Event>,
     shell: Shell,
     user_key: Option<PublicKey>,
-    channel: Option<ChannelWriteHalf<Msg>>,
+    channel: Option<Channel<Msg>>,
+    sftp_server: Option<std::path::PathBuf>,
+    sftp_channel: Option<ChannelId>,
     monitor_channel: Option<ChannelId>,
     open_gate: Option<tokio::sync::oneshot::Receiver<()>>,
     input_bytes: usize,
@@ -159,11 +162,10 @@ impl server::Handler for Handler {
         reply: ChannelOpenHandle,
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        let (_, write) = channel.split();
         if self.channel.is_some()
             && let Shell::Monitor(probe) = self.shell
         {
-            self.monitor_channel = Some(write.id());
+            self.monitor_channel = Some(channel.id());
             self.events.send(Event::MonitorOpening).unwrap();
             if probe == Probe::DelayedOpen
                 && let Some(gate) = self.open_gate.take()
@@ -176,9 +178,48 @@ impl server::Handler for Handler {
                 return Ok(());
             }
         } else {
-            self.channel = Some(write);
+            self.channel = Some(channel);
         }
         reply.accept().await;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        id: ChannelId,
+        name: &str,
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        self.events.send(Event::Sftp(self.id)).unwrap();
+        let Some(executable) = &self.sftp_server else {
+            return session.channel_failure(id);
+        };
+        assert_eq!(name, "sftp");
+        let channel = self.channel.take().unwrap();
+        assert_eq!(channel.id(), id);
+        self.sftp_channel = Some(id);
+        session.channel_success(id)?;
+        let mut child = tokio::process::Command::new(executable)
+            .arg("-R")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let (mut remote_read, mut remote_write) = tokio::io::split(channel.into_stream());
+            tokio::select! {
+                _ = tokio::io::copy(&mut remote_read, &mut input) => {},
+                _ = tokio::io::copy(&mut output, &mut remote_write) => {},
+            }
+            let _ = remote_write.shutdown().await;
+        });
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
         Ok(())
     }
 
@@ -192,10 +233,7 @@ impl server::Handler for Handler {
             return session.channel_failure(channel);
         };
         assert_eq!(Some(channel), self.monitor_channel);
-        assert_ne!(
-            Some(channel),
-            self.channel.as_ref().map(ChannelWriteHalf::id)
-        );
+        assert_ne!(Some(channel), self.channel.as_ref().map(Channel::id));
         assert_eq!(data, Request::Overview.command().unwrap().as_bytes());
         self.events.send(Event::MonitorRequested).unwrap();
         if probe == Probe::Reject {
@@ -267,7 +305,7 @@ impl server::Handler for Handler {
             Shell::Flood | Shell::Duplex => {
                 session.channel_success(channel)?;
                 let close_after_output = self.shell == Shell::Flood;
-                let write = self.channel.take().unwrap();
+                let (_, write) = self.channel.take().unwrap().split();
                 let events = self.events.clone();
                 let id = self.id;
                 tokio::spawn(async move {
@@ -324,6 +362,9 @@ impl server::Handler for Handler {
             assert_eq!(data, b"stty size\n");
             return session.data(channel, pty.stty_size());
         }
+        if self.sftp_channel == Some(channel) {
+            return Ok(());
+        }
         if self.shell == Shell::Duplex {
             assert!(data.iter().all(|byte| *byte == b'x'));
             self.input_bytes += data.len();
@@ -360,6 +401,14 @@ impl Drop for Server {
 
 impl Server {
     async fn start(shell: Shell, user_key: Option<PublicKey>) -> Self {
+        Self::start_with_subsystem(shell, user_key, None).await
+    }
+
+    async fn start_with_subsystem(
+        shell: Shell,
+        user_key: Option<PublicKey>,
+        sftp_server: Option<std::path::PathBuf>,
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let endpoint = Endpoint {
             host: "127.0.0.1".into(),
@@ -388,6 +437,8 @@ impl Server {
                     shell,
                     user_key: user_key.clone(),
                     channel: None,
+                    sftp_server: sftp_server.clone(),
+                    sftp_channel: None,
                     monitor_channel: None,
                     open_gate: gate.take(),
                     input_bytes: 0,
@@ -440,6 +491,119 @@ async fn within<F: Future>(future: F) -> F::Output {
 
 fn password() -> Auth {
     Auth::Password(PASSWORD.into())
+}
+
+#[tokio::test]
+async fn sftp_checks_host_before_auth_and_reports_subsystem_refusal() {
+    let mut server = Server::start(Shell::Echo, None).await;
+    let result = within(sftp::open(
+        server.endpoint.clone(),
+        password(),
+        HostTrust::Unknown,
+    ))
+    .await;
+    assert!(
+        matches!(result, Err(Error::UnknownHost { fingerprint }) if fingerprint == server.fingerprint)
+    );
+    server.event(Event::Disconnected(0)).await;
+    let wrong = HostTrust::Known("wrong".into());
+    assert!(matches!(
+        within(sftp::open(server.endpoint.clone(), password(), wrong)).await,
+        Err(Error::HostKeyChanged { .. })
+    ));
+    server.event(Event::Disconnected(1)).await;
+    let known = HostTrust::Known(server.fingerprint.clone());
+    assert!(matches!(
+        within(sftp::open(server.endpoint.clone(), password(), known)).await,
+        Err(Error::SftpRejected)
+    ));
+    server.event(Event::Auth(2)).await;
+    server.event(Event::Sftp(2)).await;
+    server.event(Event::Disconnected(2)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the OpenSSH sftp-server executable"]
+async fn real_openssh_sftp_browses_and_reads_while_terminal_and_monitor_are_independent() {
+    let executable = std::env::var_os("OPENSHELL_TEST_SFTP_SERVER")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/usr/lib/openssh/sftp-server".into());
+    assert!(executable.is_absolute() && executable.is_file());
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("测试.bin");
+    let expected: Vec<u8> = (0..(128 * 1024 + 3)).map(|i| i as u8).collect();
+    std::fs::write(&file, &expected).unwrap();
+    std::fs::create_dir(folder.path().join("child")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&file, folder.path().join("link")).unwrap();
+
+    let mut server =
+        Server::start_with_subsystem(Shell::Monitor(Probe::Overview), None, Some(executable)).await;
+    let mut terminal = server.known().await;
+    server.initialized(0).await;
+    output(&mut terminal, b"ready").await;
+    let known = HostTrust::Known(server.fingerprint.clone());
+    let client = within(sftp::open(
+        server.endpoint.clone(),
+        password(),
+        known.clone(),
+    ))
+    .await
+    .unwrap();
+    server.event(Event::Auth(1)).await;
+    server.event(Event::Sftp(1)).await;
+    let directory = within(client.list(folder.path().to_str().unwrap()))
+        .await
+        .unwrap();
+    assert!(!directory.truncated);
+    assert_eq!(directory.entries[0].name, "child");
+    assert!(
+        directory
+            .entries
+            .iter()
+            .any(|entry| entry.name == "测试.bin" && entry.kind == sftp::EntryKind::File)
+    );
+    #[cfg(unix)]
+    assert!(
+        within(client.open_file(folder.path().join("link").to_str().unwrap()))
+            .await
+            .is_err()
+    );
+    let remote = within(client.open_file(file.to_str().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(remote.size, Some(expected.len() as u64));
+    let monitor = terminal.monitor();
+    let (bytes, overview) = tokio::join!(
+        within(client.read_chunk(&remote, 0)),
+        within(monitor.collect(Request::Overview, std::future::pending())),
+    );
+    let mut copied = bytes.unwrap().unwrap();
+    assert!(matches!(overview.unwrap(), Response::Overview(_)));
+    within(terminal.write(b"independent terminal"))
+        .await
+        .unwrap();
+    output(&mut terminal, b"independent terminal!").await;
+    within(terminal.close()).await;
+    while let Some(bytes) = within(client.read_chunk(&remote, copied.len() as u64))
+        .await
+        .unwrap()
+    {
+        copied.extend(bytes);
+    }
+    within(client.close_file(remote)).await.unwrap();
+    assert_eq!(copied, expected);
+
+    let mut terminal = server.known().await;
+    output(&mut terminal, b"ready").await;
+    let opened = within(client.open_file(file.to_str().unwrap()))
+        .await
+        .unwrap();
+    within(client.close_file(opened)).await.unwrap();
+    drop(client);
+    within(terminal.write(b"still connected")).await.unwrap();
+    output(&mut terminal, b"still connected!").await;
+    within(terminal.close()).await;
 }
 
 async fn next(session: &mut Session) -> SessionEvent {

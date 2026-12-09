@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod monitor;
+pub mod sftp;
 
 pub use monitor::MonitorExec;
 
@@ -198,6 +199,8 @@ pub enum Error {
     ChannelOpenFailed,
     PtyRejected,
     ShellRejected,
+    SftpRejected,
+    SftpHandshake,
     TooMuchEarlyOutput,
     OversizedOutput,
     SessionClosed,
@@ -228,6 +231,8 @@ impl fmt::Display for Error {
             Self::ChannelOpenFailed => f.write_str("Could not open the SSH session channel"),
             Self::PtyRejected => f.write_str("The SSH server rejected the terminal request"),
             Self::ShellRejected => f.write_str("The SSH server rejected the shell request"),
+            Self::SftpRejected => f.write_str("服务器拒绝了 SFTP 子系统请求。"),
+            Self::SftpHandshake => f.write_str("无法初始化 SFTP 连接。"),
             Self::TooMuchEarlyOutput => {
                 f.write_str("The SSH server sent too much output before confirming the terminal")
             }
@@ -323,6 +328,17 @@ pub async fn open(
     size: TerminalSize,
     trust: HostTrust,
 ) -> Result<Session, Error> {
+    validate_size(size)?;
+    timeout(OPEN_TIMEOUT, open_session(endpoint, auth, size, trust))
+        .await
+        .map_err(|_| Error::SetupTimeout)?
+}
+
+async fn authenticate(
+    endpoint: Endpoint,
+    auth: Auth,
+    trust: HostTrust,
+) -> Result<(client::Handle<HostVerifier>, String, SocketGuard), Error> {
     let credentials = match auth {
         Auth::Password(password) => Credentials::Password(Zeroizing::new(password)),
         Auth::PrivateKey { key, passphrase } => Credentials::PrivateKey {
@@ -333,21 +349,6 @@ pub async fn open(
     if endpoint.host.is_empty() || endpoint.port == 0 || endpoint.username.is_empty() {
         return Err(Error::InvalidEndpoint);
     }
-    validate_size(size)?;
-    timeout(
-        OPEN_TIMEOUT,
-        open_session(endpoint, credentials, size, trust),
-    )
-    .await
-    .map_err(|_| Error::SetupTimeout)?
-}
-
-async fn open_session(
-    endpoint: Endpoint,
-    credentials: Credentials,
-    size: TerminalSize,
-    trust: HostTrust,
-) -> Result<Session, Error> {
     let stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
         .await
         .map_err(|error| Error::Connect(error.kind()))?;
@@ -411,6 +412,16 @@ async fn open_session(
     if !authenticated.success() {
         return Err(Error::AuthenticationRejected);
     }
+    Ok((client, fingerprint, socket))
+}
+
+async fn open_session(
+    endpoint: Endpoint,
+    auth: Auth,
+    size: TerminalSize,
+    trust: HostTrust,
+) -> Result<Session, Error> {
+    let (client, fingerprint, socket) = authenticate(endpoint, auth, trust).await?;
     let channel = client
         .channel_open_session()
         .await

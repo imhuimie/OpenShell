@@ -1,6 +1,6 @@
 {
   "identifier": "main",
-  "description": "SSH, profiles, and read-only diagnostics for the local openshell window",
+  "description": "SSH, SFTP, profiles, and read-only diagnostics for the local openshell window",
   "windows": ["main"],
   "permissions": [
     "allow-ssh-connect",
@@ -12,6 +12,11 @@
     "allow-ssh-resize",
     "allow-ssh-ack",
     "allow-ssh-close",
+    "allow-sftp-connect",
+    "allow-sftp-disconnect",
+    "allow-sftp-list",
+    "allow-sftp-download",
+    "allow-sftp-cancel-download",
     "allow-monitor-collect",
     "allow-monitor-cancel",
     "allow-diagnostic-run",

@@ -97,7 +97,9 @@ button:disabled { cursor: not-allowed; }
 .item-card.card-selected { border-color: #128dff; box-shadow: inset 0 0 0 1px #128dff; }
 .item-target { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 59px; padding: 8px 11px; border: 0; border-radius: 14px; color: inherit; background: transparent; text-align: start; cursor: pointer; }
 .item-target:focus-visible { outline-offset: -2px; }
-.host-card .item-target { padding-inline-end: 41px; }
+.host-card { display: flex; align-items: center; }
+.host-card .item-target { flex: 1; width: auto; min-width: 0; padding-inline-end: 4px; }
+.host-files { gap: 4px; margin-inline-end: 40px; padding-inline: 7px; background: var(--surface); }
 .item-icon { display: grid; flex: none; place-items: center; width: 40px; height: 40px; border-radius: 11px; background: #004c76; color: #fff; }
 .item-icon[data-color='0'] { background: #b2085d; }
 .item-icon[data-color='1'] { background: #cb4a22; }
@@ -135,6 +137,26 @@ button:disabled { cursor: not-allowed; }
 .known-list .item-card { display: flex; align-items: center; gap: 12px; padding: 9px 11px; overflow-wrap: anywhere; }
 .known-list strong { display: block; }
 .known-list code { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; }
+
+.sftp-toolbar { flex: none; flex-wrap: wrap; min-height: 56px; padding-block: 8px; }
+.sftp-content { width: 100%; max-width: 1100px; margin-inline: auto; }
+.sftp-host h2, .sftp-directory h2 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+.sftp-host p { margin: 4px 0 0; color: var(--muted); overflow-wrap: anywhere; }
+.sftp-connection { justify-items: start; max-width: 435px; margin-top: 14px; }
+.sftp-connection fieldset { width: 100%; }
+.sftp-connection .section-title { margin: 0 0 9px; padding: 0; }
+.sftp-transfer progress { display: block; width: min(100%, 400px); margin-block: 8px; accent-color: var(--focus); }
+.sftp-directory { margin-top: 16px; }
+.sftp-directory-bar, .sftp-directory-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.sftp-directory-bar { justify-content: space-between; }
+.sftp-directory h2 code { color: var(--muted); font-size: 13px; font-weight: 500; }
+.sftp-table-wrap { margin-top: 10px; overflow-x: auto; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); }
+.sftp-table { width: 100%; border-collapse: collapse; color: var(--text); text-align: start; }
+.sftp-table :is(th, td) { padding: 7px 9px; text-align: start; }
+.sftp-table th { background: var(--surface); }
+.sftp-table td { border-top: 1px solid var(--border); }
+.sftp-table :is(th, td):not(:first-child) { width: 1%; white-space: nowrap; }
+.sftp-table td:first-child { overflow-wrap: anywhere; }
 
 .draft-slot { position: absolute; inset: 0 0 0 auto; z-index: 3; width: var(--drawer-width); pointer-events: none; }
 .side-drawer { position: absolute; inset: 0 0 0 auto; z-index: 3; display: flex; flex-direction: column; width: var(--drawer-width); max-width: 100%; min-width: 0; min-height: 0; border-left: 1px solid var(--border); color: var(--text); background: var(--canvas); pointer-events: auto; }
