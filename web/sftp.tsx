@@ -20,9 +20,9 @@ type Status =
   | { type: 'error' | 'closeFailed'; message: string }
   | (Extract<ConnectResult, { type: 'unknownHost' }> & { credentials: Credentials })
   | Extract<ConnectResult, { type: 'hostKeyChanged' }>;
-type Connection = { id: string; type: 'remote' | 'local'; issued: boolean };
+type Connection = { id: string; issued: boolean } & ({ type: 'remote'; hostIdentity: string } | { type: 'local' });
 type Endpoint = Pick<Connection, 'type' | 'id'> & { path: string };
-type Location = { endpoint: Endpoint; side: Side; label: string };
+type Location = { endpoint: Endpoint; side: Side; label: string; hostIdentity?: string };
 type CopySource = { location: Location; names: string[] };
 type PointerDrag = { id: number; x: number; y: number; source: CopySource; started: boolean };
 type DropEvent = { type: 'leave' } | ({ x: number; y: number } & ({ type: 'hover' | 'tooMany' } | { type: 'drop'; token: string }));
@@ -39,8 +39,9 @@ type JobRequest =
   | { type: 'upload'; target: Location }
   | { type: 'download'; source: Location; name: string };
 type JobState = 'queued' | 'running' | 'cancelling' | 'conflict' | 'saved' | 'skipped' | 'cancelled' | 'error';
-type Job = { id: string; request: JobRequest; state: JobState; name?: string; progress?: Progress; error?: string; canReplace?: boolean };
-type TransferResult = { type: 'saved'; name?: string } | { type: 'cancelled' } | { type: 'conflict'; name: string; canReplace: boolean };
+type Job = { id: string; batchId: string; request: JobRequest; state: JobState; name?: string; progress?: Progress; error?: string; canReplace?: boolean; retryable?: boolean; retrying?: boolean };
+type TransferResult = { type: 'saved'; name?: string } | { type: 'cancelled' } | { type: 'conflict'; name: string; canReplace: boolean }
+  | { type: 'disconnected'; message: string; sourceClosed: boolean; targetClosed: boolean; retryable: boolean };
 type Edit = { type: 'create' } | { type: 'rename'; name: string } | { type: 'delete'; names: string[]; recursive?: boolean; preview?: DeletePreview };
 type SortKey = 'name' | 'size' | 'modified' | 'kind';
 type History = { paths: string[]; index: number };
@@ -137,6 +138,19 @@ function isCopy(request: JobRequest) { return request.type === 'copy' || request
 function releaseDropIds(ids: string[]) { if (ids.length) void invoke('sftp_release_dropped', { ids }).catch(() => {}); }
 function matches(first: Endpoint | undefined, second: Endpoint) { return first?.id === second.id && first.type === second.type && first.path === second.path; }
 
+function retryLocation(current: Location | undefined, original: Location) {
+  if (!current || current.endpoint.path !== original.endpoint.path || current.endpoint.type !== original.endpoint.type) return;
+  if (current.endpoint.id === original.endpoint.id || (original.hostIdentity && current.hostIdentity === original.hostIdentity)) return current;
+}
+
+function retryCopy(job: Job, locations: Partial<Record<Side, Location>>): JobRequest | undefined {
+  const { request } = job;
+  if (job.state !== 'error' || !job.retryable || request.type !== 'copy') return;
+  const source = retryLocation(locations[request.source.side], request.source);
+  const target = retryLocation(locations[request.target.side], request.target);
+  if (source && target) return { ...request, source, target, conflict: 'ask' };
+}
+
 export function SftpWorkspace({ active, desktop, openHosts, ref }: {
   active: boolean; desktop: boolean; openHosts: () => void; ref: Ref<SftpWorkspaceHandle>;
 }) {
@@ -146,6 +160,7 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
   const locations = useRef<Partial<Record<Side, Location>>>({});
   const liveQueue = useRef<Job[]>([]);
   const running = useRef<Job | undefined>(undefined);
+  const changes = useRef<Partial<Record<Side, { endpoint: Endpoint; batchId: string }>>>({});
   const busySides = useRef(new Set<Side>());
   const pickerOpen = useRef(false);
   const mounted = useRef(true);
@@ -262,8 +277,9 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
   }
 
   function addJobs(requests: JobRequest[]) {
+    const batchId = crypto.randomUUID();
     replaceQueue([...liveQueue.current, ...requests.map((request): Job => ({
-      id: crypto.randomUUID(), request, state: 'queued', name: 'name' in request ? request.name : undefined,
+      id: crypto.randomUUID(), batchId, request, state: 'queued', name: 'name' in request ? request.name : undefined,
     }))]);
     setQueueOpen(true);
     setEditorOpen(false);
@@ -319,6 +335,16 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
     else if (conflict !== 'replace' || job.canReplace) updateJob(job.id, { id: crypto.randomUUID(), state: 'queued', progress: undefined, canReplace: undefined, request: { ...job.request, conflict } });
   }
 
+  function retry(id: string) {
+    const job = liveQueue.current.find((job) => job.id === id);
+    const request = job && retryCopy(job, locations.current);
+    if (job && request) {
+      const transferId = crypto.randomUUID();
+      replaceQueue([...liveQueue.current.filter((row) => row.id !== id),
+        { id: transferId, batchId: transferId, request, name: job.name, state: 'queued', retrying: true }]);
+    }
+  }
+
   async function run(job: Job) {
     const request = job.request;
     running.current = job;
@@ -336,16 +362,23 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
           : request.type === 'upload'
             ? await invoke<TransferResult>('sftp_upload', { ...args, id: request.target.endpoint.id, directory: request.target.endpoint.path })
             : await invoke<TransferResult>('sftp_download', { ...args, id: request.source.endpoint.id, path: childPath(request.source.endpoint.path, request.name) });
-      outcome = { state: reply.type, error: undefined, ...('name' in reply && reply.name !== undefined ? { name: reply.name } : {}),
-        ...(reply.type === 'conflict' ? { canReplace: reply.canReplace } : {}) };
+      if (reply.type === 'disconnected') {
+        const source = from(request);
+        const target = to(request);
+        if (source && reply.sourceClosed) panes[source.side].current?.transportError(source.endpoint, closedConnection);
+        if (target && reply.targetClosed) panes[target.side].current?.transportError(target.endpoint, closedConnection);
+        outcome = { state: 'error', error: reply.message, retryable: reply.retryable };
+      } else {
+        outcome = { state: reply.type, error: undefined, ...('name' in reply && reply.name !== undefined ? { name: reply.name } : {}),
+          ...(reply.type === 'conflict' ? { canReplace: reply.canReplace } : {}) };
+      }
     } catch (error) {
-      outcome = { state: 'error', error: errorMessage(error, '未能传输，请重试。') };
+      outcome = { state: 'error', error: errorMessage(error, request.type === 'copy' ? '未能确认传输结果。' : '未能传输。') };
       if (mounted.current) {
         const source = from(request);
         const target = to(request);
-        if (isCopy(request) && typeof error === 'string') {
-          if (source && error.startsWith('SFTP 源连接已关闭。')) panes[source.side].current?.transportError(source.endpoint, closedConnection);
-          if (target && /^(?:SFTP 源连接已关闭。)?SFTP 目标连接已关闭。/.test(error)) panes[target.side].current?.transportError(target.endpoint, closedConnection);
+        if (request.type === 'dropped' && typeof error === 'string' && error.startsWith('SFTP 目标连接已关闭。')) {
+          panes[request.target.side].current?.transportError(request.target.endpoint, closedConnection);
         } else if (!isCopy(request)) {
           const location = source ?? target!;
           panes[location.side].current?.transportError(location.endpoint, error);
@@ -355,25 +388,43 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
     if (running.current !== job) return;
     running.current = undefined;
     const target = to(request);
-    if (target && outcome.state === 'saved') panes[target.side].current?.refresh(target.endpoint);
+    if (target && (outcome.state === 'saved' || (outcome.state === 'error' && !outcome.retryable))) {
+      changes.current[target.side] = { endpoint: target.endpoint, batchId: job.batchId };
+    }
     updateJob(job.id, outcome);
   }
 
   useEffect(() => {
     if (running.current) return;
-    const next = queue.find(waiting);
-    if (!next || next.state !== 'queued') return;
-    if (pickerOpen.current && !isCopy(next.request)) return;
-    for (const side of ['left', 'right'] as const) {
-      if (touches(next.request, side) && busySides.current.has(side)) return;
-    }
-    const involved = [from(next.request), to(next.request)];
-    if (involved.some((location) => location && locations.current[location.side]?.endpoint.id !== location.endpoint.id)) {
-      updateJob(next.id, { state: 'error', error: '源或目标已断开，请重新连接后再次复制。' });
+    const next = liveQueue.current.find(waiting);
+    const ready = next?.state === 'queued' ? next : undefined;
+    const involved = next && [from(next.request), to(next.request)];
+    const disconnected = involved?.some((location) => location && locations.current[location.side]?.endpoint.id !== location.endpoint.id);
+    const moved = ready?.retrying && involved?.some((location) => location && !matches(locations.current[location.side]?.endpoint, location.endpoint));
+    if (next && (disconnected || moved)) {
+      updateJob(next.id, { state: 'error', retryable: next.request.type === 'copy',
+        error: moved ? '源或目标目录已变化，未开始重试。' : next.request.type === 'dropped' ? '目标已断开，请重新连接后重新拖入。' : '源或目标已断开。' });
       return;
     }
-    void run(next);
-  }, [queue, activity]);
+    const blocked = involved?.some((location) => location && busySides.current.has(location.side));
+    const nextTarget = ready && !blocked && (!pickerOpen.current || isCopy(ready.request)) ? to(ready.request) : undefined;
+    for (const side of ['left', 'right'] as const) {
+      const changed = changes.current[side];
+      if (!changed) continue;
+      if (!matches(locations.current[side]?.endpoint, changed.endpoint)) {
+        delete changes.current[side];
+        continue;
+      }
+      if (nextTarget?.side === side && ready?.batchId === changed.batchId && matches(nextTarget.endpoint, changed.endpoint)) continue;
+      if (!busySides.current.has(side)) {
+        delete changes.current[side];
+        panes[side].current?.refresh(changed.endpoint);
+      }
+    }
+    if (!ready || (pickerOpen.current && !isCopy(ready.request))) return;
+    if (involved?.some((location) => location && busySides.current.has(location.side))) return;
+    void run(ready);
+  }, [queue, activity, endpoints]);
 
   function trackEdit(edit: EditSession) {
     setEditSessions((sessions) => sessions.some(({ id }) => id === edit.id) ? sessions : [...sessions, edit]);
@@ -441,7 +492,8 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
         <header><h2 id="sftp-queue-title">传输队列 <small role="status">{pending ? `${pending} 项待处理` : '没有待处理的传输'}</small></h2>
           {queue.some((job) => !waiting(job)) && <button className="tool-button" type="button" onClick={() => replaceQueue(liveQueue.current.filter(waiting))}>清除已结束</button>}
         </header>
-        {queue.length ? <ul>{queue.map((job) => <TransferRow key={job.id} job={job} cancel={() => { void cancel(job); }} resolve={(mode) => resolveConflict(job, mode)} />)}</ul>
+        {queue.length ? <ul>{queue.map((job) => <TransferRow key={job.id} job={job} canRetry={!!retryCopy(job, endpoints)} retry={() => retry(job.id)}
+          cancel={() => { void cancel(job); }} resolve={(mode) => resolveConflict(job, mode)} />)}</ul>
           : <p className="hint">把文件或文件夹拖到另一栏，也可以从右键菜单选择「复制到另一栏」。</p>}
       </section>
       <section id="sftp-edit-sessions" className="sftp-queue" aria-labelledby="sftp-edit-sessions-title" hidden={!editorOpen || !editSessions.length}>
@@ -545,7 +597,9 @@ function EditorRow({ edit, active, locked, beginWork, onSaved, onClose }: {
   </li>;
 }
 
-function TransferRow({ job, cancel, resolve }: { job: Job; cancel: () => void; resolve: (conflict: Conflict | 'skip') => void }) {
+function TransferRow({ job, canRetry, retry, cancel, resolve }: {
+  job: Job; canRetry: boolean; retry: () => void; cancel: () => void; resolve: (conflict: Conflict | 'skip') => void;
+}) {
   const [replacing, setReplacing] = useState(false);
   const replaceCancel = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (replacing) replaceCancel.current?.focus(); }, [replacing]);
@@ -554,8 +608,9 @@ function TransferRow({ job, cancel, resolve }: { job: Job; cancel: () => void; r
   const target = to(request);
   const name = job.name ?? '选择本地文件';
   const sourceLabel = source ? `${sides[source.side]} · ${source.label}` : request.type === 'dropped' ? '拖入的本机文件' : '本地文件选择器';
-  const route = `${sourceLabel} → ${target ? `${sides[target.side]} · ${target.label}` : '本地保存位置'}`;
-  const paths = `${source?.endpoint.path ?? sourceLabel} → ${target?.endpoint.path ?? '本地保存位置'}`;
+  const targetLabel = target ? `${sides[target.side]} · ${target.label}` : '本地保存位置';
+  const route = `${sourceLabel} → ${targetLabel}`;
+  const paths = `${sourceLabel}${source ? ` · ${source.endpoint.path}` : ''} → ${targetLabel}${target ? ` · ${target.endpoint.path}` : ''}`;
   return <li className="sftp-transfer" data-state={state}>
     <Icon name={request.type === 'dropped' ? 'upload' : request.type} />
     <div className="sftp-transfer-info">
@@ -568,9 +623,13 @@ function TransferRow({ job, cancel, resolve }: { job: Job; cancel: () => void; r
         {progress && <small>{fileSize(progress.received)}{progress.total !== null && ` / ${fileSize(progress.total)}`}</small>}
       </div>}
       {job.error && <p className="field-error" role="alert">{job.error}</p>}
+      {state === 'error' && request.type === 'copy' && (job.retryable
+        ? <p>{canRetry ? '重试会重新检查名称冲突，不会自动覆盖。' : <>请让两栏回到原位置后重试：<bdi>{paths}</bdi>。原本机文件夹授权若已失效，请重新发起复制。</>}</p>
+        : <p>请检查目标目录和传输结果，再决定是否重新复制。</p>)}
     </div>
     <div className="sftp-transfer-actions">
       <span className="sftp-badge" role="status">{jobLabels[state]}</span>
+      {canRetry && <button className="button secondary small" type="button" aria-label={`重试 ${name}`} onClick={retry}>重试</button>}
       {state === 'conflict' && (replacing ? <><button ref={replaceCancel} className="button secondary small" type="button" onClick={() => setReplacing(false)}>取消</button>
         <button className="button destructive small" type="button" onClick={() => resolve('replace')}>确认替换</button></>
         : <><button className="button secondary small" type="button" onClick={() => resolve('skip')}>跳过</button>
@@ -765,19 +824,20 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
     setHistory({ paths: [result.path], index: 0 });
     setPathText(result.path);
     setStatus({ type: 'ready' });
-    publish(side, { endpoint: { type: current.type, id: current.id, path: result.path }, side, label });
+    publish(side, { endpoint: { type: current.type, id: current.id, path: result.path }, side, label,
+      hostIdentity: current.type === 'remote' ? current.hostIdentity : undefined });
   }
 
   async function connect(profile: HostProfile, credentials: Credentials, confirmedFingerprint: string | null = null) {
     if (connection.current || pickingLocal) return;
-    const current: Connection = { id: crypto.randomUUID(), type: 'remote', issued: false };
+    const { id: hostId, host, port, username, authMethod } = profile;
+    const current: Connection = { id: crypto.randomUUID(), type: 'remote', issued: false, hostIdentity: JSON.stringify([hostId, host, port, username]) };
     connection.current = current;
     setStatus({ type: 'connecting' });
     const isCurrent = () => connection.current === current;
     try {
       const auth = await credentials.loadAuth();
       if (!isCurrent()) return;
-      const { id: hostId, host, port, username, authMethod } = profile;
       current.issued = true;
       const reply = await invoke<ConnectResult>('sftp_connect', {
         id: current.id, request: { hostId, host, port, username, authMethod, auth, passphrase: credentials.passphrase, confirmedFingerprint },
@@ -907,7 +967,8 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
       if (connection.current !== current) return;
       setDirectory(result);
       setPathText(result.path);
-      publish(side, { endpoint: { type: current.type, id: current.id, path: result.path }, side, label: host?.name ?? '本地' });
+      publish(side, { endpoint: { type: current.type, id: current.id, path: result.path }, side, label: host?.name ?? '本地',
+        hostIdentity: current.type === 'remote' ? current.hostIdentity : undefined });
       if (typeof navigation === 'number') {
         setHistory({ paths: history.paths.map((item, index) => index === navigation ? result.path : item), index: navigation });
       } else if (result.path !== directory.path) {

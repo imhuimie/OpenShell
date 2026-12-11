@@ -348,6 +348,13 @@ pub(crate) enum CopyResult {
         #[serde(rename = "canReplace")]
         can_replace: bool,
     },
+    #[serde(rename_all = "camelCase")]
+    Disconnected {
+        message: String,
+        source_closed: bool,
+        target_closed: bool,
+        retryable: bool,
+    },
 }
 
 struct ActiveCopy<'a>(&'a Copies);
@@ -379,16 +386,17 @@ pub(crate) async fn sftp_copy(
         *active = Some((transfer_id, cancel.clone()));
     }
     let _active = ActiveCopy(copies.inner());
-    let from_connection = if source.kind == LocationKind::Remote {
-        Some(state.get(source.id).map_err(|_| COPY_SOURCE_CLOSED)?)
-    } else {
-        None
-    };
-    let to_connection = if target.kind == LocationKind::Remote {
-        Some(state.get(target.id).map_err(|_| COPY_TARGET_CLOSED)?)
-    } else {
-        None
-    };
+    let from_connection = (source.kind == LocationKind::Remote)
+        .then(|| state.get(source.id).ok())
+        .flatten();
+    let to_connection = (target.kind == LocationKind::Remote)
+        .then(|| state.get(target.id).ok())
+        .flatten();
+    let source_closed = source.kind == LocationKind::Remote && from_connection.is_none();
+    let target_closed = target.kind == LocationKind::Remote && to_connection.is_none();
+    if source_closed || target_closed {
+        return Ok(copy_disconnected(source_closed, target_closed, true, None));
+    }
     let mut remotes: Vec<_> = [(source.id, &from_connection), (target.id, &to_connection)]
         .into_iter()
         .filter_map(|(id, conn)| conn.as_ref().map(|conn| (id, conn)))
@@ -404,41 +412,74 @@ pub(crate) async fn sftp_copy(
                 .map_err(|_| "SFTP 正在执行另一项操作。".to_owned())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let from = CopyEndpoint::resolve(&source, from_connection.as_deref(), &locals)
-        .await
-        .map_err(|error| copy_error(error, from_connection.as_deref(), COPY_SOURCE_CLOSED))?;
-    let to = CopyEndpoint::resolve(&target, to_connection.as_deref(), &locals)
-        .await
-        .map_err(|error| copy_error(error, to_connection.as_deref(), COPY_TARGET_CLOSED))?;
+    let endpoints = async {
+        let from = CopyEndpoint::resolve(&source, from_connection.as_deref(), &locals).await?;
+        let to = CopyEndpoint::resolve(&target, to_connection.as_deref(), &locals).await?;
+        if from.path() != source.path || to.path() != target.path {
+            return Err("源或目标目录已变化，请刷新后再复制。".into());
+        }
+        Ok::<_, String>((from, to))
+    }
+    .await;
+    let (from, to) = match endpoints {
+        Ok(endpoints) => endpoints,
+        Err(error) => {
+            let source_closed = copy_connection_closed(from_connection.as_deref());
+            let target_closed = copy_connection_closed(to_connection.as_deref());
+            return if source_closed || target_closed {
+                Ok(copy_disconnected(
+                    source_closed,
+                    target_closed,
+                    !cancel.is_cancelled(),
+                    Some(error),
+                ))
+            } else {
+                Err(error)
+            };
+        }
+    };
     let from_closed = from.close_token(from_connection.as_deref());
     let to_closed = to.close_token(to_connection.as_deref());
-    let copy = copy_entry(&from, &to, &name, conflict, &cancel, &on_progress);
-    tokio::pin!(copy);
-    let result = tokio::select! {
-        biased;
-        () = from_closed.cancelled() => { cancel.cancel(); copy.await },
-        () = to_closed.cancelled() => { cancel.cancel(); copy.await },
-        result = &mut copy => result,
+    let transfer_cancel = cancel.child_token();
+    let mut may_have_written = false;
+    let result = {
+        let copy = copy_entry(
+            &from,
+            &to,
+            &name,
+            conflict,
+            &transfer_cancel,
+            &on_progress,
+            &mut may_have_written,
+        );
+        tokio::pin!(copy);
+        tokio::select! {
+            biased;
+            () = from_closed.cancelled() => { transfer_cancel.cancel(); copy.await },
+            () = to_closed.cancelled() => { transfer_cancel.cancel(); copy.await },
+            result = &mut copy => result,
+        }
     };
-    let mut closed = String::new();
-    if from_connection.is_some() && (from.is_closed() || from_closed.is_cancelled()) {
-        closed.push_str(COPY_SOURCE_CLOSED);
-    }
-    if to_connection.is_some() && (to.is_closed() || to_closed.is_cancelled()) {
-        closed.push_str(COPY_TARGET_CLOSED);
-    }
-    if closed.is_empty() {
+    let source_closed =
+        from_connection.is_some() && (from.is_closed() || from_closed.is_cancelled());
+    let target_closed = to_connection.is_some() && (to.is_closed() || to_closed.is_cancelled());
+    if !source_closed && !target_closed {
         return result;
     }
-    match result {
-        Ok(saved @ CopyResult::Saved { .. }) => Ok(saved),
-        Err(error) => Err(format!("{closed} {error}")),
-        _ => Err(closed),
-    }
+    Ok(match result {
+        Ok(saved @ CopyResult::Saved { .. }) => saved,
+        Ok(_) => copy_disconnected(source_closed, target_closed, !cancel.is_cancelled(), None),
+        Err(error) => copy_disconnected(
+            source_closed,
+            target_closed,
+            !cancel.is_cancelled() && !may_have_written,
+            Some(error),
+        ),
+    })
 }
 
-fn copy_error(error: String, connection: Option<&Connection>, label: &str) -> String {
-    if connection.is_some_and(|conn| {
+fn copy_connection_closed(connection: Option<&Connection>) -> bool {
+    connection.is_some_and(|conn| {
         conn.closed.is_cancelled()
             || conn
                 .ready
@@ -446,14 +487,31 @@ fn copy_error(error: String, connection: Option<&Connection>, label: &str) -> St
                 .unwrap()
                 .as_ref()
                 .is_some_and(|client| client.is_closed())
-    }) {
-        if error == CANCELLED {
-            label.to_owned()
-        } else {
-            format!("{label} {error}")
-        }
-    } else {
-        error
+    })
+}
+
+fn copy_disconnected(
+    source_closed: bool,
+    target_closed: bool,
+    retryable: bool,
+    error: Option<String>,
+) -> CopyResult {
+    let mut message = String::new();
+    if source_closed {
+        message.push_str(COPY_SOURCE_CLOSED);
+    }
+    if target_closed {
+        message.push_str(COPY_TARGET_CLOSED);
+    }
+    if let Some(error) = error.filter(|error| error != CANCELLED) {
+        message.push(' ');
+        message.push_str(&error);
+    }
+    CopyResult::Disconnected {
+        message,
+        source_closed,
+        target_closed,
+        retryable,
     }
 }
 
@@ -492,7 +550,16 @@ pub(crate) async fn sftp_copy_dropped(
             root: source.root.clone(),
             dir: source.dir.clone(),
         };
-        let copy = copy_entry(&from, &to, &source.name, conflict, &cancel, &on_progress);
+        let mut may_have_written = false;
+        let copy = copy_entry(
+            &from,
+            &to,
+            &source.name,
+            conflict,
+            &cancel,
+            &on_progress,
+            &mut may_have_written,
+        );
         tokio::pin!(copy);
         let result = tokio::select! {
             biased;
@@ -722,6 +789,7 @@ async fn copy_entry(
     conflict: Conflict,
     cancel: &CancellationToken,
     progress: &Channel<Progress>,
+    may_have_written: &mut bool,
 ) -> Result<CopyResult, String> {
     let Some(kind) = from.kind(name).await? else {
         return Err("源条目已不存在。".into());
@@ -786,8 +854,22 @@ async fn copy_entry(
     }
     report_progress(progress, 0, None, Some(name))?;
     let complete = match kind {
-        EntryKind::File => copy_file(from, name, to, &dest, cancel, progress, replace).await?,
-        EntryKind::Directory => copy_directory(from, name, to, &dest, cancel, progress).await?,
+        EntryKind::File => {
+            copy_file(
+                from,
+                name,
+                to,
+                &dest,
+                cancel,
+                progress,
+                replace,
+                may_have_written,
+            )
+            .await?
+        }
+        EntryKind::Directory => {
+            copy_directory(from, name, to, &dest, cancel, progress, may_have_written).await?
+        }
         EntryKind::Other => unreachable!(),
     };
     Ok(if complete {
@@ -831,13 +913,20 @@ async fn copy_directory(
     dest: &str,
     cancel: &CancellationToken,
     progress: &Channel<Progress>,
+    may_have_written: &mut bool,
 ) -> Result<bool, String> {
     let source = from.child(name).await?;
     if destination_inside(&source, to) {
         return Err("不能将文件夹复制到自身或其子目录。".into());
     }
     let temporary = format!(".openshell-copy-{}.part", Uuid::new_v4());
-    to.mkdir(&temporary).await?;
+    *may_have_written = true;
+    to.mkdir(&temporary).await.map_err(|error| {
+        format!(
+            "{error} 请检查目标目录 {} 中的暂存项 {temporary}。",
+            to.path()
+        )
+    })?;
     let mut created = vec![(to.clone(), temporary.clone())];
     #[cfg(windows)]
     let mut staging_identity = None;
@@ -882,8 +971,10 @@ async fn copy_directory(
                         ));
                     }
                     Some(EntryKind::File) => {
-                        if !copy_file(&source, &name, &target, &name, cancel, progress, false)
-                            .await?
+                        if !copy_file(
+                            &source, &name, &target, &name, cancel, progress, false, &mut false,
+                        )
+                        .await?
                         {
                             return Ok(false);
                         }
@@ -954,6 +1045,7 @@ async fn copy_file(
     cancel: &CancellationToken,
     progress: &Channel<Progress>,
     replace: bool,
+    may_have_written: &mut bool,
 ) -> Result<bool, String> {
     match from {
         CopyEndpoint::Local { dir, .. } => {
@@ -966,30 +1058,47 @@ async fn copy_file(
                 .map_err(|_| "无法读取本机文件属性。")?
                 .len();
             let source = tokio::sync::Mutex::new(source);
-            write_copy(to, dest, Some(size), cancel, progress, replace, |_| async {
-                let mut bytes = vec![0; COPY_CHUNK];
-                let count = source
-                    .lock()
-                    .await
-                    .read(&mut bytes)
-                    .await
-                    .map_err(|_| "无法读取本机文件。")?;
-                bytes.truncate(count);
-                Ok((count != 0).then_some(bytes))
-            })
+            write_copy(
+                to,
+                dest,
+                Some(size),
+                cancel,
+                progress,
+                replace,
+                may_have_written,
+                |_| async {
+                    let mut bytes = vec![0; COPY_CHUNK];
+                    let count = source
+                        .lock()
+                        .await
+                        .read(&mut bytes)
+                        .await
+                        .map_err(|_| "无法读取本机文件。")?;
+                    bytes.truncate(count);
+                    Ok((count != 0).then_some(bytes))
+                },
+            )
             .await
         }
         CopyEndpoint::Remote { client, path, .. } => {
             let source = client.open_file(&sftp::child_path(path, name)?).await?;
-            let result = write_copy(to, dest, source.size, cancel, progress, replace, |offset| {
-                client.read_chunk(&source, offset)
-            })
+            let result = write_copy(
+                to,
+                dest,
+                source.size,
+                cancel,
+                progress,
+                replace,
+                may_have_written,
+                |offset| client.read_chunk(&source, offset),
+            )
             .await;
             let closed = client.close_file(source).await;
             result.and_then(|saved| {
                 if saved {
                     Ok(true)
                 } else {
+                    *may_have_written = false;
                     closed.map(|_| false)
                 }
             })
@@ -1004,6 +1113,7 @@ async fn write_copy<F>(
     cancel: &CancellationToken,
     progress: &Channel<Progress>,
     replace: bool,
+    may_have_written: &mut bool,
     mut read: impl FnMut(u64) -> F + Send,
 ) -> Result<bool, String>
 where
@@ -1020,6 +1130,7 @@ where
     };
     report(0)?;
     let temporary = format!(".openshell-copy-{}.part", Uuid::new_v4());
+    *may_have_written = true;
     match to {
         CopyEndpoint::Remote { client, path, .. } => {
             client
@@ -1063,16 +1174,15 @@ where
             };
             let completed = tokio::select! { biased; () = cancel.cancelled() => Ok(false), result = stream => result };
             drop(file.into_std().await);
+            let publish = matches!(completed, Ok(true)) && !cancel.is_cancelled();
             let result = match completed {
-                Ok(true) if !cancel.is_cancelled() && replace => {
+                Ok(true) if publish && replace => {
                     let (parent, staging, name) = (dir.clone(), temporary.clone(), name.to_owned());
                     local_io(move || parent.replace_file(&staging, &name))
                         .await
                         .map(|_| true)
                 }
-                Ok(true) if !cancel.is_cancelled() => {
-                    to.rename(&temporary, name).await.map(|_| true)
-                }
+                Ok(true) if publish => to.rename(&temporary, name).await.map(|_| true),
                 Ok(_) => Ok(false),
                 Err(error) => Err(error),
             };
@@ -1083,6 +1193,7 @@ where
                         "{reason} 本机临时文件 {temporary} 清理失败：{error}"
                     ));
                 }
+                *may_have_written = publish;
             }
             result
         }
@@ -1446,6 +1557,34 @@ mod tests {
     use super::*;
     use std::{cell::RefCell, future::ready};
 
+    #[test]
+    fn copy_disconnect_reports_endpoint_and_retryability_to_the_queue() {
+        let before_copy =
+            serde_json::to_value(copy_disconnected(true, false, true, Some(CANCELLED.into())))
+                .unwrap();
+        assert_eq!(
+            before_copy,
+            serde_json::json!({
+                "type": "disconnected", "message": COPY_SOURCE_CLOSED,
+                "sourceClosed": true, "targetClosed": false, "retryable": true,
+            })
+        );
+        let during_copy = serde_json::to_value(copy_disconnected(
+            false,
+            true,
+            false,
+            Some("SFTP 操作超时。".into()),
+        ))
+        .unwrap();
+        assert_eq!(
+            during_copy,
+            serde_json::json!({
+                "type": "disconnected", "message": "SFTP 目标连接已关闭。 SFTP 操作超时。",
+                "sourceClosed": false, "targetClosed": true, "retryable": false,
+            })
+        );
+    }
+
     fn local(path: &Path) -> CopyEndpoint {
         let root = Arc::new(LocalRoot::new(path).unwrap());
         let path = path.canonicalize().unwrap();
@@ -1466,9 +1605,17 @@ mod tests {
         let progress = Channel::new(|_| Ok(()));
         let cancel = CancellationToken::new();
         assert!(matches!(
-            copy_entry(&from, &to, "树", Conflict::Ask, &cancel, &progress)
-                .await
-                .unwrap(),
+            copy_entry(
+                &from,
+                &to,
+                "树",
+                Conflict::Ask,
+                &cancel,
+                &progress,
+                &mut false
+            )
+            .await
+            .unwrap(),
             CopyResult::Saved { .. }
         ));
         assert!(output.path().join("树/空目录").is_dir());
@@ -1477,16 +1624,24 @@ mod tests {
             b"payload"
         );
         assert!(matches!(
-            copy_entry(&from, &to, "树", Conflict::Ask, &cancel, &progress)
-                .await
-                .unwrap(),
+            copy_entry(
+                &from,
+                &to,
+                "树",
+                Conflict::Ask,
+                &cancel,
+                &progress,
+                &mut false
+            )
+            .await
+            .unwrap(),
             CopyResult::Conflict {
                 can_replace: false,
                 ..
             }
         ));
         assert!(
-            matches!(copy_entry(&from, &to, "树", Conflict::KeepBoth, &cancel, &progress).await.unwrap(), CopyResult::Saved { name } if name == "树 (1)")
+            matches!(copy_entry(&from, &to, "树", Conflict::KeepBoth, &cancel, &progress, &mut false).await.unwrap(), CopyResult::Saved { name } if name == "树 (1)")
         );
         assert_eq!(
             std::fs::read(output.path().join("树 (1)/源文件.txt")).unwrap(),
@@ -1499,11 +1654,17 @@ mod tests {
             .child("空目录")
             .await
             .unwrap();
-        assert!(
-            copy_entry(&from, &inside, "树", Conflict::Ask, &cancel, &progress)
-                .await
-                .is_err()
-        );
+        assert!(copy_entry(
+            &from,
+            &inside,
+            "树",
+            Conflict::Ask,
+            &cancel,
+            &progress,
+            &mut false
+        )
+        .await
+        .is_err());
         assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 2);
     }
 
@@ -1519,11 +1680,17 @@ mod tests {
         let (from, to) = (local(input.path()), local(output.path()));
         let progress = Channel::new(|_| Ok(()));
         let cancel = CancellationToken::new();
-        assert!(
-            copy_entry(&from, &to, "tree", Conflict::Ask, &cancel, &progress)
-                .await
-                .is_err()
-        );
+        assert!(copy_entry(
+            &from,
+            &to,
+            "tree",
+            Conflict::Ask,
+            &cancel,
+            &progress,
+            &mut false
+        )
+        .await
+        .is_err());
         assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 0);
         std::fs::remove_file(folder.join("z")).unwrap();
         let token = cancel.clone();
@@ -1536,12 +1703,69 @@ mod tests {
             Ok(())
         });
         assert!(matches!(
-            copy_entry(&from, &to, "tree", Conflict::Ask, &cancel, &progress)
-                .await
-                .unwrap(),
+            copy_entry(
+                &from,
+                &to,
+                "tree",
+                Conflict::Ask,
+                &cancel,
+                &progress,
+                &mut false
+            )
+            .await
+            .unwrap(),
             CopyResult::Cancelled
         ));
         assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn distinguishes_cleaned_read_failure_from_a_publish_attempt() {
+        let output = tempfile::tempdir().unwrap();
+        let target = local(output.path());
+        let cancel = CancellationToken::new();
+        let progress = Channel::new(|_| Ok(()));
+        let mut may_have_written = false;
+        let result = write_copy(
+            &target,
+            "target.txt",
+            Some(2),
+            &cancel,
+            &progress,
+            false,
+            &mut may_have_written,
+            |offset| {
+                ready(if offset == 0 {
+                    Ok(Some(vec![42]))
+                } else {
+                    Err("源连接已断开。".into())
+                })
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!may_have_written);
+        assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 0);
+
+        std::fs::write(output.path().join("target.txt"), b"original").unwrap();
+        let result = write_copy(
+            &target,
+            "target.txt",
+            Some(1),
+            &cancel,
+            &progress,
+            false,
+            &mut may_have_written,
+            |offset| ready(Ok((offset == 0).then_some(vec![42]))),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(may_have_written);
+        assert_eq!(
+            std::fs::read(output.path().join("target.txt")).unwrap(),
+            b"original"
+        );
+        assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
