@@ -493,6 +493,108 @@ fn password() -> Auth {
 }
 
 #[tokio::test]
+#[ignore = "controlled SFTP timing; requires an OpenSSH sftp-server executable"]
+async fn sftp_transfer_baseline() {
+    use std::time::Instant;
+
+    const LARGE: usize = 8 * 1024 * 1024 + 111;
+    const SMALL: usize = 4096;
+    const COUNT: usize = 24;
+    let executable = std::env::var_os("OPENSHELL_TEST_SFTP_SERVER")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/usr/lib/openssh/sftp-server".into());
+    assert!(executable.is_absolute() && executable.is_file());
+    let server = Server::start_with_subsystem(Shell::Echo, None, Some(executable)).await;
+    let trust = HostTrust::Known(server.fingerprint.clone());
+    let source = within(sftp::open(
+        server.endpoint.clone(),
+        password(),
+        trust.clone(),
+    ))
+    .await
+    .unwrap();
+    let target = within(sftp::open(server.endpoint.clone(), password(), trust))
+        .await
+        .unwrap();
+    let data: Vec<u8> = (0..LARGE)
+        .map(|i| (i ^ (i >> 8) ^ (i >> 16)) as u8)
+        .collect();
+    let src = tempfile::tempdir().unwrap();
+    let original = src.path().join("source.bin");
+    std::fs::write(&original, &data).unwrap();
+
+    for rep in 1..=5 {
+        for (scenario, bytes, count) in [
+            ("large-upload", LARGE, 1),
+            ("small-upload", SMALL, COUNT),
+            ("same-server", LARGE, 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap();
+            let start = Instant::now();
+            let mut transfer = Duration::ZERO;
+            let mut listing = Duration::ZERO;
+            for entry in 0..count {
+                let name = format!("file-{entry}");
+                let begin = Instant::now();
+                if scenario == "same-server" {
+                    let file = source.open_file(original.to_str().unwrap()).await.unwrap();
+                    let result = target
+                        .upload_chunks(
+                            path,
+                            &name,
+                            ".temp.part",
+                            file.size,
+                            std::future::pending(),
+                            |offset| source.read_chunk(&file, offset),
+                            |_| Ok(()),
+                            false,
+                            std::future::ready(Ok(())),
+                        )
+                        .await;
+                    source.close_file(file).await.unwrap();
+                    assert!(result.unwrap());
+                } else {
+                    assert!(
+                        target
+                            .upload(
+                                path,
+                                &name,
+                                ".temp.part",
+                                &data[..bytes],
+                                bytes as u64,
+                                std::future::pending(),
+                                |_| Ok(())
+                            )
+                            .await
+                            .unwrap()
+                    );
+                }
+                transfer += begin.elapsed();
+                let begin = Instant::now();
+                let snapshot = target.list(path).await.unwrap();
+                listing += begin.elapsed();
+                assert!(!snapshot.truncated);
+                assert!(snapshot.entries.iter().any(|entry| entry.name == name));
+            }
+            println!(
+                "SFTP_BENCH {scenario} {rep} total_us={} transfer_us={} listing_us={}",
+                start.elapsed().as_micros(),
+                transfer.as_micros(),
+                listing.as_micros()
+            );
+            for entry in 0..count {
+                assert_eq!(
+                    std::fs::read(dir.path().join(format!("file-{entry}"))).unwrap(),
+                    &data[..bytes]
+                );
+            }
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), count);
+        }
+    }
+}
+
+#[tokio::test]
 async fn sftp_checks_host_before_auth_and_reports_subsystem_refusal() {
     let mut server = Server::start(Shell::Echo, None).await;
     let result = within(sftp::open(
@@ -628,6 +730,98 @@ async fn real_openssh_sftp_checked_delete_rejects_links_and_changes() {
 
 #[tokio::test]
 #[ignore = "requires the OpenSSH sftp-server executable"]
+async fn real_openssh_sftp_drains_pending_writes_after_cancel() {
+    let executable = std::env::var_os("OPENSHELL_TEST_SFTP_SERVER")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/usr/lib/openssh/sftp-server".into());
+    let server = Server::start_with_subsystem(Shell::Echo, None, Some(executable)).await;
+    let client = within(sftp::open(
+        server.endpoint.clone(),
+        password(),
+        HostTrust::Known(server.fingerprint.clone()),
+    ))
+    .await
+    .unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().to_str().unwrap();
+    let cancel = tokio::sync::Notify::new();
+    let mut reads = 0;
+    let after_abort = within(client.upload_chunks(
+        path,
+        "output.bin",
+        ".pipeline.part",
+        None,
+        cancel.notified(),
+        |_| {
+            reads += 1;
+            let notify = (reads == 3).then_some(&cancel);
+            async move {
+                if let Some(cancel) = notify {
+                    cancel.notify_one();
+                }
+                Ok(Some(vec![123; 32 * 1024]))
+            }
+        },
+        |_| {
+            assert!(!folder.path().join("output.bin").exists());
+            Ok(())
+        },
+        false,
+        std::future::ready(Ok(())),
+    ))
+    .await;
+    assert!(!after_abort.unwrap());
+    assert_eq!(reads, 4);
+    assert!(within(client.list(path)).await.unwrap().entries.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires the OpenSSH sftp-server executable"]
+async fn real_openssh_sftp_waits_for_acknowledgements_while_the_source_stalls() {
+    let executable = std::env::var_os("OPENSHELL_TEST_SFTP_SERVER")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/usr/lib/openssh/sftp-server".into());
+    let server = Server::start_with_subsystem(Shell::Echo, None, Some(executable)).await;
+    let client = within(sftp::open(
+        server.endpoint.clone(),
+        password(),
+        HostTrust::Known(server.fingerprint.clone()),
+    ))
+    .await
+    .unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().to_str().unwrap();
+    let written = tokio::sync::Notify::new();
+    let result = within(client.upload_chunks(
+        path,
+        "output.bin",
+        ".source-error.part",
+        None,
+        std::future::pending(),
+        |offset| {
+            let written = &written;
+            async move {
+                if offset == 0 {
+                    return Ok(Some(vec![42; 32 * 1024]));
+                }
+                written.notified().await;
+                Err("上游已中断".into())
+            }
+        },
+        |_| {
+            written.notify_one();
+            Ok(())
+        },
+        false,
+        std::future::ready(Ok(())),
+    ))
+    .await;
+    assert_eq!(result.unwrap_err(), "上游已中断");
+    assert!(within(client.list(path)).await.unwrap().entries.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires the OpenSSH sftp-server executable"]
 async fn real_openssh_sftp_manages_files_while_terminal_and_monitor_are_independent() {
     let executable = std::env::var_os("OPENSHELL_TEST_SFTP_SERVER")
         .map(std::path::PathBuf::from)
@@ -737,6 +931,7 @@ async fn real_openssh_sftp_manages_files_while_terminal_and_monitor_are_independ
     );
     assert_eq!(progress.last(), Some(&(expected.len() as u64)));
     assert!(progress.len() > 1);
+    assert!(progress.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(
         std::fs::read(folder.path().join("上传.bin")).unwrap(),
         expected

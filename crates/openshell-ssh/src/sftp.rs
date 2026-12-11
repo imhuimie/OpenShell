@@ -3,25 +3,26 @@ use crate::{
 };
 use russh::{ChannelMsg, client};
 use russh_sftp::{
-    client::{RawSftpSession, error::Error as ProtocolError},
+    client::{RawSftpSession, error::Error as ProtocolError, rawsession::PendingWrite},
     extensions::POSIX_RENAME,
     protocol::{FileAttributes, FileType, OpenFlags, SftpHandle, StatusCode, VERSION},
 };
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     net::Shutdown,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 
 const MAX_ENTRIES: usize = 2_000;
 const MAX_PATH: usize = 4096;
 const CHUNK_SIZE: usize = 32 * 1024;
+const MAX_PENDING_WRITES: usize = 16;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct Sftp {
@@ -597,43 +598,93 @@ impl Sftp {
                 ));
             }
         };
+        let mut pending: VecDeque<(u64, Instant, PendingWrite)> =
+            VecDeque::with_capacity(MAX_PENDING_WRITES);
+        let mut unsettled = false;
         let copy = async {
             let mut sent = 0u64;
-            while let Some(bytes) = read(sent).await? {
-                let next = sent
-                    .checked_add(bytes.len() as u64)
-                    .filter(|next| size.is_none_or(|size| *next <= size))
-                    .ok_or("传输期间源文件大小发生变化，请重试。")?;
-                self.request(self.protocol.write(&handle, sent, bytes))
-                    .await?;
-                sent = next;
-                report(sent)?;
-            }
-            if size.is_some_and(|size| sent != size) {
-                return Err("传输期间源文件大小发生变化，请重试。".into());
-            }
-            if let Some(original) = &permissions {
-                let attrs = self.request(self.protocol.fstat(&handle)).await?.attrs;
-                if original.uid != attrs.uid || original.gid != attrs.gid {
-                    return Err("无法保持远程文件的所有者和用户组，未替换。".into());
+            let mut next_chunk = std::pin::pin!(read(sent));
+            let mut eof = false;
+            while !eof || !pending.is_empty() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.as_mut() => return Ok(false),
+                    ack = async {
+                        let (_, deadline, write) = pending.front_mut().unwrap();
+                        timeout_at(*deadline, write).await
+                    }, if !pending.is_empty() => {
+                        let (confirmed, _, _) = pending.pop_front().unwrap();
+                        match ack {
+                            Ok(Ok(_)) => report(confirmed)?,
+                            Ok(Err(error)) => {
+                                unsettled = !matches!(error, ProtocolError::Status(_));
+                                return Err(protocol_error(error));
+                            }
+                            Err(_) => {
+                                unsettled = true;
+                                return Err("SFTP 操作超时。".into());
+                            }
+                        }
+                    }
+                    chunk = &mut next_chunk, if !eof && pending.len() < MAX_PENDING_WRITES => {
+                        let Some(bytes) = chunk? else {
+                            eof = true;
+                            continue;
+                        };
+                        let next = sent
+                            .checked_add(bytes.len() as u64)
+                            .filter(|next| size.is_none_or(|size| *next <= size))
+                            .ok_or("传输期间源文件大小发生变化，请重试。")?;
+                        let deadline = Instant::now() + REQUEST_TIMEOUT;
+                        let write = self.protocol
+                            .write_nowait(handle.as_bytes(), sent, &bytes)
+                            .map_err(protocol_error)?;
+                        pending.push_back((next, deadline, write));
+                        sent = next;
+                        next_chunk.set(read(sent));
+                    }
                 }
-                self.request(self.protocol.fsetstat(
-                    &handle,
-                    FileAttributes {
-                        permissions: original.permissions.map(|mode| mode & 0o777),
-                        ..FileAttributes::empty()
-                    },
-                ))
-                .await?;
             }
-            Ok::<_, String>(true)
+            tokio::select! {
+                biased;
+                _ = cancel.as_mut() => Ok(false),
+                result = async {
+                    if size.is_some_and(|size| sent != size) {
+                        return Err("传输期间源文件大小发生变化，请重试。".into());
+                    }
+                    if let Some(original) = &permissions {
+                        let attrs = self.request(self.protocol.fstat(&handle)).await?.attrs;
+                        if original.uid != attrs.uid || original.gid != attrs.gid {
+                            return Err("无法保持远程文件的所有者和用户组，未替换。".into());
+                        }
+                        self.request(self.protocol.fsetstat(
+                            &handle,
+                            FileAttributes {
+                                permissions: original.permissions.map(|mode| mode & 0o777),
+                                ..FileAttributes::empty()
+                            },
+                        ))
+                        .await?;
+                    }
+                    Ok::<_, String>(true)
+                } => result,
+            }
         };
-        let copied = tokio::select! {
-            biased;
-            _ = cancel.as_mut() => Ok(false),
-            result = copy => result,
-        };
-        // Close follows any in-flight write; a cancelled copy must not publish the staging file.
+        let copied = copy.await;
+        // Do not close the staging handle while the server may still be writing to it.
+        while let Some((_, deadline, write)) = pending.pop_front() {
+            match timeout_at(deadline, write).await {
+                Ok(Ok(_)) | Ok(Err(ProtocolError::Status(_))) => {}
+                _ => unsettled = true,
+            }
+        }
+        if unsettled {
+            self.abandon();
+            let reason = copied.err().unwrap_or_else(|| "上传已取消。".into());
+            return Err(format!(
+                "{reason} 无法确认远程临时文件的写入已结束，重新连接后请检查 {temporary}。"
+            ));
+        }
         let closed = self.request(self.protocol.close(&handle)).await;
         let close_failed = closed.is_err();
         let result = match copied.and_then(|completed| closed.map(|_| completed)) {
