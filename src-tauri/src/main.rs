@@ -9,6 +9,8 @@ mod monitor;
 mod operations;
 mod session_logs;
 mod sftp;
+mod sftp_delete;
+mod sftp_drop;
 mod sftp_editor;
 mod sftp_local;
 mod trust;
@@ -48,9 +50,16 @@ fn main() {
         .manage(sftp::Connections::default())
         .manage(sftp::Copies::default())
         .manage(sftp_local::LocalRoots::default())
-        .manage(sftp_editor::Edits::default())
+        .manage(sftp_delete::DeletePlans::default())
+        .manage(sftp_drop::Drops::default())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(event) = event {
+                sftp_drop::on_drag(window, event);
+            }
+        })
         .setup(|app| {
             let dir = app.path().app_local_data_dir()?;
+            app.manage(sftp_editor::Edits::new(dir.join("sftp-editors.json")));
             app.manage(bridge::Sessions::new(
                 dir.join("known-hosts.json"),
                 dir.join("session-logs"),
@@ -94,6 +103,12 @@ fn main() {
             sftp_local::sftp_local_delete,
             sftp::sftp_copy,
             sftp::sftp_cancel_copy,
+            sftp::sftp_copy_dropped,
+            sftp_drop::sftp_watch_drops,
+            sftp_drop::sftp_claim_drop,
+            sftp_drop::sftp_release_dropped,
+            sftp_delete::sftp_preview_delete_tree,
+            sftp_delete::sftp_execute_delete_tree,
             sftp_editor::sftp_edit_open,
             sftp_editor::sftp_edit_status,
             sftp_editor::sftp_edit_upload,

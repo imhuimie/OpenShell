@@ -1,6 +1,7 @@
 use crate::{
     bridge::{SavedHostRequest, Sessions},
     hosts::HostStore,
+    sftp_drop::Drops,
     sftp_local::{LocalRoot, LocalRoots, LocalWriteDir},
 };
 use openshell_ssh::{
@@ -282,18 +283,49 @@ async fn browse<T>(
 
 #[derive(Deserialize, PartialEq, Eq, Clone, Copy, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
-enum LocationKind {
+pub(crate) enum LocationKind {
     Local,
     Remote,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Location {
     #[serde(rename = "type")]
-    kind: LocationKind,
-    id: Uuid,
-    path: String,
+    pub(crate) kind: LocationKind,
+    pub(crate) id: Uuid,
+    pub(crate) path: String,
+}
+
+pub(crate) async fn with_file_endpoint<T>(
+    state: &Connections,
+    locals: &LocalRoots,
+    location: &Location,
+    run: impl AsyncFnOnce(CopyEndpoint, CancellationToken) -> Result<T, String>,
+) -> Result<T, String> {
+    let connection = if location.kind == LocationKind::Remote {
+        Some(state.get(location.id)?)
+    } else {
+        None
+    };
+    let _permit = connection
+        .as_ref()
+        .map(|connection| {
+            connection
+                .operation
+                .try_acquire()
+                .map_err(|_| "SFTP 正在执行另一项操作。")
+        })
+        .transpose()?;
+    let endpoint = CopyEndpoint::resolve(location, connection.as_deref(), locals).await?;
+    let cancel = endpoint.close_token(connection.as_deref());
+    let result = run(endpoint.clone(), cancel).await;
+    if let Some(connection) = &connection {
+        if endpoint.is_closed() {
+            connection.closed.cancel();
+        }
+    }
+    result
 }
 
 #[derive(Deserialize)]
@@ -426,6 +458,68 @@ fn copy_error(error: String, connection: Option<&Connection>, label: &str) -> St
 }
 
 #[tauri::command]
+pub(crate) async fn sftp_copy_dropped(
+    state: State<'_, Connections>,
+    locals: State<'_, LocalRoots>,
+    drops: State<'_, Drops>,
+    copies: State<'_, Copies>,
+    transfer_id: Uuid,
+    source_id: Uuid,
+    target: Location,
+    conflict: Conflict,
+    on_progress: Channel<Progress>,
+) -> Result<CopyResult, String> {
+    if target.kind != LocationKind::Remote {
+        return Err("拖入文件只能上传到已连接的远程栏。".into());
+    }
+    let source = drops.get(source_id)?;
+    let checked = source.clone();
+    local_io(move || checked.check_identity()).await?;
+    let cancel = CancellationToken::new();
+    {
+        let mut active = copies.0.lock().unwrap();
+        if active.is_some() {
+            return Err("另一项跨栏传输正在运行。".into());
+        }
+        *active = Some((transfer_id, cancel.clone()));
+    }
+    let _active = ActiveCopy(copies.inner());
+    with_file_endpoint(&state, &locals, &target, async |to, closed| {
+        if to.path() != target.path {
+            return Err("目标目录已变化，请刷新后再拖入。".into());
+        }
+        let from = CopyEndpoint::Local {
+            root: source.root.clone(),
+            dir: source.dir.clone(),
+        };
+        let copy = copy_entry(&from, &to, &source.name, conflict, &cancel, &on_progress);
+        tokio::pin!(copy);
+        let result = tokio::select! {
+            biased;
+            () = closed.cancelled() => { cancel.cancel(); copy.await },
+            result = &mut copy => result,
+        };
+        if to.is_closed() || closed.is_cancelled() {
+            match result {
+                Ok(saved @ CopyResult::Saved { .. }) => Ok(saved),
+                Err(error) => Err(format!("{COPY_TARGET_CLOSED} {error}")),
+                _ => Err(COPY_TARGET_CLOSED.into()),
+            }
+        } else {
+            result
+        }
+    })
+    .await
+    .map_err(|error| {
+        if error.starts_with(CANCELLED) {
+            format!("{COPY_TARGET_CLOSED} {error}")
+        } else {
+            error
+        }
+    })
+}
+
+#[tauri::command]
 pub(crate) fn sftp_cancel_copy(copies: State<'_, Copies>, transfer_id: Uuid) {
     if let Some((id, cancel)) = &*copies.0.lock().unwrap() {
         if *id == transfer_id {
@@ -435,7 +529,7 @@ pub(crate) fn sftp_cancel_copy(copies: State<'_, Copies>, transfer_id: Uuid) {
 }
 
 #[derive(Clone)]
-enum CopyEndpoint {
+pub(crate) enum CopyEndpoint {
     Local {
         root: Arc<LocalRoot>,
         dir: Arc<LocalWriteDir>,
@@ -500,7 +594,7 @@ impl CopyEndpoint {
         matches!(self, Self::Remote { client, .. } if client.is_closed())
     }
 
-    fn path(&self) -> &str {
+    pub(crate) fn path(&self) -> &str {
         match self {
             Self::Local { dir, .. } => dir
                 .path()
@@ -604,7 +698,7 @@ impl CopyEndpoint {
     }
 }
 
-async fn local_io<T: Send + 'static>(
+pub(crate) async fn local_io<T: Send + 'static>(
     run: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     tokio::task::spawn_blocking(run)

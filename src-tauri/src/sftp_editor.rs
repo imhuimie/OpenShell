@@ -5,7 +5,7 @@ use crate::{
 use openshell_ssh::sftp::{child_path, Sftp};
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -23,6 +23,8 @@ use zeroize::Zeroizing;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_EDITS: usize = 8;
 const MAX_EDITOR_CHOICES: usize = 32;
+const MAX_EDITOR_PATH_BYTES: usize = 4096;
+const MAX_EDITOR_PREF_BYTES: usize = 512 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const DOCUMENT_NAME: &str = "remote-file.txt";
 const TOO_LARGE: &str = "外部编辑仅支持不超过 8 MiB 的文件。";
@@ -36,23 +38,21 @@ type Bytes = Zeroizing<Vec<u8>>;
 
 pub(crate) struct Edits {
     active: Mutex<HashMap<Uuid, Arc<AsyncMutex<Edit>>>>,
-    editors: Mutex<HashMap<String, PathBuf>>,
+    editors: Arc<EditorPreferences>,
     picker: Arc<Semaphore>,
     slots: Arc<Semaphore>,
 }
 
-impl Default for Edits {
-    fn default() -> Self {
+impl Edits {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self {
             active: Mutex::new(HashMap::new()),
-            editors: Mutex::new(HashMap::new()),
+            editors: Arc::new(EditorPreferences::new(path)),
             picker: Arc::new(Semaphore::new(1)),
             slots: Arc::new(Semaphore::new(MAX_EDITS)),
         }
     }
-}
 
-impl Edits {
     fn get(&self, id: Uuid) -> Result<Arc<AsyncMutex<Edit>>, String> {
         self.active
             .lock()
@@ -61,13 +61,122 @@ impl Edits {
             .cloned()
             .ok_or_else(|| CLOSED.into())
     }
+}
 
-    fn remember(&self, extension: String, editor: PathBuf) {
-        let mut editors = self.editors.lock().unwrap();
-        if editors.len() < MAX_EDITOR_CHOICES || editors.contains_key(&extension) {
-            editors.insert(extension, editor);
+struct EditorPreferences {
+    path: PathBuf,
+    choices: Mutex<BTreeMap<String, PathBuf>>,
+}
+
+impl EditorPreferences {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            choices: Mutex::new(load_editor_preferences(&path).unwrap_or_default()),
+            path,
         }
     }
+
+    fn remembered(&self, extension: &str) -> Option<PathBuf> {
+        let editor = self.choices.lock().unwrap().get(extension)?.clone();
+        if is_current_editor(&editor) {
+            Some(editor)
+        } else {
+            self.forget(extension, &editor);
+            None
+        }
+    }
+
+    fn forget(&self, extension: &str, editor: &Path) {
+        let mut choices = self.choices.lock().unwrap();
+        if choices
+            .get(extension)
+            .is_some_and(|current| current == editor)
+        {
+            choices.remove(extension);
+            let _ = save_editor_preferences(&self.path, &choices);
+        }
+    }
+
+    fn remember(&self, extension: String, editor: PathBuf) -> io::Result<()> {
+        if !valid_preference_extension(&extension)
+            || !valid_preference_path(&editor)
+            || !is_current_editor(&editor)
+        {
+            return Ok(());
+        }
+        let mut choices = self.choices.lock().unwrap();
+        if choices.len() == MAX_EDITOR_CHOICES && !choices.contains_key(&extension) {
+            choices.retain(|_, editor| is_current_editor(editor));
+            if choices.len() == MAX_EDITOR_CHOICES {
+                choices.pop_first();
+            }
+        }
+        choices.insert(extension, editor);
+        save_editor_preferences(&self.path, &choices)?;
+        Ok(())
+    }
+}
+
+fn load_editor_preferences(path: &Path) -> io::Result<BTreeMap<String, PathBuf>> {
+    let file = open_nofollow(path)?;
+    let metadata = file.metadata()?;
+    if is_link(&metadata) || !metadata.is_file() || metadata.len() > MAX_EDITOR_PREF_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid editor preferences file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take((MAX_EDITOR_PREF_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_EDITOR_PREF_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "editor preferences file too large",
+        ));
+    }
+    let raw: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
+    if raw.len() > MAX_EDITOR_CHOICES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many editor preferences",
+        ));
+    }
+    Ok(raw
+        .into_iter()
+        .filter_map(|(extension, editor)| {
+            let editor = PathBuf::from(editor.as_str()?);
+            (valid_preference_extension(&extension)
+                && valid_preference_path(&editor)
+                && is_current_editor(&editor))
+            .then_some((extension, editor))
+        })
+        .collect())
+}
+
+fn save_editor_preferences(path: &Path, choices: &BTreeMap<String, PathBuf>) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .expect("editor preferences path must have a parent");
+    fs::create_dir_all(directory)?;
+    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(temp.as_file_mut(), choices)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+fn valid_preference_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.to_str().is_some_and(|path| {
+            path.len() <= MAX_EDITOR_PATH_BYTES && !path.chars().any(char::is_control)
+        })
+}
+
+fn is_current_editor(path: &Path) -> bool {
+    validate_editor(path).is_ok_and(|canonical| canonical == path)
 }
 
 struct Edit {
@@ -124,17 +233,22 @@ pub(crate) async fn sftp_edit_open(
         return Err(DISCONNECTED.into());
     }
     let extension = editor_extension(&name);
-    let remembered = (!choose_editor.unwrap_or(false))
-        .then(|| edits.editors.lock().unwrap().get(&extension).cloned())
-        .flatten();
-    let editor = match remembered {
-        Some(editor) => editor,
+    let remembered = if choose_editor.unwrap_or_default() {
+        None
+    } else {
+        let editors = edits.editors.clone();
+        let extension = extension.clone();
+        tokio::task::spawn_blocking(move || editors.remembered(&extension))
+            .await
+            .map_err(|_| INVALID_EDITOR)?
+    };
+    let (mut editor, mut selected) = match remembered {
+        Some(editor) => (editor, false),
         None => match pick_editor(&window, &edits.picker, &disconnected).await? {
-            Some(editor) => editor,
+            Some(editor) => (validate_editor(&editor)?, true),
             None => return Ok(None),
         },
     };
-    let editor = validate_editor(&editor)?;
     let (directory, baseline) = with_edit_connection(&connections, id, async |client, _| {
         if disconnected.is_cancelled() {
             return Err(DISCONNECTED.into());
@@ -154,8 +268,28 @@ pub(crate) async fn sftp_edit_open(
     if disconnected.is_cancelled() || !connection_is_live(&connections, id) {
         return Err(DISCONNECTED.into());
     }
-    launch_editor(&editor, &working).await?;
-    edits.remember(extension, editor);
+    if let Err(error) = launch_editor(&editor, &working).await {
+        if selected {
+            return Err(error);
+        }
+        let editors = edits.editors.clone();
+        let key = extension.clone();
+        let obsolete = editor;
+        let _ = tokio::task::spawn_blocking(move || editors.forget(&key, &obsolete)).await;
+        let Some(replacement) = pick_editor(&window, &edits.picker, &disconnected).await? else {
+            return Ok(None);
+        };
+        editor = validate_editor(&replacement)?;
+        if disconnected.is_cancelled() || !connection_is_live(&connections, id) {
+            return Err(DISCONNECTED.into());
+        }
+        launch_editor(&editor, &working).await?;
+        selected = true;
+    }
+    if selected {
+        let editors = edits.editors.clone();
+        let _ = tokio::task::spawn_blocking(move || editors.remember(extension, editor)).await;
+    }
     let edit_id = Uuid::new_v4();
     edits.active.lock().unwrap().insert(
         edit_id,
@@ -423,7 +557,7 @@ fn local_snapshot(path: &Path) -> Result<Bytes, String> {
     if is_link(&metadata) || !metadata.is_file() {
         return Err("本机编辑副本不是普通文件。".into());
     }
-    let file = open_document(path).map_err(read_error)?;
+    let file = open_nofollow(path).map_err(read_error)?;
     let before = file.metadata().map_err(read_error)?;
     if is_link(&before) || !before.is_file() {
         return Err("本机编辑副本不是普通文件。".into());
@@ -450,7 +584,7 @@ fn local_snapshot(path: &Path) -> Result<Bytes, String> {
 }
 
 #[cfg(unix)]
-fn open_document(path: &Path) -> io::Result<File> {
+fn open_nofollow(path: &Path) -> io::Result<File> {
     use rustix::fs::{open, Mode, OFlags};
     Ok(open(
         path,
@@ -461,7 +595,7 @@ fn open_document(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn open_document(path: &Path) -> io::Result<File> {
+fn open_nofollow(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
     OpenOptions::new()
@@ -475,11 +609,19 @@ fn editor_extension(name: &str) -> String {
         .rsplit_once('.')
         .filter(|(stem, _)| !stem.is_empty())
         .map_or("", |(_, extension)| extension);
-    if extension.len() <= 16 && extension.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-        extension.to_ascii_lowercase()
+    let extension = extension.to_ascii_lowercase();
+    if valid_preference_extension(&extension) {
+        extension
     } else {
         String::new()
     }
+}
+
+fn valid_preference_extension(extension: &str) -> bool {
+    extension.len() <= 16
+        && extension
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
 }
 
 async fn pick_editor(
@@ -541,8 +683,13 @@ fn validate_editor(path: &Path) -> Result<PathBuf, String> {
         let mut signature = [0; 4];
         metadata.is_file()
             && metadata.permissions().mode() & 0o111 != 0
-            && File::open(&path)
-                .and_then(|mut file| file.read_exact(&mut signature))
+            && open_nofollow(&path)
+                .and_then(|mut file| {
+                    if !file.metadata()?.is_file() {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    file.read_exact(&mut signature)
+                })
                 .is_ok()
             && &signature == b"\x7fELF"
     };
@@ -583,6 +730,9 @@ fn editor_name_allowed(path: &Path) -> bool {
 }
 
 async fn launch_editor(editor: &Path, working: &WorkingCopy) -> Result<(), String> {
+    if !is_current_editor(editor) {
+        return Err(INVALID_EDITOR.into());
+    }
     #[cfg(target_os = "macos")]
     let mut command = {
         let mut command = Command::new("/usr/bin/open");
@@ -632,6 +782,151 @@ mod tests {
         assert_eq!(editor_extension("file.abcdefghijklmnopq"), "");
     }
 
+    fn test_editor(dir: &Path, name: &str) -> PathBuf {
+        #[cfg(windows)]
+        let path = dir.join(name).with_extension("exe");
+        #[cfg(target_os = "macos")]
+        let path = dir.join(name).with_extension("app");
+        #[cfg(target_os = "linux")]
+        let path = dir.join(name);
+        #[cfg(not(target_os = "macos"))]
+        fs::write(&path, b"\x7fELF").unwrap();
+        #[cfg(target_os = "macos")]
+        fs::create_dir(&path).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::canonicalize(path).unwrap()
+    }
+
+    #[test]
+    fn editor_preferences_round_trip_and_replace_the_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local-data").join("sftp-editors.json");
+        let first = test_editor(dir.path(), "first-editor");
+        let second = test_editor(dir.path(), "second-editor");
+        let edits = Edits::new(path.clone());
+        assert!(edits.editors.remembered("rs").is_none());
+        assert!(!path.exists());
+        edits.editors.remember("rs".into(), first.clone()).unwrap();
+        edits.editors.remember("".into(), first.clone()).unwrap();
+        let edits = Edits::new(path.clone());
+        assert_eq!(edits.editors.remembered("rs"), Some(first.clone()));
+        edits.editors.remember("rs".into(), second.clone()).unwrap();
+        let edits = Edits::new(path);
+        assert_eq!(edits.editors.remembered("rs"), Some(second));
+        assert_eq!(edits.editors.remembered(""), Some(first));
+    }
+
+    #[test]
+    fn loading_preferences_keeps_only_valid_extensions_and_editors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sftp-editors.json");
+        let editor = test_editor(dir.path(), "editor");
+        let shell = test_editor(dir.path(), "bash");
+        let raw = serde_json::json!({
+            "rs": editor,
+            "TS": editor,
+            "bad suffix": editor,
+            "abcdefghijklmnopq": editor,
+            "relative": "editor",
+            "gone": dir.path().join("removed-editor"),
+            "shell": shell,
+            "number": 42,
+        });
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(
+            load_editor_preferences(&path).unwrap(),
+            BTreeMap::from([("rs".into(), editor)])
+        );
+    }
+
+    #[test]
+    fn stale_cached_association_is_removed_and_can_be_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sftp-editors.json");
+        let editor = test_editor(dir.path(), "editor");
+        let edits = Edits::new(path.clone());
+        edits.editors.remember("rs".into(), editor.clone()).unwrap();
+        let edits = Edits::new(path.clone());
+        fs::rename(&editor, editor.with_extension("gone")).unwrap();
+        assert!(edits.editors.remembered("rs").is_none());
+        assert!(load_editor_preferences(&path).unwrap().is_empty());
+        let editor = test_editor(dir.path(), "replacement");
+        edits.editors.remember("rs".into(), editor.clone()).unwrap();
+        assert_eq!(Edits::new(path).editors.remembered("rs"), Some(editor));
+    }
+
+    #[test]
+    fn damaged_or_oversized_preferences_can_be_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sftp-editors.json");
+        let editor = test_editor(dir.path(), "editor");
+        let too_many: BTreeMap<_, _> = (0..=MAX_EDITOR_CHOICES)
+            .map(|index| (format!("ext{index}"), &editor))
+            .collect();
+        for broken in [
+            b"{\"rs\":".to_vec(),
+            vec![b' '; MAX_EDITOR_PREF_BYTES + 1],
+            serde_json::to_vec(&too_many).unwrap(),
+        ] {
+            fs::write(&path, broken).unwrap();
+            assert!(load_editor_preferences(&path).is_err());
+            let edits = Edits::new(path.clone());
+            assert!(edits.editors.remembered("rs").is_none());
+            edits.editors.remember("rs".into(), editor.clone()).unwrap();
+            assert_eq!(
+                Edits::new(path.clone()).editors.remembered("rs"),
+                Some(editor.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn new_associations_stay_bounded_at_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sftp-editors.json");
+        let editor = test_editor(dir.path(), "editor");
+        let prefs = EditorPreferences::new(path.clone());
+        for index in 0..=MAX_EDITOR_CHOICES {
+            prefs
+                .remember(format!("ext{index:02}"), editor.clone())
+                .unwrap();
+        }
+        assert_eq!(
+            load_editor_preferences(&path).unwrap().len(),
+            MAX_EDITOR_CHOICES
+        );
+        assert_eq!(
+            prefs.remembered(&format!("ext{MAX_EDITOR_CHOICES}")),
+            Some(editor)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_preferences_and_repointed_editors_are_not_reused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sftp-editors.json");
+        let target = dir.path().join("other.json");
+        let editor = test_editor(dir.path(), "editor");
+        let replacement = test_editor(dir.path(), "replacement");
+        let target_prefs = EditorPreferences::new(target.clone());
+        target_prefs.remember("rs".into(), editor.clone()).unwrap();
+        let data = fs::read(&target).unwrap();
+        symlink(&target, &path).unwrap();
+        let prefs = EditorPreferences::new(path);
+        assert!(prefs.remembered("rs").is_none());
+        prefs.remember("txt".into(), replacement.clone()).unwrap();
+        assert_eq!(fs::read(target).unwrap(), data);
+        fs::rename(&editor, editor.with_extension("gone")).unwrap();
+        symlink(replacement, editor).unwrap();
+        assert!(target_prefs.remembered("rs").is_none());
+    }
+
     #[test]
     fn conflict_comparison_uses_all_bytes_even_at_the_same_length() {
         assert!(require_baseline(b"a\0b", b"a\0b").is_ok());
@@ -676,7 +971,7 @@ mod tests {
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(other.path(), &path).unwrap();
         assert!(local_snapshot(&path).is_err());
-        assert!(open_document(&path).is_err());
+        assert!(open_nofollow(&path).is_err());
     }
 
     #[test]

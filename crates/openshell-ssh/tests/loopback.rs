@@ -521,6 +521,111 @@ async fn sftp_checks_host_before_auth_and_reports_subsystem_refusal() {
     server.event(Event::Disconnected(2)).await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires the OpenSSH sftp-server executable"]
+async fn real_openssh_sftp_checked_delete_rejects_links_and_changes() {
+    use std::{fs, os::unix::fs::symlink};
+    let executable = std::env::var_os("OPENSHELL_TEST_SFTP_SERVER")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/usr/lib/openssh/sftp-server".into());
+    assert!(executable.is_absolute() && executable.is_file());
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let tree = root.join("tree");
+    let outside = root.join("outside");
+    fs::create_dir_all(tree.join("nested")).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("child"), "outside").unwrap();
+    fs::write(tree.join("nested/child"), "inside").unwrap();
+    symlink(&outside, tree.join("link")).unwrap();
+    let mut server =
+        Server::start_with_subsystem(Shell::Monitor(Probe::Overview), None, Some(executable)).await;
+    let client = within(sftp::open(
+        server.endpoint.clone(),
+        password(),
+        HostTrust::Known(server.fingerprint.clone()),
+    ))
+    .await
+    .unwrap();
+    server.event(Event::Auth(0)).await;
+    server.event(Event::Sftp(0)).await;
+    let root_path = root.to_str().unwrap();
+    let tree_path = tree.to_str().unwrap();
+    let alias = tree.join("link");
+    let alias_path = alias.to_str().unwrap();
+    let outside_path = outside.to_str().unwrap();
+    let nested = tree.join("nested");
+    let nested_path = nested.to_str().unwrap();
+    let listing = within(client.list_delete_directory(tree_path))
+        .await
+        .unwrap();
+    assert!(!listing.truncated);
+    assert!(
+        listing
+            .entries
+            .iter()
+            .any(|entry| entry.name == "link" && entry.kind == sftp::EntryKind::Other)
+    );
+    assert!(
+        within(client.delete_snapshot(tree_path, "link"))
+            .await
+            .is_err()
+    );
+    assert!(
+        within(client.list_delete_directory(alias_path))
+            .await
+            .is_err()
+    );
+    let outside_snapshot = within(client.delete_snapshot(outside_path, "child"))
+        .await
+        .unwrap();
+    let error = within(client.delete_checked(alias_path, "child", &outside_snapshot, || false))
+        .await
+        .unwrap_err();
+    assert!(!error.outcome_unknown);
+    assert_eq!(fs::read(outside.join("child")).unwrap(), b"outside");
+    assert!(fs::symlink_metadata(&alias).unwrap().is_symlink());
+    let original = within(client.delete_snapshot(nested_path, "child"))
+        .await
+        .unwrap();
+    fs::write(nested.join("child"), "changed size").unwrap();
+    let error = within(client.delete_checked(nested_path, "child", &original, || false))
+        .await
+        .unwrap_err();
+    assert!(!error.outcome_unknown);
+    assert_eq!(fs::read(nested.join("child")).unwrap(), b"changed size");
+    let current = within(client.delete_snapshot(nested_path, "child"))
+        .await
+        .unwrap();
+    let error = within(client.delete_checked(nested_path, "child", &current, || true))
+        .await
+        .unwrap_err();
+    assert!(!error.outcome_unknown);
+    assert!(nested.join("child").is_file());
+    let folder = within(client.delete_snapshot(tree_path, "nested"))
+        .await
+        .unwrap();
+    let error = within(client.delete_checked(tree_path, "nested", &folder, || false))
+        .await
+        .unwrap_err();
+    assert!(!error.outcome_unknown);
+    assert!(nested.join("child").is_file());
+    within(client.delete_checked(nested_path, "child", &current, || false))
+        .await
+        .unwrap();
+    within(client.delete_checked(tree_path, "nested", &folder, || false))
+        .await
+        .unwrap();
+    assert!(!nested.exists());
+    assert!(
+        within(client.delete_snapshot(root_path, "."))
+            .await
+            .is_err()
+    );
+    assert!(tree.is_dir());
+}
+
 #[tokio::test]
 #[ignore = "requires the OpenSSH sftp-server executable"]
 async fn real_openssh_sftp_manages_files_while_terminal_and_monitor_are_independent() {

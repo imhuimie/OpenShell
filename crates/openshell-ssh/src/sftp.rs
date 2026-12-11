@@ -50,6 +50,8 @@ pub struct Entry {
     pub kind: EntryKind,
     pub size: Option<u64>,
     pub modified: Option<u32>,
+    pub permissions: Option<u32>,
+    pub symlink: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -58,6 +60,31 @@ pub enum EntryKind {
     Directory,
     File,
     Other,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeleteSnapshot {
+    pub kind: EntryKind,
+    size: Option<u64>,
+    modified: Option<u32>,
+    permissions: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+}
+
+#[derive(Debug)]
+pub struct DeleteError {
+    pub message: String,
+    pub outcome_unknown: bool,
+}
+
+impl DeleteError {
+    fn before_write(message: String) -> Self {
+        Self {
+            message,
+            outcome_unknown: false,
+        }
+    }
 }
 
 pub async fn open(endpoint: Endpoint, auth: Auth, trust: HostTrust) -> Result<Sftp, Error> {
@@ -138,15 +165,28 @@ impl Sftp {
     }
 
     pub async fn list(&self, requested: &str) -> Result<Directory, String> {
+        self.list_directory(requested, false).await
+    }
+
+    pub async fn list_delete_directory(&self, path: &str) -> Result<Directory, String> {
+        self.list_directory(path, true).await
+    }
+
+    async fn list_directory(&self, requested: &str, checked: bool) -> Result<Directory, String> {
         timeout(REQUEST_TIMEOUT, async {
-            let path = self.resolve_path(requested).await?;
+            let path = if checked {
+                self.check_delete_directory(requested).await?;
+                requested.to_owned()
+            } else {
+                self.resolve_path(requested).await?
+            };
             let handle = self
                 .protocol
                 .opendir(path.as_str())
                 .await
                 .map_err(protocol_error)?
                 .handle;
-            let directory = self.read_directory(path, &handle).await;
+            let directory = self.read_directory(path, &handle, checked).await;
             let closed = self.close_handle(&handle).await;
             let directory = directory?;
             closed?;
@@ -159,14 +199,22 @@ impl Sftp {
         })?
     }
 
-    async fn read_directory(&self, path: String, handle: &SftpHandle) -> Result<Directory, String> {
+    async fn read_directory(
+        &self,
+        path: String,
+        handle: &SftpHandle,
+        checked: bool,
+    ) -> Result<Directory, String> {
         let mut entries = BTreeMap::new();
         let mut truncated = false;
         let mut scanned = 0;
         'pages: loop {
             let files = match self.protocol.readdir(handle).await {
                 Ok(page) if !page.files.is_empty() => page.files,
-                Ok(_) => break,
+                Ok(_) => {
+                    truncated |= checked;
+                    break;
+                }
                 Err(ProtocolError::Status(status)) if status.status_code == StatusCode::Eof => {
                     break;
                 }
@@ -199,19 +247,35 @@ impl Sftp {
                     FileType::File => EntryKind::File,
                     _ => EntryKind::Other,
                 };
-                entries
-                    .entry(name)
-                    .or_insert((kind, file.attrs.size, file.attrs.mtime));
+                if entries
+                    .insert(
+                        name,
+                        (
+                            kind,
+                            file.attrs.size,
+                            file.attrs.mtime,
+                            file.attrs.permissions,
+                            file.attrs.file_type().is_symlink(),
+                        ),
+                    )
+                    .is_some()
+                {
+                    truncated = true;
+                }
             }
         }
         let mut entries: Vec<_> = entries
             .into_iter()
-            .map(|(name, (kind, size, modified))| Entry {
-                name,
-                kind,
-                size,
-                modified,
-            })
+            .map(
+                |(name, (kind, size, modified, permissions, symlink))| Entry {
+                    name,
+                    kind,
+                    size,
+                    modified,
+                    permissions,
+                    symlink,
+                },
+            )
             .collect();
         entries.sort_by_key(|entry| entry.kind != EntryKind::Directory);
         Ok(Directory {
@@ -262,6 +326,103 @@ impl Sftp {
                 FileType::File => EntryKind::File,
                 _ => EntryKind::Other,
             }))
+    }
+
+    pub async fn check_delete_directory(&self, path: &str) -> Result<(), String> {
+        if !path.starts_with('/')
+            || (path != "/"
+                && path[1..]
+                    .split('/')
+                    .any(|name| matches!(name, "" | "." | "..") || name.contains(['\\', ':'])))
+            || self.resolve_path(path).await? != path
+            || self.entry_kind(path).await? != Some(EntryKind::Directory)
+        {
+            return Err("远程文件夹已变化，或路径经过链接。".into());
+        }
+        Ok(())
+    }
+
+    pub async fn delete_snapshot(
+        &self,
+        directory: &str,
+        name: &str,
+    ) -> Result<DeleteSnapshot, String> {
+        let path = child_path(directory, name)?;
+        let attrs = self.request(self.protocol.lstat(path)).await?.attrs;
+        let kind = match attrs.file_type() {
+            FileType::Dir => EntryKind::Directory,
+            FileType::File => EntryKind::File,
+            _ => return Err("仅支持删除普通文件和文件夹，不跟随链接。".into()),
+        };
+        if attrs.mtime.is_none() || (kind == EntryKind::File && attrs.size.is_none()) {
+            return Err("服务器未返回安全删除所需的条目属性。".into());
+        }
+        Ok(DeleteSnapshot {
+            kind,
+            size: attrs.size,
+            modified: attrs.mtime,
+            permissions: attrs.permissions,
+            uid: attrs.uid,
+            gid: attrs.gid,
+        })
+    }
+
+    pub async fn delete_checked(
+        &self,
+        directory: &str,
+        name: &str,
+        expected: &DeleteSnapshot,
+        cancelled: impl FnOnce() -> bool,
+    ) -> Result<(), DeleteError> {
+        let path = child_path(directory, name).map_err(DeleteError::before_write)?;
+        self.check_delete_directory(directory)
+            .await
+            .map_err(DeleteError::before_write)?;
+        let current = self
+            .delete_snapshot(directory, name)
+            .await
+            .map_err(DeleteError::before_write)?;
+        // Deleting children changes the directory's size and modification time.
+        if current.kind != expected.kind
+            || current.permissions != expected.permissions
+            || current.uid != expected.uid
+            || current.gid != expected.gid
+            || (current.kind == EntryKind::File && current != *expected)
+        {
+            return Err(DeleteError::before_write("远程条目已变化。".into()));
+        }
+        if cancelled() {
+            return Err(DeleteError::before_write("SFTP 连接已关闭。".into()));
+        }
+        // SFTP v3 has no handle-relative REMOVE/RMDIR; the server resolves the checked path again.
+        let result = if expected.kind == EntryKind::Directory {
+            timeout(REQUEST_TIMEOUT, self.protocol.rmdir(path)).await
+        } else {
+            timeout(REQUEST_TIMEOUT, self.protocol.remove(path)).await
+        };
+        match result {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => {
+                let outcome_unknown = !matches!(&error, ProtocolError::Status(status) if matches!(
+                    status.status_code,
+                    StatusCode::NoSuchFile | StatusCode::PermissionDenied | StatusCode::Failure | StatusCode::OpUnsupported
+                ));
+                if outcome_unknown {
+                    self.abandon();
+                }
+                Err(DeleteError {
+                    message: protocol_error(error),
+                    outcome_unknown,
+                })
+            }
+            Err(_) => {
+                self.abandon();
+                Err(DeleteError {
+                    message: "删除请求未收到服务器确认。".into(),
+                    outcome_unknown: true,
+                })
+            }
+        }
     }
 
     pub async fn delete(&self, directory: &str, name: &str) -> Result<(), String> {

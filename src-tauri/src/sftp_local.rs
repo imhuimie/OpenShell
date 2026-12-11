@@ -42,6 +42,39 @@ pub(crate) struct LocalWriteDir {
     closed: CancellationToken,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DeleteIdentity {
+    volume: u64,
+    file: u128,
+}
+
+impl DeleteIdentity {
+    pub(crate) fn same_volume(self, other: Self) -> bool {
+        self.volume == other.volume
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeleteSnapshot {
+    pub(crate) kind: EntryKind,
+    pub(crate) identity: DeleteIdentity,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+    mode: u32,
+}
+
+impl DeleteSnapshot {
+    fn matches_for_delete(&self, current: &Self) -> bool {
+        self.kind == current.kind
+            && self.identity == current.identity
+            && self.mode == current.mode
+            // Removing children changes directory metadata; removing a hard link changes ctime.
+            && (self.kind == EntryKind::Directory
+                || (self.modified == current.modified && self.size == current.size))
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct LocalDirectory {
     pub(crate) path: String,
@@ -57,6 +90,7 @@ pub(crate) struct LocalEntry {
     pub(crate) size: Option<u64>,
     modified: Option<i64>,
     hidden: bool,
+    symlink: bool,
 }
 
 #[derive(Serialize)]
@@ -83,6 +117,10 @@ impl LocalRoot {
 
     pub(crate) fn cancellation_token(&self) -> CancellationToken {
         self.root.closed.child_token()
+    }
+
+    pub(crate) fn root_directory(&self) -> Result<LocalWriteDir, String> {
+        self.write_dir(path_string(&self.root.path)?)
     }
 
     pub(crate) fn write_dir(&self, path: &str) -> Result<LocalWriteDir, String> {
@@ -246,6 +284,38 @@ impl LocalWriteDir {
         self.native
             .delete(name, kind)
             .map_err(|error| local_error("无法删除本机条目（文件夹必须为空）", error))
+    }
+
+    pub(crate) fn delete_directory_identity(&self) -> Result<DeleteIdentity, String> {
+        self.check_open()?;
+        self.native
+            .delete_directory_identity()
+            .map_err(|error| local_error("无法识别本机文件夹", error))
+    }
+
+    pub(crate) fn delete_snapshot(&self, name: &str) -> Result<DeleteSnapshot, String> {
+        self.check_open()?;
+        check_name(name)?;
+        let info = self
+            .native
+            .delete_snapshot(name)
+            .map_err(|error| local_error("无法读取本机条目属性", error))?;
+        if info.kind == EntryKind::Other {
+            return Err(UNSUPPORTED_ENTRY.into());
+        }
+        Ok(info)
+    }
+
+    pub(crate) fn delete_checked(
+        &self,
+        name: &str,
+        expected: &DeleteSnapshot,
+    ) -> Result<(), String> {
+        self.check_open()?;
+        check_name(name)?;
+        self.native
+            .delete_checked(name, expected)
+            .map_err(|error| local_error("无法删除本机条目", error))
     }
 
     fn mutable_kind(&self, name: &str) -> Result<EntryKind, String> {
@@ -453,6 +523,45 @@ mod native {
             Ok((metadata.dev(), metadata.ino()))
         }
 
+        pub(super) fn delete_directory_identity(&self) -> io::Result<DeleteIdentity> {
+            let (volume, file) = self.identity()?;
+            Ok(DeleteIdentity {
+                volume,
+                file: file.into(),
+            })
+        }
+
+        pub(super) fn delete_snapshot(&self, name: &str) -> io::Result<DeleteSnapshot> {
+            let info = unix::statat(&*self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let kind = match FileType::from_raw_mode(info.st_mode) {
+                FileType::RegularFile => EntryKind::File,
+                FileType::Directory => EntryKind::Directory,
+                _ => EntryKind::Other,
+            };
+            Ok(DeleteSnapshot {
+                kind,
+                identity: DeleteIdentity {
+                    volume: info.st_dev as u64,
+                    file: info.st_ino.into(),
+                },
+                size: info.st_size as u64,
+                modified: (info.st_mtime as i64, info.st_mtime_nsec as i64),
+                changed: (info.st_ctime as i64, info.st_ctime_nsec as i64),
+                mode: info.st_mode.into(),
+            })
+        }
+
+        pub(super) fn delete_checked(
+            &self,
+            name: &str,
+            expected: &DeleteSnapshot,
+        ) -> io::Result<()> {
+            if !expected.matches_for_delete(&self.delete_snapshot(name)?) {
+                return Err(io::Error::other("条目已变化。"));
+            }
+            self.delete(name, expected.kind)
+        }
+
         pub(super) fn entry(&self, name: &str) -> io::Result<LocalEntry> {
             let metadata = unix::statat(&*self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
             let kind = match FileType::from_raw_mode(metadata.st_mode) {
@@ -466,6 +575,7 @@ mod native {
                 size: (kind == EntryKind::File).then_some(metadata.st_size as u64),
                 modified: Some(metadata.st_mtime as i64),
                 hidden: name.starts_with('.'),
+                symlink: FileType::from_raw_mode(metadata.st_mode) == FileType::Symlink,
             })
         }
 
@@ -562,10 +672,11 @@ mod native {
         },
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FileDispositionInfo, FileIdInfo, FileRenameInfo, GetFileInformationByHandleEx,
-        SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_DISPOSITION_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ,
+        FileBasicInfo, FileDispositionInfo, FileIdInfo, FileRenameInfo,
+        GetFileInformationByHandleEx, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_HIDDEN,
+        FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_RENAME_INFO, FILE_SHARE_READ,
     };
 
     #[derive(Clone)]
@@ -616,16 +727,33 @@ mod native {
         }
 
         pub(super) fn identity(&self) -> io::Result<(u64, [u8; 16])> {
-            let mut info = FILE_ID_INFO::default();
-            win_result(unsafe {
-                GetFileInformationByHandleEx(
-                    self.0.file.as_raw_handle(),
-                    FileIdInfo,
-                    std::ptr::from_mut(&mut info).cast(),
-                    size_of::<FILE_ID_INFO>() as u32,
-                )
-            })?;
-            Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+            let identity = self.delete_directory_identity()?;
+            Ok((identity.volume, identity.file.to_ne_bytes()))
+        }
+
+        pub(super) fn delete_directory_identity(&self) -> io::Result<DeleteIdentity> {
+            file_identity(&self.0.file)
+        }
+
+        pub(super) fn delete_snapshot(&self, name: &str) -> io::Result<DeleteSnapshot> {
+            let file = options()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .open(self.0.path.join(name))?;
+            file_snapshot(&file)
+        }
+
+        pub(super) fn delete_checked(
+            &self,
+            name: &str,
+            expected: &DeleteSnapshot,
+        ) -> io::Result<()> {
+            let file = options()
+                .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+                .open(self.0.path.join(name))?;
+            if !expected.matches_for_delete(&file_snapshot(&file)?) {
+                return Err(io::Error::other("条目已变化。"));
+            }
+            dispose(&file)
         }
 
         pub(super) fn entry(&self, name: &str) -> io::Result<LocalEntry> {
@@ -645,6 +773,7 @@ mod native {
                 }),
                 hidden: name.starts_with('.')
                     || metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0,
+                symlink: is_link(&metadata),
             })
         }
 
@@ -740,16 +869,57 @@ mod native {
             if kind != expected {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-            win_result(unsafe {
-                SetFileInformationByHandle(
-                    file.as_raw_handle(),
-                    FileDispositionInfo,
-                    std::ptr::from_ref(&info).cast(),
-                    size_of::<FILE_DISPOSITION_INFO>() as u32,
-                )
-            })
+            dispose(&file)
         }
+    }
+
+    fn dispose(file: &File) -> io::Result<()> {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        win_result(unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                std::ptr::from_ref(&info).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        })
+    }
+
+    fn file_identity(file: &File) -> io::Result<DeleteIdentity> {
+        let mut info = FILE_ID_INFO::default();
+        win_result(unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                std::ptr::from_mut(&mut info).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        })?;
+        Ok(DeleteIdentity {
+            volume: info.VolumeSerialNumber,
+            file: u128::from_ne_bytes(info.FileId.Identifier),
+        })
+    }
+
+    fn file_snapshot(file: &File) -> io::Result<DeleteSnapshot> {
+        let mut info = FILE_BASIC_INFO::default();
+        win_result(unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                std::ptr::from_mut(&mut info).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        })?;
+        let metadata = file.metadata()?;
+        Ok(DeleteSnapshot {
+            kind: metadata_kind(&metadata),
+            identity: file_identity(file)?,
+            size: metadata.len(),
+            modified: (info.LastWriteTime, 0),
+            changed: (info.ChangeTime, 0),
+            mode: info.FileAttributes,
+        })
     }
 
     fn options() -> fs::OpenOptions {
