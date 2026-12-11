@@ -12,7 +12,10 @@ const LOCAL_STORAGE: &str = "EBWebView/Default/Local Storage/leveldb";
 pub(crate) fn prepare(install: &Path, legacy: Option<&Path>) -> io::Result<PathBuf> {
     let data = install.join(DATA);
     match fs::symlink_metadata(&data) {
-        Ok(metadata) => check_owned(&data, &metadata)?,
+        Ok(metadata) => {
+            check_owned(&data, &metadata)?;
+            secure(&data)?;
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let stage = tempfile::Builder::new()
                 .prefix(".openshell-data-")
@@ -25,7 +28,10 @@ pub(crate) fn prepare(install: &Path, legacy: Option<&Path>) -> io::Result<PathB
             match fs::rename(stage.path(), &data) {
                 Ok(()) => {}
                 Err(error) => match fs::symlink_metadata(&data) {
-                    Ok(metadata) => check_owned(&data, &metadata)?,
+                    Ok(metadata) => {
+                        check_owned(&data, &metadata)?;
+                        secure(&data)?;
+                    }
                     Err(_) => return Err(error),
                 },
             }
@@ -34,6 +40,15 @@ pub(crate) fn prepare(install: &Path, legacy: Option<&Path>) -> io::Result<PathB
     }
     tempfile::NamedTempFile::new_in(&data)?;
     Ok(data)
+}
+
+pub(crate) fn remove_install_data(install: &Path) -> io::Result<()> {
+    let data = install.join(DATA);
+    if let Some(metadata) = optional_metadata(&data)? {
+        check_owned(&data, &metadata)?;
+        fs::remove_dir_all(data)?;
+    }
+    Ok(())
 }
 
 fn check_owned(path: &Path, metadata: &Metadata) -> io::Result<()> {
@@ -52,7 +67,7 @@ fn check_owned(path: &Path, metadata: &Metadata) -> io::Result<()> {
             "安装目录下已有其他 data 文件夹，未修改其内容或权限。请改选单独的 OpenShell 安装目录。",
         ));
     }
-    secure(path)
+    Ok(())
 }
 
 fn import_previous(old: &Path, stage: &Path) -> io::Result<()> {
@@ -276,6 +291,23 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_removes_only_owned_install_data() {
+        let install = tempfile::tempdir().unwrap();
+        let data = prepare(install.path(), None).unwrap();
+        fs::create_dir(data.join("cache")).unwrap();
+        fs::write(data.join("cache/state"), "test cache").unwrap();
+        fs::write(install.path().join("keep.txt"), "unrelated").unwrap();
+
+        remove_install_data(install.path()).unwrap();
+        assert!(!data.exists());
+        assert_eq!(
+            fs::read_to_string(install.path().join("keep.txt")).unwrap(),
+            "unrelated"
+        );
+        remove_install_data(install.path()).unwrap();
+    }
+
+    #[test]
     fn leaves_an_unrelated_data_directory_untouched() {
         let install = tempfile::tempdir().unwrap();
         let data = install.path().join(DATA);
@@ -283,6 +315,10 @@ mod tests {
         fs::write(data.join("keep.txt"), "unrelated").unwrap();
         let error = prepare(install.path(), None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            remove_install_data(install.path()).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
         assert_eq!(
             fs::read_to_string(data.join("keep.txt")).unwrap(),
             "unrelated"
@@ -359,6 +395,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn uninstall_does_not_follow_links_inside_owned_data() {
+        let install = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let data = prepare(install.path(), None).unwrap();
+        fs::write(outside.path().join("keep.txt"), "unrelated").unwrap();
+        std::os::unix::fs::symlink(outside.path(), data.join("link")).unwrap();
+
+        remove_install_data(install.path()).unwrap();
+        assert!(!data.exists());
+        assert!(outside.path().join("keep.txt").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn refuse_linked_source_and_destination() {
         let install = tempfile::tempdir().unwrap();
         let old = tempfile::tempdir().unwrap();
@@ -367,6 +417,7 @@ mod tests {
         assert!(prepare(install.path(), Some(old.path())).is_err());
         std::os::unix::fs::symlink(other.path(), install.path().join(DATA)).unwrap();
         assert!(prepare(install.path(), None).is_err());
+        assert!(remove_install_data(install.path()).is_err());
         assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
     }
 }

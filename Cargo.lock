@@ -3132,6 +3132,7 @@ dependencies = [
  "openshell-diagnostics",
  "openshell-monitor",
  "openshell-ssh",
+ "rustix",
  "serde",
  "serde_json",
  "tauri",

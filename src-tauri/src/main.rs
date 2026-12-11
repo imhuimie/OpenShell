@@ -9,11 +9,23 @@ mod monitor;
 mod operations;
 mod session_logs;
 mod sftp;
+mod sftp_editor;
+mod sftp_local;
 mod trust;
 
 use tauri::Manager;
 
 fn main() {
+    #[cfg(all(windows, not(debug_assertions)))]
+    if std::env::args_os().skip(1).eq(["--remove-install-data"]) {
+        std::process::exit(
+            match install_directory().and_then(|dir| install_data::remove_install_data(&dir)) {
+                Ok(()) => 0,
+                Err(_) => 1,
+            },
+        );
+    }
+
     // WebView2's controller color is applied too late to prevent an initial white flash.
     #[cfg(windows)]
     std::env::set_var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "FF25293A");
@@ -34,6 +46,9 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(sftp::Connections::default())
+        .manage(sftp::Copies::default())
+        .manage(sftp_local::LocalRoots::default())
+        .manage(sftp_editor::Edits::default())
         .setup(|app| {
             let dir = app.path().app_local_data_dir()?;
             app.manage(bridge::Sessions::new(
@@ -65,8 +80,24 @@ fn main() {
             sftp::sftp_connect,
             sftp::sftp_disconnect,
             sftp::sftp_list,
+            sftp::sftp_create_directory,
+            sftp::sftp_rename,
             sftp::sftp_download,
-            sftp::sftp_cancel_download,
+            sftp::sftp_upload,
+            sftp::sftp_cancel_transfer,
+            sftp::sftp_delete,
+            sftp_local::sftp_local_choose,
+            sftp_local::sftp_local_list,
+            sftp_local::sftp_local_close,
+            sftp_local::sftp_local_create_directory,
+            sftp_local::sftp_local_rename,
+            sftp_local::sftp_local_delete,
+            sftp::sftp_copy,
+            sftp::sftp_cancel_copy,
+            sftp_editor::sftp_edit_open,
+            sftp_editor::sftp_edit_status,
+            sftp_editor::sftp_edit_upload,
+            sftp_editor::sftp_edit_close,
             monitor::monitor_collect,
             monitor::monitor_cancel,
             monitor::diagnostic_run,
@@ -76,18 +107,22 @@ fn main() {
 }
 
 #[cfg(all(windows, not(debug_assertions)))]
+fn install_directory() -> std::io::Result<std::path::PathBuf> {
+    std::env::current_exe()?
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .ok_or_else(|| std::io::Error::other("无法确定安装目录"))
+}
+
+#[cfg(all(windows, not(debug_assertions)))]
 fn use_install_data(config: &mut tauri::utils::config::Config) -> std::io::Result<()> {
-    use std::{env, io, path::PathBuf};
+    use std::{env, path::PathBuf};
     use tauri::utils::config::AppDirectoriesOverride;
 
-    let exe = env::current_exe()?;
-    let install = exe
-        .parent()
-        .ok_or_else(|| io::Error::other("无法确定安装目录"))?;
     let legacy = env::var_os("LOCALAPPDATA")
         .filter(|path| !path.is_empty())
         .map(|path| PathBuf::from(path).join(&config.identifier));
-    let data = install_data::prepare(install, legacy.as_deref())?;
+    let data = install_data::prepare(&install_directory()?, legacy.as_deref())?;
     env::set_var("WEBVIEW2_USER_DATA_FOLDER", &data);
     config.app.app_directories_override = Some(AppDirectoriesOverride::Root(data));
     Ok(())

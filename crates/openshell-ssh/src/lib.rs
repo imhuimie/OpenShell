@@ -5,7 +5,14 @@ pub mod sftp;
 
 pub use monitor::MonitorExec;
 
-use std::{collections::VecDeque, fmt, io::ErrorKind, net::Shutdown, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    fmt,
+    io::ErrorKind,
+    net::{IpAddr, Shutdown},
+    sync::Arc,
+    time::Duration,
+};
 
 use russh::{
     ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect, Preferred, client,
@@ -322,22 +329,48 @@ enum Credentials {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConnectionStage {
+    ResolveAddress,
+    ConnectTcp,
+    Handshake,
+    Authenticate,
+    OpenChannel,
+    RequestPty,
+    StartShell,
+}
+
 pub async fn open(
     endpoint: Endpoint,
     auth: Auth,
     size: TerminalSize,
     trust: HostTrust,
 ) -> Result<Session, Error> {
+    open_with_progress(endpoint, auth, size, trust, |_| {}).await
+}
+
+pub async fn open_with_progress(
+    endpoint: Endpoint,
+    auth: Auth,
+    size: TerminalSize,
+    trust: HostTrust,
+    mut progress: impl FnMut(ConnectionStage),
+) -> Result<Session, Error> {
     validate_size(size)?;
-    timeout(OPEN_TIMEOUT, open_session(endpoint, auth, size, trust))
-        .await
-        .map_err(|_| Error::SetupTimeout)?
+    timeout(
+        OPEN_TIMEOUT,
+        open_session(endpoint, auth, size, trust, &mut progress),
+    )
+    .await
+    .map_err(|_| Error::SetupTimeout)?
 }
 
 async fn authenticate(
     endpoint: Endpoint,
     auth: Auth,
     trust: HostTrust,
+    progress: &mut impl FnMut(ConnectionStage),
 ) -> Result<(client::Handle<HostVerifier>, String, SocketGuard), Error> {
     let credentials = match auth {
         Auth::Password(password) => Credentials::Password(Zeroizing::new(password)),
@@ -349,9 +382,22 @@ async fn authenticate(
     if endpoint.host.is_empty() || endpoint.port == 0 || endpoint.username.is_empty() {
         return Err(Error::InvalidEndpoint);
     }
-    let stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
-        .await
-        .map_err(|error| Error::Connect(error.kind()))?;
+    let stream = if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
+        progress(ConnectionStage::ConnectTcp);
+        TcpStream::connect((ip, endpoint.port)).await
+    } else {
+        progress(ConnectionStage::ResolveAddress);
+        let addresses: Vec<_> = tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+            .await
+            .map_err(|error| Error::Connect(error.kind()))?
+            .collect();
+        if addresses.is_empty() {
+            return Err(Error::Connect(ErrorKind::InvalidInput));
+        }
+        progress(ConnectionStage::ConnectTcp);
+        TcpStream::connect(addresses.as_slice()).await
+    }
+    .map_err(|error| Error::Connect(error.kind()))?;
     stream
         .set_nodelay(true)
         .map_err(|error| Error::Connect(error.kind()))?;
@@ -376,11 +422,13 @@ async fn authenticate(
         keepalive_interval: Some(Duration::from_secs(30)),
         ..client::Config::default()
     });
+    progress(ConnectionStage::Handshake);
     let mut client = client::connect_stream(config, stream, HostVerifier(trust.clone())).await?;
     let fingerprint = match trust {
         HostTrust::Known(fingerprint) | HostTrust::Confirmed(fingerprint) => fingerprint,
         HostTrust::Unknown => return Err(Error::Transport),
     };
+    progress(ConnectionStage::Authenticate);
     let authenticated = match credentials {
         Credentials::Password(mut password) => {
             client
@@ -420,8 +468,10 @@ async fn open_session(
     auth: Auth,
     size: TerminalSize,
     trust: HostTrust,
+    progress: &mut impl FnMut(ConnectionStage),
 ) -> Result<Session, Error> {
-    let (client, fingerprint, socket) = authenticate(endpoint, auth, trust).await?;
+    let (client, fingerprint, socket) = authenticate(endpoint, auth, trust, progress).await?;
+    progress(ConnectionStage::OpenChannel);
     let channel = client
         .channel_open_session()
         .await
@@ -446,6 +496,7 @@ async fn open_session(
         closed,
         _socket: socket,
     };
+    progress(ConnectionStage::RequestPty);
     session
         .write
         .inner
@@ -461,6 +512,7 @@ async fn open_session(
         )
         .await?;
     session.confirm_request(Error::PtyRejected).await?;
+    progress(ConnectionStage::StartShell);
     session.write.inner.channel.request_shell(true).await?;
     session.confirm_request(Error::ShellRejected).await?;
     Ok(session)

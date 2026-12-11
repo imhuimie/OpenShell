@@ -1,5 +1,5 @@
 import { isTauri } from '@tauri-apps/api/core';
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -10,8 +10,7 @@ import { Icon } from './icons';
 import { SessionLogs } from './session-logs';
 import { SftpWorkspace, type SftpWorkspaceHandle } from './sftp';
 import { useSnippets, SnippetsView, TerminalSnippets, type Snippet } from './vault-tools';
-import type { Address, SshWorkspace, Connection, Status } from './session';
-import './styles.css';
+import type { Address, SshWorkspace, Connection, ConnectionStage, SavedConnection, Status } from './session';
 
 const desktop = isTauri();
 const mac = /Mac/.test(navigator.platform);
@@ -30,6 +29,12 @@ const labels: Record<Status['type'], string> = {
   idle: '未连接', preparing: '正在准备', connecting: '正在连接', ready: '已连接',
   closing: '正在关闭', closeFailed: '关闭失败', cancelled: '已取消', disconnected: '已断开',
   closed: '会话已结束', error: '连接出错', unknownHost: '等待核对指纹', hostKeyChanged: '主机密钥已变更',
+};
+
+const stageLabels: Record<ConnectionStage | 'prepare', string> = {
+  prepare: '准备终端和凭据', resolveAddress: '解析主机地址', connectTcp: '建立 TCP 连接',
+  handshake: 'SSH 握手与主机密钥校验', authenticate: '验证登录凭据',
+  openChannel: '打开 SSH 会话通道', requestPty: '分配远程终端（PTY）', startShell: '启动远程 Shell',
 };
 
 type Tab = { id: string; title: string; host?: HostProfile; initial?: Partial<Address>; status: Status['type']; draft?: boolean; returnTo?: string | null };
@@ -75,6 +80,13 @@ function App() {
   const visibleTabs = tabs.filter((tab) => !tab.draft);
   const workspaceTabs = ['hosts', 'sftp', ...visibleTabs.map((tab) => tab.id)];
   const draftTrigger = useRef<HTMLElement | null>(null);
+  const preparedConnections = useRef(new Map<string, SavedConnection>());
+
+  const takePreparedConnection = useCallback((id: string) => {
+    const connection = preparedConnections.current.get(id);
+    preparedConnections.current.delete(id);
+    return connection;
+  }, []);
 
   function navigate(next: LibraryView | 'sftp') {
     if (draft || editingHost) return;
@@ -89,20 +101,32 @@ function App() {
     tabButtons.current.get('sftp')?.focus();
   }
 
-  function openTab(host?: HostProfile, initial?: Partial<Address>) {
-    if (!desktop || editingHost) return;
+  function openTab(host?: HostProfile, initial?: Partial<Address>, intent?: SavedConnection | 'options') {
+    if (!desktop || (editingHost && typeof intent !== 'object')) return;
     if (draft) { setSelected(draft.id); return; }
     if (tabs.length >= MAX_TABS) return;
     const id = crypto.randomUUID();
-    draftTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const prepared: SavedConnection | undefined = typeof intent === 'object' ? intent
+      : intent !== 'options' && host?.hasStoredCredential && !host.needsPassphrase ? {
+        type: 'saved', address: host, hostId: host.id, authMethod: host.authMethod, recordLog: false, loadAuth: async () => null,
+      } : undefined;
+    if (prepared) {
+      preparedConnections.current.set(id, prepared);
+      void loadTerminal().catch(() => {});
+    } else {
+      draftTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     setView('hosts');
-    setTabs((current) => [...current, { id, title: host?.name ?? '临时连接', status: 'idle', host, initial, draft: true, returnTo: selected }]);
+    setTabs((current) => [...current, {
+      id, title: host?.name ?? '临时连接', status: prepared ? 'preparing' : 'idle', host, initial, draft: !prepared, returnTo: selected,
+    }]);
     setSelected(id);
   }
 
   async function removeTab(id: string) {
     if (removing.includes(id)) return;
     setRemoving((current) => [...current, id]);
+    takePreparedConnection(id);
     const ok = await (panes.current.get(id)?.close() ?? true);
     setRemoving((current) => current.filter((closing) => closing !== id));
     if (!ok) {
@@ -111,9 +135,9 @@ function App() {
     }
     const tab = tabs.find((item) => item.id === id);
     const remaining = tabs.filter((item) => item.id !== id);
-    const fallback = tab?.draft
-      ? tab.returnTo === 'sftp' ? 'sftp' : remaining.find((item) => item.id === tab.returnTo)?.id
-      : remaining.find((item) => !item.draft)?.id;
+    const fallback = tab?.returnTo === 'sftp' ? 'sftp'
+      : tab?.returnTo === null ? null
+      : remaining.find((item) => item.id === tab?.returnTo)?.id ?? remaining.find((item) => !item.draft)?.id;
     setTabs((current) => current.filter((item) => item.id !== id));
     setSelected((current) => current === id ? fallback ?? null : current);
     if (selected === id) window.requestAnimationFrame(() => {
@@ -127,7 +151,7 @@ function App() {
     setTabs((current) => current.map((tab) => {
       if (tab.id !== id) return tab;
       const title = tab.host?.name ?? ('address' in status ? addressLabel(status.address) : tab.title);
-      const draft = tab.draft && status.type !== 'ready';
+      const draft = tab.draft && status.type === 'idle';
       return tab.status === status.type && tab.title === title && tab.draft === draft ? tab : { ...tab, status: status.type, title, draft };
     }));
   }, []);
@@ -187,7 +211,7 @@ function App() {
     <section className="session-area" aria-label="会话工作区">
       <div className="library-workspace" role="tabpanel" id="panel-library" aria-labelledby="tab-hosts" hidden={!showLibrary}>
         <HostLibrary onEditorChange={setEditingHost} desktop={desktop} view={view} navigate={navigate} snippets={<SnippetsView {...snippetStore} />} logs={<SessionLogs desktop={desktop} />}
-          openManual={(initial) => openTab(undefined, initial)} openHost={openTab} openFiles={openFiles} selectedHostId={draft?.host?.id} connecting={!!draft}
+          openManual={(initial) => openTab(undefined, initial)} openHost={(host, intent) => openTab(host, undefined, intent)} openFiles={openFiles} selectedHostId={draft?.host?.id} connecting={!!draft}
           openHostIds={new Set(tabs.flatMap((tab) => tab.host ? [tab.host.id] : []))} atCapacity={tabs.length >= MAX_TABS} />
         <div ref={setDraftMount} className="draft-slot" />
       </div>
@@ -196,17 +220,20 @@ function App() {
         tabButtons.current.get('hosts')?.focus();
       }} />
       {tabs.map((tab) => <SessionPane key={tab.id} tab={tab} active={selected === tab.id} panes={panes.current} updateTab={updateTab}
-        draftMount={draftMount} snippets={snippetStore.snippets} onManageSnippets={() => navigate('snippets')} dismissDraft={() => { void removeTab(tab.id); }} />)}
+        draftMount={draftMount} takePreparedConnection={takePreparedConnection} snippets={snippetStore.snippets} onManageSnippets={() => navigate('snippets')}
+        closeTab={() => { void removeTab(tab.id); }} removing={removing.includes(tab.id)} />)}
     </section>
   </main>;
 }
 
-function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, snippets, onManageSnippets }: {
-  tab: Tab; active: boolean; panes: Map<string, Pick<SshWorkspace, 'close'>>; updateTab: (id: string, status: Status) => void; dismissDraft: () => void;
-  draftMount: HTMLElement | null; snippets: Snippet[]; onManageSnippets: () => void;
+function SessionPane({ tab, active, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets }: {
+  tab: Tab; active: boolean; panes: Map<string, Pick<SshWorkspace, 'close'>>; updateTab: (id: string, status: Status) => void;
+  takePreparedConnection: (id: string) => SavedConnection | undefined;
+  draftMount: HTMLElement | null; snippets: Snippet[]; onManageSnippets: () => void; closeTab: () => void; removing: boolean;
 }) {
   const { id, host } = tab;
-  const [status, setStatus] = useState<Status>({ type: 'idle' });
+  const [status, setStatus] = useState<Status>(() => tab.status === 'preparing' && host ? { type: 'preparing', address: host } : { type: 'idle' });
+  const [stages, setStages] = useState<ConnectionStage[]>([]);
   const [overflow, setOverflow] = useState(false);
   const [hasHistory, setHasHistory] = useState(false);
   const [method, setMethod] = useState<AuthMethod>(host?.authMethod ?? 'password');
@@ -224,7 +251,6 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
   const terminalHost = useRef<HTMLDivElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const workspace = useRef<SshWorkspace | null>(null);
-  const fingerprintHeading = useRef<HTMLHeadingElement>(null);
   const connection = useRef<Connection | null>(null);
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -232,6 +258,8 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
   const setSessionStatus = useCallback((next: Status) => {
     if (next.type === 'ready') { setHasHistory(true); setReconnect(false); setRecordLog(false); }
     if (next.type === 'preparing') {
+      setReconnect(false);
+      setStages([]);
       setHasHistory(false);
       setMonitorSession(null);
       setMonitorExpanded(false);
@@ -266,7 +294,8 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
       try {
         const { SshWorkspace } = await loadTerminal();
         if (connection.current !== next || !terminalHost.current) return;
-        const controller = new SshWorkspace(terminalHost.current, setSessionStatus, setOverflow, mac, setLogWarning);
+        const controller = new SshWorkspace(terminalHost.current, setSessionStatus,
+          (stage) => setStages((current) => [...current, stage]), setOverflow, mac, setLogWarning);
         controller.setActive(activeRef.current);
         workspace.current = controller;
       } catch {
@@ -277,29 +306,31 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
     await workspace.current.connect(next, fingerprint);
   }
 
+  const startPrepared = useEffectEvent(() => {
+    const next = takePreparedConnection(id);
+    if (next) void startConnection(next);
+  });
+  useEffect(() => { if (active) startPrepared(); }, [active]);
   useEffect(() => { workspace.current?.setActive(active); }, [active]);
 
   const checkingFingerprint = status.type === 'unknownHost';
-  useEffect(() => { if (active && checkingFingerprint) fingerprintHeading.current?.focus(); }, [active, checkingFingerprint]);
-
   const busy = status.type === 'preparing' || status.type === 'connecting' || status.type === 'ready'
     || status.type === 'closing' || status.type === 'closeFailed';
-  const cancelLabel = status.type === 'ready' ? '断开连接' : status.type === 'closeFailed' ? '重试关闭' : '取消连接';
-  const showConnection = tab.draft || status.type === 'unknownHost';
+  const connecting = status.type === 'preparing' || status.type === 'connecting' || status.type === 'closing';
   const activeAddress = 'address' in status ? status.address : host;
   const previousAddress = !host ? activeAddress ?? tab.initial : undefined;
 
   function dismissConnection() {
-    if (tab.draft) dismissDraft();
+    if (tab.draft) closeTab();
     else {
-      if (checkingFingerprint) setSessionStatus({ type: 'cancelled', address: status.address });
-      else if (busy) void closeSession();
+      if (busy) void closeSession();
       setRecordLog(false);
       setReconnect(false);
     }
   }
 
-  const drawerVisible = active && (showConnection || (reconnect && status.type !== 'ready'));
+  const drawerVisible = active && (tab.draft || (reconnect && !busy));
+  const connectionError = status.type === 'error' || status.type === 'closeFailed' || status.type === 'hostKeyChanged';
   useEffect(() => {
     if (!drawerVisible || checkingFingerprint || busy) return;
     const field = formRef.current?.querySelector<HTMLElement>('input[name=host], input[name=password], input[name=privateKey], input[name=storedKeyPassphrase]');
@@ -329,15 +360,15 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
 
   const formId = `connection-form-${id}`;
   const connectionDrawer = <DismissibleDrawer className="connection side-drawer" aria-labelledby={`connection-title-${id}`} hidden={!drawerVisible}
-    dismiss={dismissConnection} lockOutside={busy || checkingFingerprint}>
+    dismiss={dismissConnection} lockOutside={busy}>
       <div className="drawer-header">
         <h2 id={`connection-title-${id}`}>{host ? '主机详情' : '新建 SSH 连接'}</h2>
         <button className="icon-button drawer-close" type="button" aria-label="关闭连接面板" disabled={status.type === 'closing'} onClick={dismissConnection}><Icon name="collapse" size={19} /></button>
       </div>
       <div className="drawer-body">
         <div className="drawer-vault"><Icon name="vault" />本地工作区</div>
-        <form id={formId} ref={formRef} onSubmit={submit} hidden={checkingFingerprint} onChange={() => setValidation('')}>
-          <fieldset className="form-fields" disabled={!desktop || busy || checkingFingerprint}>
+        <form id={formId} ref={formRef} onSubmit={submit} onChange={() => setValidation('')}>
+          <fieldset className="form-fields" disabled={!desktop || busy}>
             <div className="drawer-section"><h3>地址</h3>
               {host ? <div className="address-entry"><span className="item-icon"><Icon name="server" size={18} /></span><span className="field-display" title={addressLabel(host)}>{addressLabel(host)}</span></div> : <AddressFields initial={previousAddress} />}
             </div>
@@ -361,20 +392,6 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
           </fieldset>
           {validation && <p className="field-error" role="alert">{validation}</p>}
         </form>
-        {status.type === 'unknownHost' && <section className="notice warning" aria-labelledby={`fingerprint-title-${id}`}>
-          <h2 ref={fingerprintHeading} id={`fingerprint-title-${id}`} tabIndex={-1}>确认主机指纹</h2>
-          <p>首次连接 <b>{addressLabel(status.address)}</b>。请通过独立可信的渠道向管理员核对完整指纹，不一致就不要连接。</p>
-          <code className="fingerprint">{status.fingerprint}</code>
-          <div className="notice-actions">
-            <button className="button primary" type="button" onClick={() => {
-              if (connection.current) void startConnection(connection.current, status.fingerprint);
-            }}>信任并重新连接</button>
-            <button className="button secondary" type="button" onClick={() => {
-              setValidation(''); setSessionStatus({ type: 'cancelled', address: status.address });
-              window.requestAnimationFrame(() => formRef.current?.querySelector<HTMLInputElement>('input:not([disabled])')?.focus());
-            }}>取消</button>
-          </div>
-        </section>}
         {status.type === 'hostKeyChanged' && <section className="notice danger" role="alert">
           <h2>连接已阻止</h2>
           <p>已信任的主机密钥与本次连接不符。请先向管理员核实地址和密钥变更；本应用不会覆盖原记录。</p>
@@ -383,39 +400,36 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
         </section>}
         {(status.type === 'error' || status.type === 'closeFailed') && <p className="notice danger" role="alert">{status.message}</p>}
         {status.type === 'closed' && <p className="notice" role="status">远程会话已结束{status.code === null ? '。' : `，退出码 ${status.code}。`}</p>}
-        {busy && !checkingFingerprint && <p className="hint" role="status">{labels[status.type]}…</p>}
       </div>
-      {!checkingFingerprint && <div className="drawer-footer">
-        {busy ? <button className="button secondary drawer-wide" type="button" disabled={status.type === 'closing'} onClick={() => { void closeSession(); }}>
-          {status.type === 'closing' ? '正在关闭…' : cancelLabel}
-        </button> : <>
-          <button className="button secondary" type="button" onClick={dismissConnection}>取消</button>
-          <button className="button primary" type="submit" form={formId} disabled={!desktop}>{status.type === 'idle' ? '连接' : '重试连接'}</button>
-        </>}
-      </div>}
+      <div className="drawer-footer">
+        <button className="button primary" type="submit" form={formId} disabled={!desktop || busy}>
+          {reconnect ? '重试连接' : '连接'}
+        </button>
+      </div>
   </DismissibleDrawer>;
 
-  const showTools = !tab.draft && toolsOpen && !monitorExpanded;
+  const showTransition = !hasHistory && (connecting || checkingFingerprint || connectionError || status.type === 'cancelled');
+  const showTools = !tab.draft && toolsOpen && !monitorExpanded && !showTransition;
   return <section className={`session-pane${tab.draft ? ' session-draft' : ''}`} role={tab.draft ? undefined : 'tabpanel'} aria-labelledby={tab.draft ? undefined : `tab-${id}`} id={`panel-${id}`} hidden={!active}>
     <div className={`session-grid${monitorSession ? ' monitor-open' : ''}${monitorSession && monitorExpanded ? ' monitor-expanded' : ''}${showTools ? ' terminal-tools-open' : ''}`}>
       {tab.draft ? draftMount && createPortal(connectionDrawer, draftMount) : connectionDrawer}
       <section className="terminal-panel" aria-label="SSH 终端" aria-hidden={tab.draft ? true : undefined}>
-        {!tab.draft && (status.type !== 'ready' || !toolsOpen) && <div className="terminal-toolbar">
+        {!tab.draft && !showTransition && (status.type !== 'ready' || !toolsOpen) && <div className="terminal-toolbar">
           <span className={`status ${tone(status.type)}`} role="status"><span className="status-dot" />{labels[status.type]}</span>
           <div className="terminal-actions">
-            {!busy && <button className="terminal-button" type="button" onClick={() => setReconnect(true)}>重新连接</button>}
+            {!busy && !checkingFingerprint && <button className="terminal-button" type="button" onClick={() => setReconnect(true)}>重新连接</button>}
             {status.type === 'closeFailed' && <button className="terminal-button" type="button" onClick={() => { void closeSession(); }}>重试关闭</button>}
             {!toolsOpen && <button className="terminal-button" type="button" aria-label="终端侧栏" title="打开终端侧栏" onClick={() => setToolsOpen(true)}><Icon name="panel" /></button>}
           </div>
         </div>}
         {logWarning && <div className="terminal-log-warning" role="alert"><span>{logWarning}</span><button className="terminal-button" type="button" onClick={() => setLogWarning('')}>知道了</button></div>}
         <div className="terminal-body">
-          <div className="terminal-mount" ref={terminalHost} />
+          <div className="terminal-mount" ref={terminalHost} inert={showTransition} />
           {status.type === 'closed' && <p className="terminal-ended" role="status">远程会话已结束{status.code === null ? '。' : `，退出码 ${status.code}。`}</p>}
-          {!hasHistory && ['preparing', 'connecting', 'closing'].includes(status.type) && <div className="terminal-empty" aria-hidden="true">
-            <span className="waiting-ring" /><h3>{labels[status.type]}…</h3>
-            <p>{status.type === 'connecting' ? '正在核对主机身份并等待远程终端。' : status.type === 'closing' ? '正在关闭本次连接。' : '正在准备本次连接所需的认证信息。'}</p>
-          </div>}
+          {showTransition && activeAddress && <ConnectionTransition id={id} title={host?.name ?? 'SSH 连接'} address={activeAddress}
+            status={status} stages={stages} active={active} removing={removing} close={closeTab} retry={() => setReconnect(true)}
+            confirm={(fingerprint) => { if (connection.current) void startConnection(connection.current, fingerprint); }} />}
+          {hasHistory && connectionError && !drawerVisible && <div className="terminal-connection-error"><ConnectionError status={status} /></div>}
           {overflow && <div className="input-notice" role="alert">
             <span>输入过大或缓冲已满，本次输入未发送。请等待后分段重试。</span>
             <button type="button" onClick={() => workspace.current?.dismissOverflow()}>知道了</button>
@@ -454,6 +468,79 @@ function SessionPane({ tab, active, panes, updateTab, dismissDraft, draftMount, 
       </section>}
     </div>
   </section>;
+}
+
+function ConnectionTransition({ id, title, address, status, stages, active, removing, close, retry, confirm }: {
+  id: string; title: string; address: Address; status: Status; stages: readonly ConnectionStage[];
+  active: boolean; removing: boolean; close: () => void; retry: () => void; confirm: (fingerprint: string) => void;
+}) {
+  const [logsOpen, setLogsOpen] = useState(false);
+  const fingerprintHeading = useRef<HTMLHeadingElement>(null);
+  const checkingFingerprint = status.type === 'unknownHost';
+  useEffect(() => { if (active && checkingFingerprint) fingerprintHeading.current?.focus(); }, [active, checkingFingerprint]);
+
+  const failed = status.type === 'error' || status.type === 'closeFailed' || status.type === 'hostKeyChanged';
+  const running = status.type === 'preparing' || status.type === 'connecting';
+  const current = stages.at(-1) ?? 'prepare';
+  const terminalStage = current === 'requestPty' || current === 'startShell';
+  const currentLabel = running ? `正在${stageLabels[current]}`
+    : failed && status.type !== 'closeFailed' ? `${stageLabels[current]}失败` : labels[status.type];
+  const phaseState = failed ? 'failed' : checkingFingerprint ? 'waiting' : running ? 'running' : 'stopped';
+  return <section className="connection-transition" aria-label="SSH 连接进度">
+    <div className="connection-summary">
+      <div className="connection-heading">
+        <span className="connection-host-icon"><Icon name="server" size={23} /></span>
+        <div className="connection-endpoint">
+          <h3>{title}</h3>
+          <p className="connection-target">SSH {addressLabel(address)}</p>
+        </div>
+        <button className="connection-button" type="button" aria-expanded={logsOpen} aria-controls={`connection-log-${id}`}
+          onClick={() => setLogsOpen((open) => !open)}>{logsOpen ? '收起日志' : '显示日志'}</button>
+      </div>
+      <div className="connection-route" data-state={phaseState} data-terminal-stage={terminalStage} aria-hidden="true">
+        <span className="connection-route-node" data-current={!terminalStage}>
+          <Icon name={checkingFingerprint ? 'fingerprint' : failed && !terminalStage ? 'close' : terminalStage ? 'check' : 'unlink'} size={14} />
+        </span>
+        <span className="connection-route-line" />
+        <span className="connection-route-node" data-current={terminalStage}>
+          <Icon name={failed && terminalStage ? 'close' : 'terminal'} size={15} />
+        </span>
+      </div>
+      <p className="connection-phase" data-state={phaseState} role="status">{currentLabel}</p>
+      <div className="connection-actions">
+        <button className="connection-button" type="button" disabled={removing || status.type === 'closing'} onClick={close}>
+          {status.type === 'closeFailed' ? '重试关闭' : removing ? '正在关闭' : '关闭'}
+        </button>
+        {((failed && status.type !== 'closeFailed') || status.type === 'cancelled') && <button className="connection-button" type="button" disabled={removing} onClick={retry}>重新连接</button>}
+      </div>
+      {status.type === 'unknownHost' && <section className="notice warning connection-fingerprint" aria-labelledby={`fingerprint-title-${id}`}>
+        <h4 ref={fingerprintHeading} id={`fingerprint-title-${id}`} tabIndex={-1}>确认主机指纹</h4>
+        <p>请通过独立可信的渠道向管理员核对完整指纹，不一致就不要连接。确认前不会验证登录凭据。</p>
+        <code className="fingerprint">{status.fingerprint}</code>
+        <button className="button primary" type="button" disabled={removing} onClick={() => confirm(status.fingerprint)}>信任并重新连接</button>
+      </section>}
+      {failed && <ConnectionError status={status} />}
+      <ol id={`connection-log-${id}`} className="connection-log" aria-label="连接阶段" hidden={!logsOpen}>
+        {(['prepare', ...stages] as const).map((stage, index) => {
+          const previous = index < stages.length;
+          return <li key={stage} data-state={previous ? 'done' : phaseState} aria-current={previous ? undefined : 'step'}>
+            <Icon name={previous ? 'check' : failed ? 'close' : checkingFingerprint ? 'fingerprint' : 'clock'} size={15} />
+            <span>{stageLabels[stage]}</span><span className="connection-stage-label">{previous ? '已完成' : running ? '进行中' : labels[status.type]}</span>
+          </li>;
+        })}
+      </ol>
+    </div>
+  </section>;
+}
+
+function ConnectionError({ status }: { status: Extract<Status, { type: 'error' | 'closeFailed' | 'hostKeyChanged' }> }) {
+  return <div className="connection-error" role="alert">
+    <h4><Icon name="info" />{status.type === 'hostKeyChanged' ? '连接已阻止' : labels[status.type]}</h4>
+    {status.type === 'hostKeyChanged' ? <>
+      <p>请向管理员核实主机密钥变更。OpenShell 不会覆盖已信任的指纹。</p>
+      <dl><dt>已信任指纹</dt><dd><code>{status.expected}</code></dd><dt>本次收到的指纹</dt><dd><code>{status.actual}</code></dd></dl>
+    </> : <p>{status.message}</p>}
+  </div>;
 }
 
 createRoot(document.getElementById('root')!).render(<App />);

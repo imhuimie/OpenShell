@@ -9,7 +9,7 @@ openshell-monitor = { path = "../openshell-monitor" }
 russh = { version = "0.66.1", default-features = false, features = ["ring", "cipher-aes-gcm", "cipher-aes-ctr", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption"] }
 russh-sftp = { version = "=4.0.0", features = ["raw-string"] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "net", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "sync", "time"] }
 zeroize = "1"
 
 [dev-dependencies]

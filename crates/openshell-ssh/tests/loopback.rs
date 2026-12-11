@@ -2,8 +2,8 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use openshell_monitor::{MAX_STDERR_BYTES, MonitorErrorKind, Request, Response};
 use openshell_ssh::{
-    Auth, Endpoint, Error, HostTrust, KeyAlgorithm, Session, SessionEvent, TerminalSize,
-    generate_key, open, sftp,
+    Auth, ConnectionStage, Endpoint, Error, HostTrust, KeyAlgorithm, Session, SessionEvent,
+    TerminalSize, generate_key, open, open_with_progress, sftp,
 };
 use russh::{
     Channel, ChannelId, Pty,
@@ -200,7 +200,6 @@ impl server::Handler for Handler {
         self.sftp_channel = Some(id);
         session.channel_success(id)?;
         let mut child = tokio::process::Command::new(executable)
-            .arg("-R")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true)
@@ -524,7 +523,7 @@ async fn sftp_checks_host_before_auth_and_reports_subsystem_refusal() {
 
 #[tokio::test]
 #[ignore = "requires the OpenSSH sftp-server executable"]
-async fn real_openssh_sftp_browses_and_reads_while_terminal_and_monitor_are_independent() {
+async fn real_openssh_sftp_manages_files_while_terminal_and_monitor_are_independent() {
     let executable = std::env::var_os("OPENSHELL_TEST_SFTP_SERVER")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| "/usr/lib/openssh/sftp-server".into());
@@ -561,7 +560,9 @@ async fn real_openssh_sftp_browses_and_reads_while_terminal_and_monitor_are_inde
         directory
             .entries
             .iter()
-            .any(|entry| entry.name == "测试.bin" && entry.kind == sftp::EntryKind::File)
+            .any(|entry| entry.name == "测试.bin"
+                && entry.kind == sftp::EntryKind::File
+                && entry.modified.is_some())
     );
     #[cfg(unix)]
     assert!(
@@ -594,6 +595,265 @@ async fn real_openssh_sftp_browses_and_reads_while_terminal_and_monitor_are_inde
     within(client.close_file(remote)).await.unwrap();
     assert_eq!(copied, expected);
 
+    let path = directory.path.as_str();
+    within(client.create_directory(path, "新目录"))
+        .await
+        .unwrap();
+    assert!(
+        within(client.create_directory(path, "../bad"))
+            .await
+            .is_err()
+    );
+    assert!(
+        within(client.rename(path, "新目录", "child"))
+            .await
+            .is_err()
+    );
+    within(client.rename(path, "新目录", "归档")).await.unwrap();
+    assert!(folder.path().join("归档").is_dir());
+
+    let mut progress = Vec::new();
+    assert!(
+        within(client.upload(
+            path,
+            "上传.bin",
+            ".full.part",
+            &expected[..],
+            expected.len() as u64,
+            std::future::pending(),
+            |sent| {
+                assert!(!folder.path().join("上传.bin").exists());
+                progress.push(sent);
+                Ok(())
+            },
+        ))
+        .await
+        .unwrap()
+    );
+    assert_eq!(progress.last(), Some(&(expected.len() as u64)));
+    assert!(progress.len() > 1);
+    assert_eq!(
+        std::fs::read(folder.path().join("上传.bin")).unwrap(),
+        expected
+    );
+    assert!(!folder.path().join(".full.part").exists());
+    within(client.rename(path, "上传.bin", "完成.bin"))
+        .await
+        .unwrap();
+
+    let protected = folder.path().join("测试.bin");
+    assert!(
+        within(client.upload(
+            path,
+            "测试.bin",
+            ".conflict.part",
+            &b"different"[..],
+            9,
+            std::future::pending(),
+            |_| Ok(())
+        ))
+        .await
+        .is_err()
+    );
+    assert_eq!(std::fs::read(&protected).unwrap(), expected);
+    assert!(!folder.path().join(".conflict.part").exists());
+    #[cfg(unix)]
+    assert!(
+        within(client.upload(
+            path,
+            "link",
+            ".link.part",
+            &b"different"[..],
+            9,
+            std::future::pending(),
+            |_| Ok(())
+        ))
+        .await
+        .is_err()
+    );
+
+    let race = folder.path().join("race");
+    let mut created = false;
+    assert!(
+        within(client.upload(
+            path,
+            "race",
+            ".race.part",
+            &expected[..],
+            expected.len() as u64,
+            std::future::pending(),
+            |_| {
+                if !created {
+                    std::fs::write(&race, b"keep").unwrap();
+                    created = true;
+                }
+                Ok(())
+            },
+        ))
+        .await
+        .is_err()
+    );
+    assert_eq!(std::fs::read(race).unwrap(), b"keep");
+    assert!(!folder.path().join(".race.part").exists());
+
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    let mut cancel = Some(cancel);
+    assert!(
+        !within(client.upload(
+            path,
+            "cancelled",
+            ".cancel.part",
+            &expected[..],
+            expected.len() as u64,
+            async {
+                cancelled.await.unwrap();
+            },
+            |_| {
+                if let Some(cancel) = cancel.take() {
+                    cancel.send(()).unwrap();
+                }
+                Ok(())
+            },
+        ))
+        .await
+        .unwrap()
+    );
+    assert!(!folder.path().join("cancelled").exists());
+    assert!(!folder.path().join(".cancel.part").exists());
+    assert!(
+        within(client.upload(
+            path,
+            "empty",
+            ".empty.part",
+            &[][..],
+            0,
+            std::future::pending(),
+            |_| Ok(())
+        ))
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        std::fs::metadata(folder.path().join("empty"))
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(
+        within(client.upload(
+            path,
+            "short",
+            ".short.part",
+            &b"x"[..],
+            2,
+            std::future::pending(),
+            |_| Ok(())
+        ))
+        .await
+        .is_err()
+    );
+    assert!(!folder.path().join("short").exists());
+    assert!(!folder.path().join(".short.part").exists());
+
+    assert!(client.can_replace());
+    assert!(
+        within(client.upload_replacing_checked(
+            path,
+            "完成.bin",
+            ".confirm.part",
+            &b"wrong"[..],
+            5,
+            std::future::pending(),
+            |_| Ok(()),
+            std::future::ready(Err("stale edit".into())),
+        ))
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        std::fs::read(folder.path().join("完成.bin")).unwrap(),
+        expected
+    );
+    assert!(!folder.path().join(".confirm.part").exists());
+    assert!(
+        within(client.upload_replacing_checked(
+            path,
+            "完成.bin",
+            ".replace.part",
+            &b"new"[..],
+            3,
+            std::future::pending(),
+            |_| Ok(()),
+            std::future::ready(Ok(())),
+        ))
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        std::fs::read(folder.path().join("完成.bin")).unwrap(),
+        b"new"
+    );
+    assert!(!folder.path().join(".replace.part").exists());
+
+    within(client.create_private_directory(path, ".staged"))
+        .await
+        .unwrap();
+    within(client.rename(path, ".staged", "public"))
+        .await
+        .unwrap();
+    std::fs::write(folder.path().join("public/child"), b"keep").unwrap();
+    assert!(within(client.delete(path, "public")).await.is_err());
+    within(client.delete(&format!("{path}/public"), "child"))
+        .await
+        .unwrap();
+    within(client.delete(path, "public")).await.unwrap();
+    assert!(!folder.path().join("public").exists());
+
+    let remote_folder = tempfile::tempdir().unwrap();
+    let mut second = Server::start_with_subsystem(
+        Shell::Echo,
+        None,
+        Some(
+            std::env::var_os("OPENSHELL_TEST_SFTP_SERVER")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| "/usr/lib/openssh/sftp-server".into()),
+        ),
+    )
+    .await;
+    let target = within(sftp::open(
+        second.endpoint.clone(),
+        password(),
+        HostTrust::Known(second.fingerprint.clone()),
+    ))
+    .await
+    .unwrap();
+    second.event(Event::Auth(0)).await;
+    second.event(Event::Sftp(0)).await;
+    assert!(!client.same_server(&target));
+    let original = within(client.open_file(file.to_str().unwrap()))
+        .await
+        .unwrap();
+    assert!(
+        within(target.upload_chunks(
+            remote_folder.path().to_str().unwrap(),
+            "copy.bin",
+            ".copy.part",
+            original.size,
+            std::future::pending(),
+            |offset| client.read_chunk(&original, offset),
+            |_| Ok(()),
+            false,
+            std::future::ready(Ok(())),
+        ))
+        .await
+        .unwrap()
+    );
+    within(client.close_file(original)).await.unwrap();
+    assert_eq!(
+        std::fs::read(remote_folder.path().join("copy.bin")).unwrap(),
+        expected
+    );
+
     let mut terminal = server.known().await;
     output(&mut terminal, b"ready").await;
     let opened = within(client.open_file(file.to_str().unwrap()))
@@ -620,6 +880,83 @@ async fn output(session: &mut Session, expected: &[u8]) {
         bytes.extend(chunk);
     }
     assert_eq!(bytes, expected);
+}
+
+#[tokio::test]
+async fn reports_real_connection_stages_and_stops_at_the_failed_operation() {
+    use ConnectionStage::*;
+
+    for (shell, auth, last_stage) in [
+        (Shell::Echo, password(), StartShell),
+        (Shell::Echo, password(), Handshake),
+        (
+            Shell::Echo,
+            Auth::Password("rejected fixture password".into()),
+            Authenticate,
+        ),
+        (Shell::RejectPty, password(), RequestPty),
+        (Shell::DenyStart, password(), StartShell),
+    ] {
+        let server = Server::start(shell, None).await;
+        let mut endpoint = server.endpoint.clone();
+        endpoint.host = "localhost".into();
+        let trust = if last_stage == Handshake {
+            HostTrust::Unknown
+        } else {
+            HostTrust::Known(server.fingerprint.clone())
+        };
+        let mut stages = Vec::new();
+        let result = within(open_with_progress(endpoint, auth, SIZE, trust, |stage| {
+            stages.push(stage);
+        }))
+        .await;
+        let ordered = [
+            ResolveAddress,
+            ConnectTcp,
+            Handshake,
+            Authenticate,
+            OpenChannel,
+            RequestPty,
+            StartShell,
+        ];
+        let last = ordered
+            .iter()
+            .position(|stage| *stage == last_stage)
+            .unwrap();
+        assert_eq!(stages, ordered[..=last]);
+        match (shell, last_stage) {
+            (_, Handshake) => assert_eq!(
+                result.err(),
+                Some(Error::UnknownHost {
+                    fingerprint: server.fingerprint.clone()
+                })
+            ),
+            (_, Authenticate) => assert_eq!(result.err(), Some(Error::AuthenticationRejected)),
+            (Shell::RejectPty, _) => assert_eq!(result.err(), Some(Error::PtyRejected)),
+            (Shell::DenyStart, _) => assert_eq!(result.err(), Some(Error::ShellRejected)),
+            _ => within(result.unwrap().close()).await,
+        }
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let endpoint = Endpoint {
+        host: address.ip().to_string(),
+        port: address.port(),
+        username: "test".into(),
+    };
+    let mut stages = Vec::new();
+    let result = within(open_with_progress(
+        endpoint,
+        password(),
+        SIZE,
+        HostTrust::Unknown,
+        |stage| stages.push(stage),
+    ))
+    .await;
+    assert!(matches!(result, Err(Error::Connect(_))));
+    assert_eq!(stages, [ConnectTcp]);
 }
 
 #[tokio::test]

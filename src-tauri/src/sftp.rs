@@ -1,14 +1,16 @@
 use crate::{
     bridge::{SavedHostRequest, Sessions},
     hosts::HostStore,
+    sftp_local::{LocalRoot, LocalRoots, LocalWriteDir},
 };
 use openshell_ssh::{
-    sftp::{self, Directory, Sftp},
+    sftp::{self, Directory, EntryKind, Sftp},
     Error,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    ops::AsyncFnOnce,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -16,7 +18,7 @@ use std::{
 use tauri::{ipc::Channel, State};
 use tauri_plugin_dialog::DialogExt;
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     sync::{oneshot, Semaphore},
     time::Instant,
 };
@@ -25,15 +27,24 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 const MAX_CONNECTIONS: usize = 4;
+const MAX_COPY_DEPTH: usize = 32;
+const MAX_COPY_ENTRIES: usize = 2_000;
+const MAX_STAGING_DIRECTORIES: usize = 96;
+const COPY_CHUNK: usize = 32 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 const CANCELLED: &str = "SFTP 连接已关闭。";
+const COPY_SOURCE_CLOSED: &str = "SFTP 源连接已关闭。";
+const COPY_TARGET_CLOSED: &str = "SFTP 目标连接已关闭。";
 
 #[derive(Default)]
 pub(crate) struct Connections(Mutex<HashMap<Uuid, Arc<Connection>>>);
 
+#[derive(Default)]
+pub(crate) struct Copies(Mutex<Option<(Uuid, CancellationToken)>>);
+
 struct Connection {
     closed: CancellationToken,
-    ready: Mutex<Option<Sftp>>,
+    ready: Mutex<Option<Arc<Sftp>>>,
     operation: Semaphore,
     transfer: Mutex<Option<(Uuid, CancellationToken)>>,
 }
@@ -128,7 +139,7 @@ pub(crate) async fn sftp_connect(
             Err(error) => return Err(error.to_string()),
         };
         let directory = client.list(".").await?;
-        *connection.ready.lock().unwrap() = Some(client);
+        *connection.ready.lock().unwrap() = Some(Arc::new(client));
         Ok(ConnectResult::Ready { directory })
     };
     let result = tokio::select! {
@@ -161,7 +172,97 @@ pub(crate) async fn sftp_list(
     id: Uuid,
     path: String,
 ) -> Result<Directory, String> {
+    browse(state.get(id)?.as_ref(), async |client| {
+        client.list(&path).await
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn sftp_create_directory(
+    state: State<'_, Connections>,
+    id: Uuid,
+    directory: String,
+    name: String,
+) -> Result<(), String> {
+    browse(state.get(id)?.as_ref(), async |client| {
+        client.create_directory(&directory, &name).await
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn sftp_rename(
+    state: State<'_, Connections>,
+    id: Uuid,
+    directory: String,
+    name: String,
+    new_name: String,
+) -> Result<(), String> {
+    browse(state.get(id)?.as_ref(), async |client| {
+        client.rename(&directory, &name, &new_name).await
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn sftp_delete(
+    state: State<'_, Connections>,
+    id: Uuid,
+    directory: String,
+    name: String,
+) -> Result<(), String> {
+    browse(state.get(id)?.as_ref(), async |client| {
+        client.delete(&directory, &name).await
+    })
+    .await
+}
+
+pub(crate) fn connection_token(state: &Connections, id: Uuid) -> Result<CancellationToken, String> {
+    Ok(state.get(id)?.closed.child_token())
+}
+
+pub(crate) fn connection_is_live(state: &Connections, id: Uuid) -> bool {
+    state.get(id).is_ok_and(|conn| {
+        !conn.closed.is_cancelled()
+            && !conn
+                .ready
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|client| client.is_closed())
+    })
+}
+
+pub(crate) async fn with_edit_connection<T>(
+    state: &Connections,
+    id: Uuid,
+    run: impl AsyncFnOnce(&Sftp, &CancellationToken) -> Result<T, String>,
+) -> Result<T, String> {
     let connection = state.get(id)?;
+    let _operation = connection
+        .operation
+        .try_acquire()
+        .map_err(|_| "SFTP 正在执行另一项操作。")?;
+    let client = connection
+        .ready
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|client| !client.is_closed())
+        .cloned()
+        .ok_or(CANCELLED)?;
+    let result = run(&client, &connection.closed).await;
+    if client.is_closed() {
+        connection.closed.cancel();
+    }
+    result
+}
+
+async fn browse<T>(
+    connection: &Connection,
+    run: impl AsyncFnOnce(&Sftp) -> Result<T, String>,
+) -> Result<T, String> {
     let _operation = connection
         .operation
         .try_acquire()
@@ -170,7 +271,7 @@ pub(crate) async fn sftp_list(
     let result = tokio::select! {
         biased;
         _ = connection.closed.cancelled() => return Err(CANCELLED.into()),
-        result = client.list(&path) => result,
+        result = run(&client) => result,
     };
     if client.is_closed() {
         return Err(CANCELLED.into());
@@ -179,16 +280,709 @@ pub(crate) async fn sftp_list(
     result
 }
 
-#[derive(Serialize)]
-pub(crate) struct Progress {
-    received: u64,
-    total: Option<u64>,
+#[derive(Deserialize, PartialEq, Eq, Clone, Copy, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+enum LocationKind {
+    Local,
+    Remote,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Location {
+    #[serde(rename = "type")]
+    kind: LocationKind,
+    id: Uuid,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Conflict {
+    Ask,
+    KeepBoth,
+    Replace,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
-pub(crate) enum DownloadResult {
-    Saved,
+pub(crate) enum CopyResult {
+    Saved {
+        name: String,
+    },
+    Cancelled,
+    Conflict {
+        name: String,
+        #[serde(rename = "canReplace")]
+        can_replace: bool,
+    },
+}
+
+struct ActiveCopy<'a>(&'a Copies);
+
+impl Drop for ActiveCopy<'_> {
+    fn drop(&mut self) {
+        *self.0 .0.lock().unwrap() = None;
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn sftp_copy(
+    state: State<'_, Connections>,
+    locals: State<'_, LocalRoots>,
+    copies: State<'_, Copies>,
+    transfer_id: Uuid,
+    source: Location,
+    target: Location,
+    name: String,
+    conflict: Conflict,
+    on_progress: Channel<Progress>,
+) -> Result<CopyResult, String> {
+    let cancel = CancellationToken::new();
+    {
+        let mut active = copies.0.lock().unwrap();
+        if active.is_some() {
+            return Err("另一项跨栏传输正在运行。".into());
+        }
+        *active = Some((transfer_id, cancel.clone()));
+    }
+    let _active = ActiveCopy(copies.inner());
+    let from_connection = if source.kind == LocationKind::Remote {
+        Some(state.get(source.id).map_err(|_| COPY_SOURCE_CLOSED)?)
+    } else {
+        None
+    };
+    let to_connection = if target.kind == LocationKind::Remote {
+        Some(state.get(target.id).map_err(|_| COPY_TARGET_CLOSED)?)
+    } else {
+        None
+    };
+    let mut remotes: Vec<_> = [(source.id, &from_connection), (target.id, &to_connection)]
+        .into_iter()
+        .filter_map(|(id, conn)| conn.as_ref().map(|conn| (id, conn)))
+        .collect();
+    remotes.sort_by_key(|(id, _)| *id);
+    remotes.dedup_by_key(|(id, _)| *id);
+    let _permits = remotes
+        .iter()
+        .map(|(_, connection)| {
+            connection
+                .operation
+                .try_acquire()
+                .map_err(|_| "SFTP 正在执行另一项操作。".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let from = CopyEndpoint::resolve(&source, from_connection.as_deref(), &locals)
+        .await
+        .map_err(|error| copy_error(error, from_connection.as_deref(), COPY_SOURCE_CLOSED))?;
+    let to = CopyEndpoint::resolve(&target, to_connection.as_deref(), &locals)
+        .await
+        .map_err(|error| copy_error(error, to_connection.as_deref(), COPY_TARGET_CLOSED))?;
+    let from_closed = from.close_token(from_connection.as_deref());
+    let to_closed = to.close_token(to_connection.as_deref());
+    let copy = copy_entry(&from, &to, &name, conflict, &cancel, &on_progress);
+    tokio::pin!(copy);
+    let result = tokio::select! {
+        biased;
+        () = from_closed.cancelled() => { cancel.cancel(); copy.await },
+        () = to_closed.cancelled() => { cancel.cancel(); copy.await },
+        result = &mut copy => result,
+    };
+    let mut closed = String::new();
+    if from_connection.is_some() && (from.is_closed() || from_closed.is_cancelled()) {
+        closed.push_str(COPY_SOURCE_CLOSED);
+    }
+    if to_connection.is_some() && (to.is_closed() || to_closed.is_cancelled()) {
+        closed.push_str(COPY_TARGET_CLOSED);
+    }
+    if closed.is_empty() {
+        return result;
+    }
+    match result {
+        Ok(saved @ CopyResult::Saved { .. }) => Ok(saved),
+        Err(error) => Err(format!("{closed} {error}")),
+        _ => Err(closed),
+    }
+}
+
+fn copy_error(error: String, connection: Option<&Connection>, label: &str) -> String {
+    if connection.is_some_and(|conn| {
+        conn.closed.is_cancelled()
+            || conn
+                .ready
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|client| client.is_closed())
+    }) {
+        if error == CANCELLED {
+            label.to_owned()
+        } else {
+            format!("{label} {error}")
+        }
+    } else {
+        error
+    }
+}
+
+#[tauri::command]
+pub(crate) fn sftp_cancel_copy(copies: State<'_, Copies>, transfer_id: Uuid) {
+    if let Some((id, cancel)) = &*copies.0.lock().unwrap() {
+        if *id == transfer_id {
+            cancel.cancel();
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CopyEndpoint {
+    Local {
+        root: Arc<LocalRoot>,
+        dir: Arc<LocalWriteDir>,
+    },
+    Remote {
+        client: Arc<Sftp>,
+        path: String,
+        id: Uuid,
+    },
+}
+
+impl CopyEndpoint {
+    async fn resolve(
+        location: &Location,
+        connection: Option<&Connection>,
+        locals: &LocalRoots,
+    ) -> Result<Self, String> {
+        if let Some(conn) = connection {
+            if conn.closed.is_cancelled() {
+                return Err(CANCELLED.into());
+            }
+            let client = conn
+                .ready
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|c| !c.is_closed())
+                .cloned()
+                .ok_or(CANCELLED)?;
+            let path = client.resolve_path(&location.path).await?;
+            if client.entry_kind(&path).await? != Some(EntryKind::Directory) {
+                return Err("远程传输路径不是目录。".into());
+            }
+            Ok(Self::Remote {
+                client,
+                path,
+                id: location.id,
+            })
+        } else {
+            let root = locals.get(location.id)?;
+            let requested = location.path.clone();
+            let root_for_task = root.clone();
+            let dir = local_io(move || root_for_task.write_dir(&requested)).await?;
+            Ok(Self::Local {
+                root,
+                dir: Arc::new(dir),
+            })
+        }
+    }
+
+    fn close_token(&self, connection: Option<&Connection>) -> CancellationToken {
+        match self {
+            Self::Local { root, .. } => root.cancellation_token(),
+            Self::Remote { .. } => connection
+                .expect("remote endpoints have a connection")
+                .closed
+                .child_token(),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        matches!(self, Self::Remote { client, .. } if client.is_closed())
+    }
+
+    fn path(&self) -> &str {
+        match self {
+            Self::Local { dir, .. } => dir
+                .path()
+                .to_str()
+                .expect("validated local directory is UTF-8"),
+            Self::Remote { path, .. } => path,
+        }
+    }
+
+    async fn kind(&self, name: &str) -> Result<Option<EntryKind>, String> {
+        match self {
+            Self::Local { dir, .. } => {
+                let (dir, name) = (dir.clone(), name.to_owned());
+                local_io(move || dir.kind(&name)).await
+            }
+            Self::Remote { client, path, .. } => {
+                client.entry_kind(&sftp::child_path(path, name)?).await
+            }
+        }
+    }
+
+    async fn names(&self) -> Result<Vec<String>, String> {
+        let (names, truncated) = match self {
+            Self::Local { dir, .. } => {
+                let dir = dir.clone();
+                let (entries, truncated) = local_io(move || dir.list_entries()).await?;
+                (
+                    entries.into_iter().map(|entry| entry.name).collect(),
+                    truncated,
+                )
+            }
+            Self::Remote { client, path, .. } => {
+                let listing = client.list(path).await?;
+                if listing.path != *path {
+                    return Err("源目录已变化，无法继续传输。".into());
+                }
+                (
+                    listing
+                        .entries
+                        .into_iter()
+                        .map(|entry| entry.name)
+                        .collect(),
+                    listing.truncated,
+                )
+            }
+        };
+        if truncated {
+            return Err(
+                "目录内容不完整，无法安全地复制整个目录；请选择其中的子目录或文件。".into(),
+            );
+        }
+        Ok(names)
+    }
+
+    async fn child(&self, name: &str) -> Result<Self, String> {
+        match self {
+            Self::Local { root, dir } => {
+                let (dir, name) = (dir.clone(), name.to_owned());
+                let child = local_io(move || dir.child_directory(&name)).await?;
+                Ok(Self::Local {
+                    root: root.clone(),
+                    dir: Arc::new(child),
+                })
+            }
+            Self::Remote { client, path, id } => Ok(Self::Remote {
+                client: client.clone(),
+                path: sftp::child_path(path, name)?,
+                id: *id,
+            }),
+        }
+    }
+
+    async fn mkdir(&self, name: &str) -> Result<(), String> {
+        match self {
+            Self::Local { dir, .. } => {
+                let (dir, name) = (dir.clone(), name.to_owned());
+                local_io(move || dir.create_private_directory(&name)).await
+            }
+            Self::Remote { client, path, .. } => client.create_private_directory(path, name).await,
+        }
+    }
+
+    async fn rename(&self, name: &str, new_name: &str) -> Result<(), String> {
+        match self {
+            Self::Local { dir, .. } => {
+                let (dir, name, new_name) = (dir.clone(), name.to_owned(), new_name.to_owned());
+                local_io(move || dir.rename_child(&name, &new_name)).await
+            }
+            Self::Remote { client, path, .. } => client.rename(path, name, new_name).await,
+        }
+    }
+
+    async fn delete(&self, name: &str) -> Result<(), String> {
+        match self {
+            Self::Local { dir, .. } => {
+                let (dir, name) = (dir.clone(), name.to_owned());
+                local_io(move || dir.delete_child(&name)).await
+            }
+            Self::Remote { client, path, .. } => client.delete(path, name).await,
+        }
+    }
+}
+
+async fn local_io<T: Send + 'static>(
+    run: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(run)
+        .await
+        .map_err(|_| "本机文件操作已中止。")?
+}
+
+fn copy_name(name: &str, number: usize) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
+            format!("{stem} ({number}).{extension}")
+        }
+        _ => format!("{name} ({number})"),
+    }
+}
+
+async fn copy_entry(
+    from: &CopyEndpoint,
+    to: &CopyEndpoint,
+    name: &str,
+    conflict: Conflict,
+    cancel: &CancellationToken,
+    progress: &Channel<Progress>,
+) -> Result<CopyResult, String> {
+    let Some(kind) = from.kind(name).await? else {
+        return Err("源条目已不存在。".into());
+    };
+    if kind == EntryKind::Other {
+        return Err("不传输符号链接或特殊文件。".into());
+    }
+    let mut dest = name.to_owned();
+    let original = to.kind(&dest).await?;
+    let replace = matches!(conflict, Conflict::Replace);
+    let may_replace = if kind == EntryKind::File && original == Some(EntryKind::File) {
+        match (from, to) {
+            (CopyEndpoint::Local { dir: source, .. }, CopyEndpoint::Local { dir: target, .. }) => {
+                let (source, target) = (source.clone(), target.clone());
+                !local_io(move || source.same_directory(&target)).await?
+            }
+            (
+                CopyEndpoint::Remote {
+                    client: source,
+                    path: source_path,
+                    ..
+                },
+                CopyEndpoint::Remote {
+                    client: target,
+                    path: target_path,
+                    ..
+                },
+            ) => {
+                target.can_replace() && !(source.same_server(target) && source_path == target_path)
+            }
+            (_, CopyEndpoint::Remote { client, .. }) => client.can_replace(),
+            _ => true,
+        }
+    } else {
+        false
+    };
+    if replace && !may_replace {
+        return Err("目标不能安全替换，请选择保留两份。".into());
+    }
+    if original.is_some() && !replace {
+        if matches!(conflict, Conflict::Ask) {
+            return Ok(CopyResult::Conflict {
+                name: dest,
+                can_replace: may_replace,
+            });
+        }
+        let mut available = None;
+        for number in 1..=1000 {
+            if cancel.is_cancelled() {
+                return Ok(CopyResult::Cancelled);
+            }
+            let candidate = copy_name(name, number);
+            if to.kind(&candidate).await?.is_none() {
+                available = Some(candidate);
+                break;
+            }
+        }
+        dest = available.ok_or("为副本找不到可用名称，请先修改文件名。")?;
+    }
+    if cancel.is_cancelled() {
+        return Ok(CopyResult::Cancelled);
+    }
+    report_progress(progress, 0, None, Some(name))?;
+    let complete = match kind {
+        EntryKind::File => copy_file(from, name, to, &dest, cancel, progress, replace).await?,
+        EntryKind::Directory => copy_directory(from, name, to, &dest, cancel, progress).await?,
+        EntryKind::Other => unreachable!(),
+    };
+    Ok(if complete {
+        CopyResult::Saved { name: dest }
+    } else {
+        CopyResult::Cancelled
+    })
+}
+
+fn destination_inside(from: &CopyEndpoint, to: &CopyEndpoint) -> bool {
+    match (from, to) {
+        (CopyEndpoint::Local { dir: source, .. }, CopyEndpoint::Local { dir: target, .. }) => {
+            target.path().starts_with(source.path())
+        }
+        (
+            CopyEndpoint::Remote {
+                client: from,
+                path: source,
+                ..
+            },
+            CopyEndpoint::Remote {
+                client: to,
+                path: target,
+                ..
+            },
+        ) => {
+            from.same_server(to)
+                && (target == source
+                    || target
+                        .strip_prefix(source.as_str())
+                        .is_some_and(|rest| rest.starts_with('/')))
+        }
+        _ => false,
+    }
+}
+
+async fn copy_directory(
+    from: &CopyEndpoint,
+    name: &str,
+    to: &CopyEndpoint,
+    dest: &str,
+    cancel: &CancellationToken,
+    progress: &Channel<Progress>,
+) -> Result<bool, String> {
+    let source = from.child(name).await?;
+    if destination_inside(&source, to) {
+        return Err("不能将文件夹复制到自身或其子目录。".into());
+    }
+    let temporary = format!(".openshell-copy-{}.part", Uuid::new_v4());
+    to.mkdir(&temporary).await?;
+    let mut created = vec![(to.clone(), temporary.clone())];
+    let result = async {
+        let target = to.child(&temporary).await?;
+        let mut pending = vec![(source, target, 0)];
+        let mut directories = 1;
+        while let Some((source, target, depth)) = pending.pop() {
+            if cancel.is_cancelled() {
+                return Ok(false);
+            }
+            let names = source.names().await?;
+            if depth == MAX_COPY_DEPTH
+                || created.len().saturating_add(names.len()) > MAX_COPY_ENTRIES
+            {
+                return Err("目录太大或嵌套太深，请分批传输。".into());
+            }
+            for name in names {
+                if cancel.is_cancelled() {
+                    return Ok(false);
+                }
+                if name == temporary {
+                    return Err("源目录包含本次传输的目标，不能复制到自身或其子目录。".into());
+                }
+                match source.kind(&name).await? {
+                    Some(EntryKind::Directory) => {
+                        directories += 1;
+                        if directories > MAX_STAGING_DIRECTORIES {
+                            return Err("子目录过多，请分批传输。".into());
+                        }
+                        target.mkdir(&name).await?;
+                        created.push((target.clone(), name.clone()));
+                        pending.push((
+                            source.child(&name).await?,
+                            target.child(&name).await?,
+                            depth + 1,
+                        ));
+                    }
+                    Some(EntryKind::File) => {
+                        if !copy_file(&source, &name, &target, &name, cancel, progress, false)
+                            .await?
+                        {
+                            return Ok(false);
+                        }
+                        created.push((target.clone(), name));
+                    }
+                    _ => {
+                        return Err(
+                            "目录含有符号链接、特殊文件或已发生变化；未发布目标目录。".into()
+                        )
+                    }
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+        to.rename(&temporary, dest).await?;
+        Ok::<_, String>(true)
+    }
+    .await;
+    if !matches!(result, Ok(true)) {
+        let mut cleanup_failed = false;
+        for (dir, name) in created.into_iter().rev() {
+            if dir.is_closed() {
+                cleanup_failed = true;
+                break;
+            }
+            if dir.delete(&name).await.is_err() {
+                cleanup_failed = true;
+            }
+        }
+        if cleanup_failed {
+            let reason = result.err().unwrap_or_else(|| "已取消目录传输。".into());
+            return Err(format!(
+                "{reason} 无法清理目标目录 {} 中的 {temporary}。",
+                to.path()
+            ));
+        }
+    }
+    result
+}
+
+async fn copy_file(
+    from: &CopyEndpoint,
+    name: &str,
+    to: &CopyEndpoint,
+    dest: &str,
+    cancel: &CancellationToken,
+    progress: &Channel<Progress>,
+    replace: bool,
+) -> Result<bool, String> {
+    match from {
+        CopyEndpoint::Local { dir, .. } => {
+            let (dir, leaf) = (dir.clone(), name.to_owned());
+            let source = local_io(move || dir.open_file(&leaf)).await?;
+            let source = tokio::fs::File::from_std(source);
+            let size = source
+                .metadata()
+                .await
+                .map_err(|_| "无法读取本机文件属性。")?
+                .len();
+            let source = tokio::sync::Mutex::new(source);
+            write_copy(to, dest, Some(size), cancel, progress, replace, |_| async {
+                let mut bytes = vec![0; COPY_CHUNK];
+                let count = source
+                    .lock()
+                    .await
+                    .read(&mut bytes)
+                    .await
+                    .map_err(|_| "无法读取本机文件。")?;
+                bytes.truncate(count);
+                Ok((count != 0).then_some(bytes))
+            })
+            .await
+        }
+        CopyEndpoint::Remote { client, path, .. } => {
+            let source = client.open_file(&sftp::child_path(path, name)?).await?;
+            let result = write_copy(to, dest, source.size, cancel, progress, replace, |offset| {
+                client.read_chunk(&source, offset)
+            })
+            .await;
+            let closed = client.close_file(source).await;
+            result.and_then(|saved| {
+                if saved {
+                    Ok(true)
+                } else {
+                    closed.map(|_| false)
+                }
+            })
+        }
+    }
+}
+
+async fn write_copy<F>(
+    to: &CopyEndpoint,
+    name: &str,
+    size: Option<u64>,
+    cancel: &CancellationToken,
+    progress: &Channel<Progress>,
+    replace: bool,
+    mut read: impl FnMut(u64) -> F + Send,
+) -> Result<bool, String>
+where
+    F: std::future::Future<Output = Result<Option<Vec<u8>>, String>> + Send,
+{
+    let report = |amount| report_progress(progress, amount, size, Some(name));
+    let mut last = Instant::now();
+    let mut update = |amount| {
+        if last.elapsed() >= PROGRESS_INTERVAL || size == Some(amount) {
+            report(amount)?;
+            last = Instant::now();
+        }
+        Ok(())
+    };
+    report(0)?;
+    let temporary = format!(".openshell-copy-{}.part", Uuid::new_v4());
+    match to {
+        CopyEndpoint::Remote { client, path, .. } => {
+            client
+                .upload_chunks(
+                    path,
+                    name,
+                    &temporary,
+                    size,
+                    cancel.cancelled(),
+                    read,
+                    update,
+                    replace,
+                    std::future::ready(Ok(())),
+                )
+                .await
+        }
+        CopyEndpoint::Local { dir, .. } => {
+            let (parent, staging) = (dir.clone(), temporary.clone());
+            let file = local_io(move || parent.create_file(&staging)).await?;
+            let mut file = tokio::fs::File::from_std(file);
+            let stream = async {
+                let mut received = 0u64;
+                while let Some(bytes) = read(received).await? {
+                    received = received
+                        .checked_add(bytes.len() as u64)
+                        .filter(|n| size.is_none_or(|size| *n <= size))
+                        .ok_or("传输期间源文件大小发生变化，请重试。")?;
+                    file.write_all(&bytes)
+                        .await
+                        .map_err(|_| "无法写入本机目标文件。")?;
+                    update(received)?;
+                }
+                if size.is_some_and(|size| received != size) {
+                    return Err("传输期间源文件大小发生变化，请重试。".into());
+                }
+                file.sync_all()
+                    .await
+                    .map_err(|_| "无法保存本机目标文件。")?;
+                report(received)?;
+                Ok::<_, String>(true)
+            };
+            let completed = tokio::select! { biased; () = cancel.cancelled() => Ok(false), result = stream => result };
+            drop(file.into_std().await);
+            let result = match completed {
+                Ok(true) if !cancel.is_cancelled() && replace => {
+                    let (parent, staging, name) = (dir.clone(), temporary.clone(), name.to_owned());
+                    local_io(move || parent.replace_file(&staging, &name))
+                        .await
+                        .map(|_| true)
+                }
+                Ok(true) if !cancel.is_cancelled() => {
+                    to.rename(&temporary, name).await.map(|_| true)
+                }
+                Ok(_) => Ok(false),
+                Err(error) => Err(error),
+            };
+            if !matches!(result, Ok(true)) {
+                if let Err(error) = to.delete(&temporary).await {
+                    let reason = result.err().unwrap_or_else(|| "已取消传输。".into());
+                    return Err(format!(
+                        "{reason} 本机临时文件 {temporary} 清理失败：{error}"
+                    ));
+                }
+            }
+            result
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct Progress {
+    received: u64,
+    total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub(crate) enum TransferResult {
+    Saved {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     Cancelled,
 }
 
@@ -200,8 +994,37 @@ pub(crate) async fn sftp_download(
     transfer_id: Uuid,
     path: String,
     on_progress: Channel<Progress>,
-) -> Result<DownloadResult, String> {
-    let connection = state.get(id)?;
+) -> Result<TransferResult, String> {
+    transfer(
+        state.get(id)?.as_ref(),
+        transfer_id,
+        async |client, cancel| download(&window, client, &path, cancel, &on_progress).await,
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn sftp_upload(
+    window: tauri::WebviewWindow,
+    state: State<'_, Connections>,
+    id: Uuid,
+    transfer_id: Uuid,
+    directory: String,
+    on_progress: Channel<Progress>,
+) -> Result<TransferResult, String> {
+    transfer(
+        state.get(id)?.as_ref(),
+        transfer_id,
+        async |client, cancel| upload(&window, client, &directory, cancel, &on_progress).await,
+    )
+    .await
+}
+
+async fn transfer(
+    connection: &Connection,
+    transfer_id: Uuid,
+    run: impl AsyncFnOnce(&Sftp, &CancellationToken) -> Result<TransferResult, String>,
+) -> Result<TransferResult, String> {
     let _operation = connection
         .operation
         .try_acquire()
@@ -209,20 +1032,22 @@ pub(crate) async fn sftp_download(
     let client = connection.ready.lock().unwrap().take().ok_or(CANCELLED)?;
     let cancel = connection.closed.child_token();
     *connection.transfer.lock().unwrap() = Some((transfer_id, cancel.clone()));
-    let result = download(&window, &client, &path, &cancel, &on_progress).await;
+    let result = run(&client, &cancel).await;
     *connection.transfer.lock().unwrap() = None;
     if !client.is_closed() && !connection.closed.is_cancelled() {
         *connection.ready.lock().unwrap() = Some(client);
         result
-    } else if matches!(result, Ok(DownloadResult::Saved)) {
-        result
     } else {
-        Err(CANCELLED.into())
+        match result {
+            Ok(saved @ TransferResult::Saved { .. }) => Ok(saved),
+            Ok(TransferResult::Cancelled) => Err(CANCELLED.into()),
+            Err(error) => Err(format!("{CANCELLED} {error}")),
+        }
     }
 }
 
 #[tauri::command]
-pub(crate) fn sftp_cancel_download(state: State<'_, Connections>, id: Uuid, transfer_id: Uuid) {
+pub(crate) fn sftp_cancel_transfer(state: State<'_, Connections>, id: Uuid, transfer_id: Uuid) {
     if let Ok(connection) = state.get(id) {
         if let Some((active, cancel)) = &*connection.transfer.lock().unwrap() {
             if *active == transfer_id {
@@ -238,7 +1063,7 @@ async fn download(
     path: &str,
     cancel: &CancellationToken,
     progress: &Channel<Progress>,
-) -> Result<DownloadResult, String> {
+) -> Result<TransferResult, String> {
     let name = path.rsplit('/').next().ok_or("远程文件名无效。")?;
     let (send, receive) = oneshot::channel();
     window
@@ -252,11 +1077,11 @@ async fn download(
         });
     let chosen = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Ok(DownloadResult::Cancelled),
+        _ = cancel.cancelled() => return Ok(TransferResult::Cancelled),
         result = receive => result.map_err(|_| "无法打开保存对话框。")?,
     };
     let Some(chosen) = chosen else {
-        return Ok(DownloadResult::Cancelled);
+        return Ok(TransferResult::Cancelled);
     };
     let target = chosen.into_path().map_err(|_| "请选择本机保存位置。")?;
     if !target.is_absolute() || target.file_name().is_none() {
@@ -266,12 +1091,12 @@ async fn download(
         return Err("本机已存在同名文件，未覆盖。请选择其他名称。".into());
     }
     if cancel.is_cancelled() {
-        return Ok(DownloadResult::Cancelled);
+        return Ok(TransferResult::Cancelled);
     }
     on_progress(progress, 0, None)?;
     let file = match client.open_file(path).await {
         Ok(file) => file,
-        Err(_) if cancel.is_cancelled() => return Ok(DownloadResult::Cancelled),
+        Err(_) if cancel.is_cancelled() => return Ok(TransferResult::Cancelled),
         Err(error) => return Err(error),
     };
     let staged = stage_download(
@@ -284,15 +1109,104 @@ async fn download(
     .await;
     let closed = client.close_file(file).await;
     if cancel.is_cancelled() {
-        return Ok(DownloadResult::Cancelled);
+        return Ok(TransferResult::Cancelled);
     }
     let temporary = staged?;
     closed?;
     let Some(temporary) = temporary else {
-        return Ok(DownloadResult::Cancelled);
+        return Ok(TransferResult::Cancelled);
     };
     publish_download(temporary, &target)?;
-    Ok(DownloadResult::Saved)
+    Ok(TransferResult::Saved { name: None })
+}
+
+async fn upload(
+    window: &tauri::WebviewWindow,
+    client: &Sftp,
+    directory: &str,
+    cancel: &CancellationToken,
+    progress: &Channel<Progress>,
+) -> Result<TransferResult, String> {
+    let (send, receive) = oneshot::channel();
+    window
+        .dialog()
+        .file()
+        .set_parent(window)
+        .set_title("选择要上传的文件（不会覆盖远程同名文件）")
+        .pick_file(move |path| {
+            let _ = send.send(path);
+        });
+    let chosen = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(TransferResult::Cancelled),
+        result = receive => result.map_err(|_| "无法打开文件选择对话框。")?,
+    };
+    let Some(chosen) = chosen else {
+        return Ok(TransferResult::Cancelled);
+    };
+    let path = chosen.into_path().map_err(|_| "请选择本机文件。")?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("本机文件名不是有效的 UTF-8 名称。")?;
+    if !path.is_absolute() {
+        return Err("本机文件路径无效。".into());
+    }
+    report_progress(progress, 0, None, Some(name))?;
+    let file = open_upload_source(path.as_path()).await?;
+    let size = file
+        .metadata()
+        .await
+        .map_err(|_| "无法读取本机文件属性。")?
+        .len();
+    report_progress(progress, 0, Some(size), Some(name))?;
+    let temporary = format!(".openshell-upload-{}.part", Uuid::new_v4());
+    let mut last = Instant::now();
+    let saved = client
+        .upload(
+            directory,
+            name,
+            &temporary,
+            file,
+            size,
+            cancel.cancelled(),
+            |received| {
+                if last.elapsed() >= PROGRESS_INTERVAL || received == size {
+                    report_progress(progress, received, Some(size), Some(name))?;
+                    last = Instant::now();
+                }
+                Ok(())
+            },
+        )
+        .await?;
+    Ok(if saved {
+        TransferResult::Saved {
+            name: Some(name.into()),
+        }
+    } else {
+        TransferResult::Cancelled
+    })
+}
+
+async fn open_upload_source(path: &Path) -> Result<tokio::fs::File, String> {
+    let metadata = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(|_| "无法读取本机文件属性。")?;
+    if !metadata.is_file() {
+        return Err("请选择普通文件，不支持目录或符号链接。".into());
+    }
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| "无法打开本机文件。")?;
+    if !file
+        .metadata()
+        .await
+        .map_err(|_| "无法读取本机文件属性。")?
+        .is_file()
+    {
+        return Err("选中的本机文件已变化。".into());
+    }
+    Ok(file)
 }
 
 fn publish_download(temporary: tempfile::TempPath, target: &Path) -> Result<(), String> {
@@ -367,8 +1281,21 @@ fn on_progress(
     received: u64,
     total: Option<u64>,
 ) -> Result<(), String> {
+    report_progress(channel, received, total, None)
+}
+
+fn report_progress(
+    channel: &Channel<Progress>,
+    received: u64,
+    total: Option<u64>,
+    name: Option<&str>,
+) -> Result<(), String> {
     channel
-        .send(Progress { received, total })
+        .send(Progress {
+            received,
+            total,
+            name: name.map(str::to_owned),
+        })
         .map_err(|_| "文件页面已关闭。".into())
 }
 
@@ -397,6 +1324,104 @@ fn suggested_name(name: &str) -> &str {
 mod tests {
     use super::*;
     use std::{cell::RefCell, future::ready};
+
+    fn local(path: &Path) -> CopyEndpoint {
+        let root = Arc::new(LocalRoot::new(path).unwrap());
+        let path = path.canonicalize().unwrap();
+        let dir = root.write_dir(path.to_str().unwrap()).unwrap();
+        CopyEndpoint::Local {
+            root,
+            dir: Arc::new(dir),
+        }
+    }
+
+    #[tokio::test]
+    async fn copies_local_directory_tree_with_empty_folders_and_keeps_conflicts_safe() {
+        let input = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(input.path().join("树/空目录")).unwrap();
+        std::fs::write(input.path().join("树/源文件.txt"), b"payload").unwrap();
+        let (from, to) = (local(input.path()), local(output.path()));
+        let progress = Channel::new(|_| Ok(()));
+        let cancel = CancellationToken::new();
+        assert!(matches!(
+            copy_entry(&from, &to, "树", Conflict::Ask, &cancel, &progress)
+                .await
+                .unwrap(),
+            CopyResult::Saved { .. }
+        ));
+        assert!(output.path().join("树/空目录").is_dir());
+        assert_eq!(
+            std::fs::read(output.path().join("树/源文件.txt")).unwrap(),
+            b"payload"
+        );
+        assert!(matches!(
+            copy_entry(&from, &to, "树", Conflict::Ask, &cancel, &progress)
+                .await
+                .unwrap(),
+            CopyResult::Conflict {
+                can_replace: false,
+                ..
+            }
+        ));
+        assert!(
+            matches!(copy_entry(&from, &to, "树", Conflict::KeepBoth, &cancel, &progress).await.unwrap(), CopyResult::Saved { name } if name == "树 (1)")
+        );
+        assert_eq!(
+            std::fs::read(output.path().join("树 (1)/源文件.txt")).unwrap(),
+            b"payload"
+        );
+        let inside = from
+            .child("树")
+            .await
+            .unwrap()
+            .child("空目录")
+            .await
+            .unwrap();
+        assert!(
+            copy_entry(&from, &inside, "树", Conflict::Ask, &cancel, &progress)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn incomplete_or_cancelled_recursive_copy_does_not_publish_or_leave_staging() {
+        let input = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let folder = input.path().join("tree");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), b"payload").unwrap();
+        std::os::unix::fs::symlink(folder.join("a.txt"), folder.join("z")).unwrap();
+        let (from, to) = (local(input.path()), local(output.path()));
+        let progress = Channel::new(|_| Ok(()));
+        let cancel = CancellationToken::new();
+        assert!(
+            copy_entry(&from, &to, "tree", Conflict::Ask, &cancel, &progress)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 0);
+        std::fs::remove_file(folder.join("z")).unwrap();
+        let token = cancel.clone();
+        let progress = Channel::new(move |response| {
+            if let tauri::ipc::InvokeResponseBody::Json(body) = response {
+                if body.contains("a.txt") {
+                    token.cancel();
+                }
+            }
+            Ok(())
+        });
+        assert!(matches!(
+            copy_entry(&from, &to, "tree", Conflict::Ask, &cancel, &progress)
+                .await
+                .unwrap(),
+            CopyResult::Cancelled
+        ));
+        assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 0);
+    }
 
     #[tokio::test]
     async fn stages_bytes_and_reports_progress_without_replacing_existing_files() {

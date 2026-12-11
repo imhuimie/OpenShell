@@ -123,6 +123,7 @@ impl From<Size> for TerminalSize {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum Event {
+    Progress { stage: ssh::ConnectionStage },
     Ready,
     Output { sequence: u32, bytes: Vec<u8> },
     UnknownHost { fingerprint: String },
@@ -451,7 +452,11 @@ async fn run(
     events: &Channel<Event>,
 ) -> Option<Event> {
     let size = (*rx.size.borrow_and_update()).into();
-    let mut session = match ssh::open(endpoint.clone(), auth, size, trust).await {
+    let mut session = match ssh::open_with_progress(endpoint.clone(), auth, size, trust, |stage| {
+        let _ = events.send(Event::Progress { stage });
+    })
+    .await
+    {
         Ok(session) => session,
         Err(ssh::Error::UnknownHost { fingerprint }) => {
             shared
@@ -594,6 +599,17 @@ fn message(text: &str) -> Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_progress_uses_the_frontend_event_shape() {
+        assert_eq!(
+            serde_json::to_value(Event::Progress {
+                stage: ssh::ConnectionStage::RequestPty,
+            })
+            .unwrap(),
+            serde_json::json!({ "type": "progress", "stage": "requestPty" })
+        );
+    }
 
     #[test]
     fn connect_requests_only_record_with_explicit_opt_in() {

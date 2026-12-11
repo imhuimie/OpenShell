@@ -8,11 +8,16 @@ type Size = { cols: number; rows: number };
 export type Auth =
   | { type: 'password'; password: string }
   | { type: 'privateKey'; key: string; passphrase: string | null };
+export type SavedConnection = { type: 'saved'; address: Address; hostId: string; authMethod: Auth['type']; recordLog: boolean; passphrase?: string; loadAuth: () => Promise<Auth | null> };
 export type Connection =
   | { type: 'manual'; address: Address; recordLog: boolean; loadAuth: () => Promise<Auth> }
-  | { type: 'saved'; address: Address; hostId: string; authMethod: Auth['type']; recordLog: boolean; passphrase?: string; loadAuth: () => Promise<Auth | null> };
+  | SavedConnection;
+
+export type ConnectionStage = 'resolveAddress' | 'connectTcp' | 'handshake' | 'authenticate'
+  | 'openChannel' | 'requestPty' | 'startShell';
 
 type SessionEvent =
+  | { type: 'progress'; stage: ConnectionStage }
   | { type: 'ready' }
   | { type: 'output'; sequence: number; bytes: number[] }
   | { type: 'logWarning'; message: string }
@@ -105,6 +110,7 @@ export class SshWorkspace {
   constructor(
     private readonly element: HTMLElement,
     private readonly showStatus: (status: Status) => void,
+    private readonly showProgress: (stage: ConnectionStage) => void,
     private readonly showOverflow: (overflow: boolean) => void,
     private readonly mac: boolean,
     private readonly showLogWarning: (message: string) => void,
@@ -131,7 +137,7 @@ export class SshWorkspace {
       fontSize: 14,
       lineHeight: 1.15,
       scrollback: 3000,
-      cursorBlink: true,
+      cursorBlink: false,
       disableStdin: true,
     });
     this.terminal.loadAddon(this.fit);
@@ -210,18 +216,17 @@ export class SshWorkspace {
         this.openTerminal();
         this.terminalUsed = false;
       }
-      const size = this.measure() ?? this.measured;
-      if (!size) throw new Error('终端尺寸尚未就绪，请保持窗口可见后重试。');
+      const size = this.measure() ?? this.measured ?? { cols: this.terminal.cols, rows: this.terminal.rows };
       this.terminal.resize(size.cols, size.rows);
       session.lastSize = size;
       session.phase = 'connecting';
+      this.showStatus({ type: 'connecting', address });
       const onEvent = new Channel<SessionEvent>((event) => this.receive(session, event));
       session.registration = invoke<void>(connectionArgs.command, {
         id: session.id,
         request: { ...connectionArgs.request, size, confirmedFingerprint, recordLog: connection.recordLog },
         onEvent,
       });
-      this.showStatus({ type: 'connecting', address });
       await session.registration;
     } catch (error) {
       if (this.session === session && session.phase !== 'closing' && session.phase !== 'closeFailed') {
@@ -241,6 +246,9 @@ export class SshWorkspace {
       return;
     }
     switch (event.type) {
+      case 'progress':
+        if (session.phase === 'connecting') this.showProgress(event.stage);
+        break;
       case 'ready':
         session.phase = 'ready';
         session.wasReady = true;

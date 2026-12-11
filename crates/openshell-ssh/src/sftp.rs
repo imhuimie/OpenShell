@@ -4,6 +4,7 @@ use crate::{
 use russh::{ChannelMsg, client};
 use russh_sftp::{
     client::{RawSftpSession, error::Error as ProtocolError},
+    extensions::POSIX_RENAME,
     protocol::{FileAttributes, FileType, OpenFlags, SftpHandle, StatusCode, VERSION},
 };
 use serde::Serialize;
@@ -13,11 +14,14 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
-use tokio::time::timeout;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    time::timeout,
+};
 
 const MAX_ENTRIES: usize = 2_000;
 const MAX_PATH: usize = 4096;
-const READ_SIZE: u32 = 32 * 1024;
+const CHUNK_SIZE: usize = 32 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct Sftp {
@@ -25,6 +29,7 @@ pub struct Sftp {
     transport: client::Handle<HostVerifier>,
     socket: SocketGuard,
     unusable: AtomicBool,
+    atomic_replace: bool,
 }
 
 pub struct RemoteFile {
@@ -44,6 +49,7 @@ pub struct Entry {
     pub name: String,
     pub kind: EntryKind,
     pub size: Option<u64>,
+    pub modified: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -56,7 +62,7 @@ pub enum EntryKind {
 
 pub async fn open(endpoint: Endpoint, auth: Auth, trust: HostTrust) -> Result<Sftp, Error> {
     timeout(OPEN_TIMEOUT, async {
-        let (transport, _, socket) = authenticate(endpoint, auth, trust).await?;
+        let (transport, _, socket) = authenticate(endpoint, auth, trust, &mut |_| {}).await?;
         let mut channel = transport
             .channel_open_session()
             .await
@@ -81,6 +87,10 @@ pub async fn open(endpoint: Endpoint, auth: Auth, trust: HostTrust) -> Result<Sf
             transport,
             socket,
             unusable: AtomicBool::new(false),
+            atomic_replace: version
+                .extensions
+                .get(POSIX_RENAME)
+                .is_some_and(|value| value == "1"),
         })
     })
     .await
@@ -88,6 +98,17 @@ pub async fn open(endpoint: Endpoint, auth: Auth, trust: HostTrust) -> Result<Sf
 }
 
 impl Sftp {
+    pub fn same_server(&self, other: &Self) -> bool {
+        match (self.socket.0.peer_addr(), other.socket.0.peer_addr()) {
+            (Ok(this), Ok(that)) => this == that,
+            _ => false,
+        }
+    }
+
+    pub fn can_replace(&self) -> bool {
+        self.atomic_replace
+    }
+
     pub fn is_closed(&self) -> bool {
         self.unusable.load(Ordering::Relaxed) || self.transport.is_closed()
     }
@@ -97,28 +118,28 @@ impl Sftp {
         let _ = self.socket.0.shutdown(Shutdown::Both);
     }
 
-    pub async fn list(&self, requested: &str) -> Result<Directory, String> {
+    pub async fn resolve_path(&self, requested: &str) -> Result<String, String> {
         check_path(requested)?;
+        let mut resolved = self.request(self.protocol.realpath(requested)).await?.files;
+        if resolved.len() != 1 {
+            return Err("服务器未返回有效的目录路径。".into());
+        }
+        let path = resolved
+            .pop()
+            .unwrap()
+            .filename
+            .into_string()
+            .map_err(|_| "此目录路径不是 UTF-8。")?;
+        check_path(&path)?;
+        if !path.starts_with('/') {
+            return Err("服务器未返回绝对目录路径。".into());
+        }
+        Ok(path)
+    }
+
+    pub async fn list(&self, requested: &str) -> Result<Directory, String> {
         timeout(REQUEST_TIMEOUT, async {
-            let mut resolved = self
-                .protocol
-                .realpath(requested)
-                .await
-                .map_err(protocol_error)?
-                .files;
-            if resolved.len() != 1 {
-                return Err("服务器未返回有效的目录路径。".into());
-            }
-            let path = resolved
-                .pop()
-                .unwrap()
-                .filename
-                .into_string()
-                .map_err(|_| "此目录路径不是 UTF-8。")?;
-            check_path(&path)?;
-            if !path.starts_with('/') {
-                return Err("服务器未返回绝对目录路径。".into());
-            }
+            let path = self.resolve_path(requested).await?;
             let handle = self
                 .protocol
                 .opendir(path.as_str())
@@ -178,12 +199,19 @@ impl Sftp {
                     FileType::File => EntryKind::File,
                     _ => EntryKind::Other,
                 };
-                entries.entry(name).or_insert((kind, file.attrs.size));
+                entries
+                    .entry(name)
+                    .or_insert((kind, file.attrs.size, file.attrs.mtime));
             }
         }
         let mut entries: Vec<_> = entries
             .into_iter()
-            .map(|(name, (kind, size))| Entry { name, kind, size })
+            .map(|(name, (kind, size, modified))| Entry {
+                name,
+                kind,
+                size,
+                modified,
+            })
             .collect();
         entries.sort_by_key(|entry| entry.kind != EntryKind::Directory);
         Ok(Directory {
@@ -191,6 +219,354 @@ impl Sftp {
             entries,
             truncated,
         })
+    }
+
+    pub async fn create_directory(&self, directory: &str, name: &str) -> Result<(), String> {
+        self.mkdir(directory, name, None).await
+    }
+
+    pub async fn create_private_directory(
+        &self,
+        directory: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        self.mkdir(directory, name, Some(0o700)).await
+    }
+
+    async fn mkdir(
+        &self,
+        directory: &str,
+        name: &str,
+        permissions: Option<u32>,
+    ) -> Result<(), String> {
+        let path = child_path(directory, name)?;
+        self.require_missing(&path).await?;
+        self.request(self.protocol.mkdir(
+            path,
+            FileAttributes {
+                permissions,
+                ..FileAttributes::empty()
+            },
+        ))
+        .await?;
+        Ok(())
+    }
+
+    pub async fn entry_kind(&self, path: &str) -> Result<Option<EntryKind>, String> {
+        check_path(path)?;
+        Ok(self
+            .file_lookup(self.protocol.lstat(path))
+            .await?
+            .map(|stat| match stat.attrs.file_type() {
+                FileType::Dir => EntryKind::Directory,
+                FileType::File => EntryKind::File,
+                _ => EntryKind::Other,
+            }))
+    }
+
+    pub async fn delete(&self, directory: &str, name: &str) -> Result<(), String> {
+        let path = child_path(directory, name)?;
+        match self.entry_kind(&path).await? {
+            Some(EntryKind::Directory) => self.request(self.protocol.rmdir(path)).await?,
+            Some(EntryKind::File) => self.request(self.protocol.remove(path)).await?,
+            Some(EntryKind::Other) => return Err("只能删除普通文件和空文件夹。".into()),
+            None => return Err("远程条目不存在。".into()),
+        };
+        Ok(())
+    }
+
+    pub async fn rename(&self, directory: &str, name: &str, new_name: &str) -> Result<(), String> {
+        let source = child_path(directory, name)?;
+        let target = child_path(directory, new_name)?;
+        if !matches!(
+            self.entry_kind(&source).await?,
+            Some(EntryKind::Directory | EntryKind::File)
+        ) {
+            return Err("只能重命名普通文件和目录。".into());
+        }
+        self.rename_no_replace(&source, &target).await
+    }
+
+    pub async fn upload(
+        &self,
+        directory: &str,
+        name: &str,
+        temporary_name: &str,
+        source: impl AsyncRead + Unpin + Send,
+        size: u64,
+        cancel: impl std::future::Future<Output = ()> + Send,
+        report: impl FnMut(u64) -> Result<(), String> + Send,
+    ) -> Result<bool, String> {
+        self.upload_reader(
+            directory,
+            name,
+            temporary_name,
+            source,
+            size,
+            cancel,
+            report,
+            false,
+            std::future::ready(Ok(())),
+        )
+        .await
+    }
+
+    pub async fn upload_replacing_checked(
+        &self,
+        directory: &str,
+        name: &str,
+        temporary_name: &str,
+        source: impl AsyncRead + Unpin + Send,
+        size: u64,
+        cancel: impl std::future::Future<Output = ()> + Send,
+        report: impl FnMut(u64) -> Result<(), String> + Send,
+        verify: impl std::future::Future<Output = Result<(), String>> + Send,
+    ) -> Result<bool, String> {
+        self.upload_reader(
+            directory,
+            name,
+            temporary_name,
+            source,
+            size,
+            cancel,
+            report,
+            true,
+            verify,
+        )
+        .await
+    }
+
+    async fn upload_reader(
+        &self,
+        directory: &str,
+        name: &str,
+        temporary_name: &str,
+        source: impl AsyncRead + Unpin + Send,
+        size: u64,
+        cancel: impl std::future::Future<Output = ()> + Send,
+        report: impl FnMut(u64) -> Result<(), String> + Send,
+        replace: bool,
+        verify: impl std::future::Future<Output = Result<(), String>> + Send,
+    ) -> Result<bool, String> {
+        let source = tokio::sync::Mutex::new(source);
+        self.upload_chunks(
+            directory,
+            name,
+            temporary_name,
+            Some(size),
+            cancel,
+            |_| async {
+                let mut buffer = vec![0; CHUNK_SIZE];
+                let len = source
+                    .lock()
+                    .await
+                    .read(&mut buffer)
+                    .await
+                    .map_err(|_| "无法读取源文件。")?;
+                buffer.truncate(len);
+                Ok((len != 0).then_some(buffer))
+            },
+            report,
+            replace,
+            verify,
+        )
+        .await
+    }
+
+    pub async fn upload_chunks<F>(
+        &self,
+        directory: &str,
+        name: &str,
+        temporary_name: &str,
+        size: Option<u64>,
+        cancel: impl std::future::Future<Output = ()> + Send,
+        mut read: impl FnMut(u64) -> F + Send,
+        mut report: impl FnMut(u64) -> Result<(), String> + Send,
+        replace: bool,
+        verify: impl std::future::Future<Output = Result<(), String>> + Send,
+    ) -> Result<bool, String>
+    where
+        F: std::future::Future<Output = Result<Option<Vec<u8>>, String>> + Send,
+    {
+        let target = child_path(directory, name)?;
+        let temporary = child_path(directory, temporary_name)?;
+        let mut cancel = std::pin::pin!(cancel);
+        let permissions = if replace {
+            if !self.atomic_replace {
+                return Err("此服务器不支持原子替换，可保留两个文件。".into());
+            }
+            let attrs = self
+                .request(self.protocol.lstat(target.as_str()))
+                .await?
+                .attrs;
+            if !attrs.file_type().is_file() {
+                return Err("只能替换普通文件。".into());
+            }
+            let mode = attrs
+                .permissions
+                .ok_or("远程文件未提供权限属性，未替换。")?;
+            if mode & 0o7000 != 0 {
+                return Err("不替换带特殊权限的远程文件，可保留两份。".into());
+            }
+            Some(attrs)
+        } else {
+            self.require_missing(&target).await?;
+            None
+        };
+        if cancelled(&mut cancel).await {
+            return Ok(false);
+        }
+        let open = self.protocol.open(
+            temporary.as_str(),
+            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+            FileAttributes {
+                permissions: Some(0o600),
+                ..FileAttributes::empty()
+            },
+        );
+        let handle = match timeout(REQUEST_TIMEOUT, open).await {
+            Ok(Ok(file)) => file.handle,
+            Ok(Err(ProtocolError::Status(status))) => {
+                return Err(protocol_error(ProtocolError::Status(status)));
+            }
+            _ => {
+                self.abandon();
+                return Err(format!(
+                    "无法确认远程临时文件是否已创建，重新连接后请检查 {temporary}。"
+                ));
+            }
+        };
+        let copy = async {
+            let mut sent = 0u64;
+            while let Some(bytes) = read(sent).await? {
+                let next = sent
+                    .checked_add(bytes.len() as u64)
+                    .filter(|next| size.is_none_or(|size| *next <= size))
+                    .ok_or("传输期间源文件大小发生变化，请重试。")?;
+                self.request(self.protocol.write(&handle, sent, bytes))
+                    .await?;
+                sent = next;
+                report(sent)?;
+            }
+            if size.is_some_and(|size| sent != size) {
+                return Err("传输期间源文件大小发生变化，请重试。".into());
+            }
+            if let Some(original) = &permissions {
+                let attrs = self.request(self.protocol.fstat(&handle)).await?.attrs;
+                if original.uid != attrs.uid || original.gid != attrs.gid {
+                    return Err("无法保持远程文件的所有者和用户组，未替换。".into());
+                }
+                self.request(self.protocol.fsetstat(
+                    &handle,
+                    FileAttributes {
+                        permissions: original.permissions.map(|mode| mode & 0o777),
+                        ..FileAttributes::empty()
+                    },
+                ))
+                .await?;
+            }
+            Ok::<_, String>(true)
+        };
+        let copied = tokio::select! {
+            biased;
+            _ = cancel.as_mut() => Ok(false),
+            result = copy => result,
+        };
+        // Close follows any in-flight write; a cancelled copy must not publish the staging file.
+        let closed = self.request(self.protocol.close(&handle)).await;
+        let close_failed = closed.is_err();
+        let result = match copied.and_then(|completed| closed.map(|_| completed)) {
+            Ok(true) => {
+                async {
+                    if replace {
+                        let current = self
+                            .request(self.protocol.lstat(target.as_str()))
+                            .await?
+                            .attrs;
+                        let original = permissions
+                            .as_ref()
+                            .expect("replacement has original attributes");
+                        if !current.file_type().is_file()
+                            || current.uid != original.uid
+                            || current.gid != original.gid
+                            || current.permissions != original.permissions
+                            || current.size != original.size
+                            || current.mtime != original.mtime
+                        {
+                            return Err("远程文件已变化，未替换。".into());
+                        }
+                        if cancelled(&mut cancel).await {
+                            return Ok(false);
+                        }
+                        verify.await?;
+                    } else {
+                        self.require_missing(&target).await?;
+                    }
+                    if cancelled(&mut cancel).await {
+                        return Ok(false);
+                    }
+                    if replace {
+                        self.request(
+                            self.protocol
+                                .posix_rename(temporary.as_str(), target.as_str()),
+                        )
+                        .await?;
+                    } else {
+                        self.request(self.protocol.rename(temporary.as_str(), target.as_str()))
+                            .await?;
+                    }
+                    Ok(true)
+                }
+                .await
+            }
+            Ok(_) => Ok(false),
+            Err(error) => Err(error),
+        };
+        if !matches!(result, Ok(true)) {
+            let removed = self
+                .file_lookup(self.protocol.remove(temporary.as_str()))
+                .await;
+            if close_failed {
+                self.abandon();
+            }
+            if let Err(error) = removed {
+                let reason = result.err().unwrap_or_else(|| "上传已取消。".into());
+                return Err(format!(
+                    "{reason} 无法清理远程临时文件 {temporary}：{error}"
+                ));
+            }
+        }
+        result
+    }
+
+    async fn rename_no_replace(&self, source: &str, target: &str) -> Result<(), String> {
+        self.require_missing(target).await?;
+        // Standard SFTP v3 RENAME rejects existing destinations, unlike posix-rename.
+        self.request(self.protocol.rename(source, target)).await?;
+        Ok(())
+    }
+
+    async fn require_missing(&self, path: &str) -> Result<(), String> {
+        if self.file_lookup(self.protocol.lstat(path)).await?.is_some() {
+            return Err("远程目录已存在同名条目，未覆盖。".into());
+        }
+        Ok(())
+    }
+
+    async fn file_lookup<T>(
+        &self,
+        request: impl std::future::Future<Output = Result<T, ProtocolError>>,
+    ) -> Result<Option<T>, String> {
+        match timeout(REQUEST_TIMEOUT, request).await {
+            Ok(Ok(reply)) => Ok(Some(reply)),
+            Ok(Err(ProtocolError::Status(status)))
+                if status.status_code == StatusCode::NoSuchFile =>
+            {
+                Ok(None)
+            }
+            Ok(Err(error)) => Err(protocol_error(error)),
+            Err(_) => Err("SFTP 操作超时。".into()),
+        }
     }
 
     pub async fn open_file(&self, path: &str) -> Result<RemoteFile, String> {
@@ -226,11 +602,11 @@ impl Sftp {
     ) -> Result<Option<Vec<u8>>, String> {
         match timeout(
             REQUEST_TIMEOUT,
-            self.protocol.read(&file.handle, offset, READ_SIZE),
+            self.protocol.read(&file.handle, offset, CHUNK_SIZE as u32),
         )
         .await
         {
-            Ok(Ok(chunk)) if !chunk.data.is_empty() && chunk.data.len() <= READ_SIZE as usize => {
+            Ok(Ok(chunk)) if !chunk.data.is_empty() && chunk.data.len() <= CHUNK_SIZE => {
                 Ok(Some(chunk.data))
             }
             Ok(Ok(_)) => Err("服务器返回了无效的文件数据。".into()),
@@ -263,6 +639,26 @@ impl Sftp {
             .map_err(|_| "SFTP 操作超时。")?
             .map_err(protocol_error)
     }
+}
+
+async fn cancelled(cancel: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel.as_mut() => true,
+        _ = std::future::ready(()) => false,
+    }
+}
+
+pub fn child_path(directory: &str, name: &str) -> Result<String, String> {
+    if !directory.starts_with('/')
+        || matches!(name, "" | "." | "..")
+        || name.contains(['/', '\\', ':'])
+    {
+        return Err("远程目录或名称无效。".into());
+    }
+    let path = format!("{}/{name}", directory.trim_end_matches('/'));
+    check_path(&path)?;
+    Ok(path)
 }
 
 fn check_path(path: &str) -> Result<(), String> {
