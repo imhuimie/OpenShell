@@ -268,6 +268,21 @@ impl LocalWriteDir {
             .map_err(|error| mutation_error("无法重命名本机条目", error))
     }
 
+    #[cfg(windows)]
+    pub(crate) fn publish_directory(
+        &self,
+        name: &str,
+        new_name: &str,
+        expected: DeleteIdentity,
+    ) -> Result<(), String> {
+        self.check_open()?;
+        check_name(name)?;
+        check_name(new_name)?;
+        self.native
+            .rename_checked(name, new_name, false, Some(expected))
+            .map_err(|error| mutation_error("无法发布本机文件夹", error))
+    }
+
     pub(crate) fn replace_file(&self, name: &str, new_name: &str) -> Result<(), String> {
         if self.kind(name)? != Some(EntryKind::File)
             || self.kind(new_name)? != Some(EntryKind::File)
@@ -666,17 +681,24 @@ mod native {
     use std::{
         mem::{offset_of, size_of},
         os::windows::{
-            ffi::OsStrExt,
             fs::{MetadataExt, OpenOptionsExt},
             io::AsRawHandle,
         },
     };
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileBasicInfo, FileDispositionInfo, FileIdInfo, FileRenameInfo,
-        GetFileInformationByHandleEx, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_HIDDEN,
-        FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-        FILE_RENAME_INFO, FILE_SHARE_READ,
+    use windows_sys::{
+        Wdk::Storage::FileSystem::{
+            FileRenameInformation, NtSetInformationFile, FILE_RENAME_INFORMATION,
+        },
+        Win32::{
+            Foundation::RtlNtStatusToDosError,
+            Storage::FileSystem::{
+                FileBasicInfo, FileDispositionInfo, FileIdInfo, GetFileInformationByHandleEx,
+                SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_BASIC_INFO,
+                FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+                FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+            },
+            System::IO::IO_STATUS_BLOCK,
+        },
     };
 
     #[derive(Clone)]
@@ -706,7 +728,7 @@ mod native {
         }
 
         fn hold(path: PathBuf, parent: Option<Self>) -> io::Result<Self> {
-            // Directory handles deny replacement and reparse-point changes while traversing absolute Win32 paths.
+            // Do not share delete access while resolving child paths through this directory.
             let file = options()
                 .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
                 .share_mode(FILE_SHARE_READ)
@@ -829,39 +851,58 @@ mod native {
         }
 
         pub(super) fn rename(&self, name: &str, new_name: &str, replace: bool) -> io::Result<()> {
+            self.rename_checked(name, new_name, replace, None)
+        }
+
+        pub(super) fn rename_checked(
+            &self,
+            name: &str,
+            new_name: &str,
+            replace: bool,
+            expected: Option<DeleteIdentity>,
+        ) -> io::Result<()> {
             let (file, kind) = self.mutable_file(name)?;
             if replace && kind != EntryKind::File {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            let name: Vec<u16> = self
-                .0
-                .path
-                .join(new_name)
-                .as_os_str()
-                .encode_wide()
-                .collect();
+            if let Some(expected) = expected {
+                if kind != EntryKind::Directory || file_identity(&file)? != expected {
+                    return Err(io::Error::other("本机暂存文件夹已变化。"));
+                }
+            }
+            let name: Vec<u16> = new_name.encode_utf16().collect();
             let name_bytes = name.len() * size_of::<u16>();
-            let size = (offset_of!(FILE_RENAME_INFO, FileName) + name_bytes + size_of::<u16>())
-                .max(size_of::<FILE_RENAME_INFO>());
+            let size = size_of::<FILE_RENAME_INFORMATION>() + name_bytes;
             let mut buffer = vec![0_usize; size.div_ceil(size_of::<usize>())];
-            let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-            // The DWORD byte length excludes the terminating NUL.
-            let result = unsafe {
+            let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+            let mut io_status = IO_STATUS_BLOCK::default();
+            // A native basename with a null RootDirectory does not reopen the held parent for writes.
+            let status = unsafe {
                 (*info).Anonymous.ReplaceIfExists = replace;
                 (*info).FileNameLength = name_bytes as u32;
                 std::ptr::copy_nonoverlapping(
                     name.as_ptr(),
-                    std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+                    buffer
+                        .as_mut_ptr()
+                        .cast::<u8>()
+                        .add(offset_of!(FILE_RENAME_INFORMATION, FileName))
+                        .cast::<u16>(),
                     name.len(),
                 );
-                SetFileInformationByHandle(
+                NtSetInformationFile(
                     file.as_raw_handle(),
-                    FileRenameInfo,
+                    &mut io_status,
                     info.cast(),
                     size as u32,
+                    FileRenameInformation,
                 )
             };
-            win_result(result)
+            if status < 0 {
+                return Err(io::Error::from_raw_os_error(
+                    unsafe { RtlNtStatusToDosError(status) } as i32,
+                ));
+            }
+            Ok(())
         }
 
         pub(super) fn delete(&self, name: &str, expected: EntryKind) -> io::Result<()> {
@@ -974,9 +1015,18 @@ mod tests {
         assert!(root
             .list(path_string(&sibling.canonicalize().unwrap()).unwrap())
             .is_err());
-        assert!(root
-            .list(path_string(&dir.path().join("nested").join("..")).unwrap())
-            .is_err());
+        let sep = std::path::MAIN_SEPARATOR;
+        for suffix in [
+            format!("nested{sep}.."),
+            format!("nested{sep}."),
+            format!("..{sep}chosen-sibling"),
+        ] {
+            // Joining onto a Windows verbatim PathBuf would normalize the test input.
+            assert!(
+                root.list(&format!("{root_path}{sep}{suffix}")).is_err(),
+                "{suffix:?}"
+            );
+        }
         for name in ["", ".", "..", "a/b", "a\\b", "a:b", "a\0b", "a\nb"] {
             assert!(dir.create_directory(name).is_err(), "{name:?}");
         }
@@ -1081,6 +1131,24 @@ mod tests {
         dir.replace_file("staged", "old").unwrap();
         assert_eq!(dir.kind("staged").unwrap(), None);
         assert_eq!(fs::read(dir.path().join("old")).unwrap(), b"new");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publishing_a_staging_directory_requires_the_original_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = LocalRoot::new(temp.path()).unwrap();
+        let dir = &root.root;
+        dir.create_directory("staged").unwrap();
+        let identity = dir.delete_snapshot("staged").unwrap().identity;
+        dir.rename_child("staged", "original").unwrap();
+        dir.create_directory("staged").unwrap();
+        assert!(dir.publish_directory("staged", "final", identity).is_err());
+        assert_eq!(dir.kind("final").unwrap(), None);
+        dir.publish_directory("original", "final", identity)
+            .unwrap();
+        assert_eq!(dir.delete_snapshot("final").unwrap().identity, identity);
+        assert_eq!(dir.kind("staged").unwrap(), Some(EntryKind::Directory));
     }
 
     #[test]

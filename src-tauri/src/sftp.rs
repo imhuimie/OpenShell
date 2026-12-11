@@ -839,8 +839,15 @@ async fn copy_directory(
     let temporary = format!(".openshell-copy-{}.part", Uuid::new_v4());
     to.mkdir(&temporary).await?;
     let mut created = vec![(to.clone(), temporary.clone())];
+    #[cfg(windows)]
+    let mut staging_identity = None;
     let result = async {
         let target = to.child(&temporary).await?;
+        #[cfg(windows)]
+        if let CopyEndpoint::Local { dir, .. } = &target {
+            let dir = dir.clone();
+            staging_identity = Some(local_io(move || dir.delete_directory_identity()).await?);
+        }
         let mut pending = vec![(source, target, 0)];
         let mut directories = 1;
         while let Some((source, target, depth)) = pending.pop() {
@@ -890,13 +897,33 @@ async fn copy_directory(
                 }
             }
         }
-        if cancel.is_cancelled() {
-            return Ok(false);
-        }
-        to.rename(&temporary, dest).await?;
         Ok::<_, String>(true)
     }
     .await;
+    let result = match result {
+        Ok(true) if !cancel.is_cancelled() => {
+            #[cfg(windows)]
+            if let CopyEndpoint::Local { dir, .. } = to {
+                let identity =
+                    staging_identity.expect("a completed local copy has a staging directory");
+                // Descendant handles must close before NTFS can rename the staging directory.
+                drop(created);
+                let (parent, staging, name) = (dir.clone(), temporary.clone(), dest.to_owned());
+                return local_io(move || parent.publish_directory(&staging, &name, identity))
+                    .await
+                    .map(|()| true)
+                    .map_err(|error| {
+                        format!(
+                            "{error} 暂存路径：{}",
+                            dir.path().join(&temporary).display()
+                        )
+                    });
+            }
+            to.rename(&temporary, dest).await.map(|()| true)
+        }
+        Ok(_) => Ok(false),
+        Err(error) => Err(error),
+    };
     if !matches!(result, Ok(true)) {
         let mut cleanup_failed = false;
         for (dir, name) in created.into_iter().rev() {

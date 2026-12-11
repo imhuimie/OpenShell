@@ -524,7 +524,13 @@ mod tests {
         fs::write(path.join("z-tree/child"), "same").unwrap();
         let endpoint = local(path);
         let first = preview(&endpoint, &["a", "z-tree"]).await.unwrap();
-        fs::rename(path.join("z-tree/child"), path.join("replacement-backup")).unwrap();
+        let CopyEndpoint::Local { dir, .. } = &endpoint else {
+            unreachable!()
+        };
+        dir.child_directory("z-tree")
+            .unwrap()
+            .rename_child("child", "replacement-backup")
+            .unwrap();
         fs::write(path.join("z-tree/child"), "same").unwrap();
         assert!(execute(&endpoint, &first, &first.closed).await.is_err());
         assert_eq!(fs::read(path.join("a")).unwrap(), b"keep");

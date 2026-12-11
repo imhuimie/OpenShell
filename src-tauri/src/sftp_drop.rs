@@ -222,7 +222,7 @@ mod tests {
         assert_eq!(sources[0].name, "note.txt");
         assert!(Arc::ptr_eq(&sources[0].dir, &sources[1].dir));
         assert!(sources[0].check_identity().is_ok());
-        fs::rename(dir.path().join("note.txt"), dir.path().join("old.txt")).unwrap();
+        sources[0].dir.rename_child("note.txt", "old.txt").unwrap();
         fs::write(dir.path().join("note.txt"), "replacement").unwrap();
         assert!(sources[0].check_identity().is_err());
         assert!(prepare_sources(vec![PathBuf::from("relative.txt")]).is_err());
