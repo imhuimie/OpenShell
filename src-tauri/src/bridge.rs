@@ -346,6 +346,41 @@ fn start_session(
 }
 
 #[tauri::command]
+pub(crate) async fn forward_start(
+    state: State<'_, Sessions>,
+    id: Uuid,
+    local_port: u16,
+    remote_port: u16,
+) -> Result<(), String> {
+    let live = state.active(id).ok_or("SSH 会话已断开。")?;
+    if live.stopped.is_cancelled() {
+        return Err("SSH 会话正在关闭。".into());
+    }
+    live.forwards.start(local_port, remote_port).await
+}
+
+#[tauri::command]
+pub(crate) async fn forward_stop(
+    state: State<'_, Sessions>,
+    id: Uuid,
+    local_port: u16,
+) -> Result<(), String> {
+    if let Some(live) = state.active(id) {
+        live.forwards.stop(local_port).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn forward_list(
+    state: State<'_, Sessions>,
+    id: Uuid,
+) -> Result<Vec<ssh::ForwardInfo>, String> {
+    let live = state.active(id).ok_or("SSH 会话已断开。")?;
+    Ok(live.forwards.list().await)
+}
+
+#[tauri::command]
 pub(crate) async fn ssh_input(
     state: State<'_, Sessions>,
     id: Uuid,
@@ -474,6 +509,7 @@ async fn run(
         let live = ActiveSession {
             endpoint,
             monitor: session.monitor(),
+            forwards: session.forwards(),
             stopped: entry.cancel.child_token(),
         };
         entry.active = Some(live.clone());

@@ -11,8 +11,9 @@ async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'libra
   page.on('pageerror', (error) => errors.push(error));
   await page.addInitScript(({ host, fingerprint, files, scenario }) => {
     type Channel = { id: number };
-    type Args = { id: string; name: string; conflict: string; path: string; request: { hostId?: string; confirmedFingerprint: string | null }; onEvent: Channel };
+    type Args = { id: string; localPort: number; remotePort: number; name: string; conflict: string; path: string; request: { hostId?: string; confirmedFingerprint: string | null }; onEvent: Channel };
     const calls: Call[] = [];
+    const rules = new Map<string, { localPort: number; remotePort: number; failures: number }[]>();
     const callbacks = new Map<number, (data: unknown) => void>();
     let nextCallback = 0;
     let retries = 0;
@@ -49,6 +50,14 @@ async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'libra
             emit({ index: 1, message: { type: 'output', sequence: 1, bytes } });
             return;
           }
+          case 'forward_list': return rules.get(args.id) ?? [];
+          case 'forward_start': {
+            if (args.localPort === 9090) throw '本机端口已被占用，请更换端口。';
+            const entry = { localPort: args.localPort, remotePort: args.remotePort, failures: 0 };
+            rules.set(args.id, [...(rules.get(args.id) ?? []), entry]);
+            return;
+          }
+          case 'forward_stop': rules.set(args.id, (rules.get(args.id) ?? []).filter((rule) => rule.localPort !== args.localPort)); return;
           case 'ssh_ack': return;
           case 'ssh_resize': case 'ssh_input': case 'ssh_close': case 'sftp_watch_drops': case 'sftp_disconnect': case 'sftp_local_close': return;
           case 'sftp_connect':
@@ -87,6 +96,58 @@ async function chooseLocal(page: Page, side: '左' | '右') {
   await page.getByRole('button', { name: '选择本地文件夹' }).click();
   await expect(page.getByRole('grid').filter({ hasText: files[0] })).toBeVisible();
 }
+
+test('端口转发限定就绪会话，处理端口冲突并独立启停', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  const open = page.getByRole('button', { name: '端口转发', exact: true });
+  await open.click();
+  await expect(page.getByText('先连接一个 SSH 终端')).toBeVisible();
+  await page.getByRole('button', { name: '前往主机库' }).click();
+  await (await selectHost(page)).getByRole('button', { name: '连接终端' }).click();
+  const tabs = page.getByRole('tab', { name: `${host.name}，已连接` });
+  await tabs.first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '复制会话' }).click();
+  await expect(tabs).toHaveCount(2);
+  const sessions = await calls(page, 'ssh_connect_saved');
+  await page.keyboard.press('Control+Shift+p');
+  await page.getByRole('combobox', { name: '搜索命令、标签和主机' }).fill('端口转发');
+  await page.keyboard.press('Enter');
+  const select = page.getByRole('combobox', { name: 'SSH 会话' });
+  const local = page.getByRole('spinbutton', { name: '本机端口' });
+  const remote = page.getByRole('spinbutton', { name: '服务器端口' });
+  const startRule = page.getByRole('button', { name: '启动转发' });
+  await expect(startRule).toBeEnabled();
+  await local.fill('80');
+  await remote.fill('8080');
+  await startRule.click();
+  expect(await calls(page, 'forward_start')).toHaveLength(0);
+  await local.fill('9090');
+  await startRule.click();
+  await expect(page.getByRole('alert')).toContainText('端口已被占用');
+  await local.fill('18080');
+  await startRule.click();
+  const stop = page.getByRole('button', { name: '停止转发 18080' });
+  await expect(stop).toBeVisible();
+  expect((await calls(page, 'forward_start'))[1].args).toEqual({ id: sessions[0].args.id, localPort: 18080, remotePort: 8080 });
+  await expect(stop).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole('status')).toContainText('本机端口 18080 已开始监听');
+  await select.selectOption({ index: 1 });
+  await expect(page.getByText('此会话没有正在监听的端口。')).toBeVisible();
+  await expect(stop).toHaveCount(0);
+  await select.selectOption({ index: 0 });
+  await stop.click();
+  await expect(stop).toHaveCount(0);
+  expect((await calls(page, 'forward_stop'))[0].args).toEqual({ id: sessions[0].args.id, localPort: 18080 });
+  expect(await calls(page, 'ssh_close')).toHaveLength(0);
+  expect(await calls(page, 'ssh_input')).toHaveLength(0);
+  for (let i = 0; i < 2; i++) {
+    await tabs.first().click({ button: 'right' });
+    await page.getByRole('menuitem', { name: '关闭标签' }).click();
+    await expect(tabs).toHaveCount(1 - i);
+  }
+  await expect(page.getByText('先连接一个 SSH 终端')).toBeVisible();
+  expect(errors).toEqual([]);
+});
 
 test('主应用脚本尚未加载时启动页已使用本机深色偏好', async ({ page }) => {
   await page.emulateMedia({ colorScheme: 'light' });

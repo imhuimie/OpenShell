@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 
+mod forwarding;
 mod monitor;
 pub mod sftp;
 
+pub use forwarding::{ForwardInfo, LocalForwards};
 pub use monitor::MonitorExec;
+
+type SharedClient = Arc<tokio::sync::RwLock<Option<client::Handle<HostVerifier>>>>;
 
 use std::{
     collections::VecDeque,
@@ -300,6 +304,7 @@ impl Drop for SocketGuard {
 
 pub struct Session {
     monitor: MonitorExec,
+    forwards: LocalForwards,
     read: ChannelReadHalf,
     write: SessionWriter,
     fingerprint: String,
@@ -486,7 +491,9 @@ async fn open_session(
         }),
         closed: closed_receiver.clone(),
     };
+    let client = Arc::new(tokio::sync::RwLock::new(Some(client)));
     let mut session = Session {
+        forwards: LocalForwards::new(client.clone(), closed_receiver.clone()),
         monitor: MonitorExec::new(client, closed_receiver),
         read,
         write,
@@ -549,6 +556,10 @@ impl Session {
 
     pub fn writer(&self) -> SessionWriter {
         self.write.clone()
+    }
+
+    pub fn forwards(&self) -> LocalForwards {
+        self.forwards.clone()
     }
 
     pub fn monitor(&self) -> MonitorExec {

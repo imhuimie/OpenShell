@@ -36,6 +36,7 @@ export function CommandPalette({ hosts, tabs, navigate, select, connect, appeara
     { icon: 'computer', label: '终端外观', detail: '设置', keywords: '字体 字号 行距 主题 配色', run: appearance },
     { icon: 'snippet', label: '命令片段', detail: '工作区', run: () => navigate('snippets') },
     { icon: 'clock', label: '会话日志', detail: '工作区', run: () => navigate('logs') },
+    { icon: 'forward', label: '端口转发', detail: '工作区', keywords: '本地转发', run: () => navigate('forwarding') },
     { icon: 'key', label: '密钥库', detail: '工作区', run: () => navigate('keychain') },
     { icon: 'fingerprint', label: '已知主机', detail: '工作区', run: () => navigate('known') },
   ];

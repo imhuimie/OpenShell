@@ -45,7 +45,7 @@ export function AddressFields({ initial }: { initial?: Partial<Address> }) {
 type EditorState = { type: 'edit'; profile?: HostProfile } | { type: 'delete'; profile: HostProfile } | { type: 'badge'; profile: HostProfile };
 type HostMenu = { id: string; x: number; y: number; trigger: HTMLElement };
 
-export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navigate, snippets, logs, openHost, openFiles, openManual, openHostIds, selectedHostId, atCapacity, connecting, onEditorChange }: {
+export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navigate, snippets, logs, forwarding, openHost, openFiles, openManual, openHostIds, selectedHostId, atCapacity, connecting, onEditorChange }: {
   preferences: ReturnType<typeof useHostPreferences>;
   hosts: HostProfile[];
   setHosts: React.Dispatch<React.SetStateAction<HostProfile[]>>;
@@ -55,6 +55,7 @@ export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navig
   navigate: (view: LibraryView) => void;
   snippets: ReactNode;
   logs: ReactNode;
+  forwarding: ReactNode;
   openHost: (profile: HostProfile, intent?: SavedConnection | 'options') => void;
   openFiles: (profile: HostProfile) => void;
   openManual: (initial?: Partial<Address>) => void;
@@ -151,7 +152,6 @@ export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navig
     setSelection(profile.id);
     openHost(profile, options);
   }
-  const viewLabel = { hosts: '主机', keychain: '密钥库', forwarding: '端口转发', snippets: '命令片段', known: '已知主机', logs: '会话日志' }[view];
 
   function quickConnect(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -325,15 +325,7 @@ export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navig
       if (editor || loading || loadError) return;
       if (!openHostIds.has(profile.id)) openEditor({ type: 'edit', profile }, document.activeElement instanceof HTMLElement ? document.activeElement : null);
       else setNotice('请先关闭此主机的连接标签，再编辑凭据。');
-    }} /> : view === 'known' ? <KnownHosts desktop={desktop} /> : view === 'logs' ? logs : <section className="vault-workspace" aria-label={viewLabel}>
-      <div className="workspace-toolbar"><h1 className="section-title">{viewLabel}</h1></div>
-      <div className="library-content"><div className="workspace-empty">
-        <span className="item-icon"><Icon name="forward" size={22} /></span>
-        <h2>{viewLabel}尚未实现</h2>
-        <p>当前版本支持交互式 SSH。</p>
-        <button className="tool-button" type="button" onClick={() => navigate('hosts')}>返回主机</button>
-      </div></div>
-    </section>}
+    }} /> : view === 'known' ? <KnownHosts desktop={desktop} /> : view === 'logs' ? logs : forwarding}
     {notice && view === 'keychain' && <p className="vault-feedback" role="status">{notice}</p>}
     {editor?.type === 'badge' ? <BadgeDrawer name={editor.profile.name} value={preferences.badges[editor.profile.id]}
       groupColor={editor.profile.group ? groupColors.indexOf(editor.profile.group) % 5 : undefined} close={() => dismissEditor()}

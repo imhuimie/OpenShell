@@ -15,6 +15,7 @@ const CANCEL_HISTORY: usize = 64;
 pub(crate) struct ActiveSession {
     pub(crate) endpoint: Endpoint,
     pub(crate) monitor: MonitorExec,
+    pub(crate) forwards: openshell_ssh::LocalForwards,
     pub(crate) stopped: CancellationToken,
 }
 

@@ -156,6 +156,28 @@ impl server::Handler for Handler {
         }
     }
 
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        target: &str,
+        port: u32,
+        source: &str,
+        _: u32,
+        reply: ChannelOpenHandle,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        assert_eq!((target, source), ("127.0.0.1", "127.0.0.1"));
+        if port == 8080 {
+            reply.accept().await;
+            tokio::spawn(async move {
+                let mut stream = channel.into_stream();
+                let (mut read, mut write) = tokio::io::split(&mut stream);
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+        Ok(())
+    }
+
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
@@ -361,7 +383,12 @@ impl server::Handler for Handler {
             assert_eq!(data, b"stty size\n");
             return session.data(channel, pty.stty_size());
         }
-        if self.sftp_channel == Some(channel) {
+        if self.sftp_channel == Some(channel)
+            || self
+                .channel
+                .as_ref()
+                .is_some_and(|shell| shell.id() != channel)
+        {
             return Ok(());
         }
         if self.shell == Shell::Duplex {
@@ -1521,6 +1548,64 @@ async fn independent_writer_and_reader_make_progress_with_full_windows() {
             | (Event::OutputFinished(0), Event::InputFinished(0))
     ));
     within(session.close()).await;
+}
+
+#[tokio::test]
+async fn local_forward_is_scoped_to_the_session_and_releases_ports() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    let mut server = Server::start(Shell::Monitor(Probe::Overview), None).await;
+    let mut session = server.known().await;
+    server.initialized(0).await;
+    output(&mut session, b"ready").await;
+    let rules = session.forwards();
+    let reserved = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = reserved.local_addr().unwrap();
+    let port = addr.port();
+    assert!(rules.start(port, 8080).await.is_err());
+    assert!(rules.start(0, 8080).await.is_err());
+    assert!(rules.start(port, 0).await.is_err());
+    drop(reserved);
+    rules.start(port, 8080).await.unwrap();
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    let data = b"\0forward\xff";
+    socket.write_all(data).await.unwrap();
+    let mut bytes = [0; 9];
+    within(socket.read_exact(&mut bytes)).await.unwrap();
+    assert_eq!(&bytes, data);
+    assert_eq!(rules.list().await[0].failures, 0);
+    within(
+        session
+            .monitor()
+            .collect(Request::Overview, std::future::pending()),
+    )
+    .await
+    .unwrap();
+    within(rules.stop(port)).await;
+    assert!(matches!(
+        within(socket.read(&mut bytes)).await,
+        Ok(0) | Err(_)
+    ));
+    assert!(rules.list().await.is_empty());
+    assert!(TcpStream::connect(addr).await.is_err());
+    within(session.write(b"interactive")).await.unwrap();
+    output(&mut session, b"interactive!").await;
+    rules.start(port, 8081).await.unwrap();
+    let mut denied = TcpStream::connect(addr).await.unwrap();
+    assert!(matches!(
+        within(denied.read(&mut bytes)).await,
+        Ok(0) | Err(_)
+    ));
+    assert_eq!(rules.list().await[0].failures, 1);
+    within(session.close()).await;
+    within(async {
+        while !rules.list().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(TcpStream::connect(addr).await.is_err());
+    assert!(rules.start(port, 8080).await.is_err());
 }
 
 #[tokio::test]

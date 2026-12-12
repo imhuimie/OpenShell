@@ -5,7 +5,7 @@ use openshell_monitor::{
 };
 use russh::{Channel, ChannelMsg, client};
 use tokio::{
-    sync::{Mutex, Semaphore, oneshot, watch},
+    sync::{Semaphore, oneshot, watch},
     time::sleep,
 };
 
@@ -18,22 +18,22 @@ type ProbeChannel = Channel<client::Msg>;
 
 #[derive(Clone)]
 pub struct MonitorExec {
-    client: Arc<Mutex<Option<SshClient>>>,
+    client: crate::SharedClient,
     active: Arc<Semaphore>,
     closed: watch::Receiver<bool>,
 }
 
 impl MonitorExec {
-    pub(super) fn new(client: SshClient, closed: watch::Receiver<bool>) -> Self {
+    pub(super) fn new(client: crate::SharedClient, closed: watch::Receiver<bool>) -> Self {
         Self {
-            client: Arc::new(Mutex::new(Some(client))),
+            client,
             active: Arc::new(Semaphore::new(1)),
             closed,
         }
     }
 
     pub(super) async fn take_client(&self) -> Option<SshClient> {
-        self.client.lock().await.take()
+        self.client.write().await.take()
     }
 
     pub async fn collect(
@@ -115,7 +115,7 @@ impl MonitorExec {
     }
 
     async fn open_channel(&self) -> Result<ProbeChannel, MonitorError> {
-        let client = self.client.lock().await;
+        let client = self.client.read().await;
         client
             .as_ref()
             .ok_or_else(disconnected)?

@@ -1,0 +1,17 @@
+.forwarding .library-content > * { max-width: 760px; margin-inline: auto; }
+.forwarding label { display: grid; gap: 6px; font-weight: 600; font-size: 13px; min-width: 0; }
+.forwarding :is(input,select) { min-width: 0; width: 100%; height: 36px; font-weight: 400; padding: 0 8px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); background: var(--surface); text-overflow: ellipsis; }
+.forwarding .forward-form, .forwarding li { padding: 16px; border-radius: 12px; border: 1px solid var(--border); background: var(--panel); }
+.forwarding .forward-form { margin-block: 18px; }
+.forwarding .forward-feedback { margin: 8px 0 0; color: var(--positive); font-size: 13px; }
+.forwarding li { scroll-margin-block: 12px; }
+.forward-form fieldset { display: grid; grid-template-columns: 1fr auto 1fr auto; gap: 10px; align-items: end; padding: 0; margin: 0; border: 0; min-width: 0; }
+.forward-form fieldset > svg { margin-bottom: 10px; color: var(--muted); }
+.forward-header, .forwarding li { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.forward-header h2, .forwarding ul { margin: 0; padding: 0; }
+.forwarding li { margin-top: 8px; font-size: 13px; overflow-wrap: anywhere; }
+.forwarding li p { margin: 5px 0 0; }
+@media (max-width: 720px) {
+  .forward-form fieldset { grid-template-columns: 1fr auto 1fr; }
+  .forward-form fieldset button { grid-column: 1 / -1; }
+}

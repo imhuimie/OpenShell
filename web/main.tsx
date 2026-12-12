@@ -13,6 +13,7 @@ import { Icon } from './icons';
 import { SessionLogs } from './session-logs';
 import { SessionTab } from './session-tab';
 import { SplitDivider } from './split-divider';
+import { Forwarding } from './forwarding';
 import { SettingsDialog, useDisplay } from './settings';
 import { SftpWorkspace, type SftpWorkspaceHandle } from './sftp';
 import { useSnippets, SnippetsView, TerminalSnippets, type Snippet } from './vault-tools';
@@ -43,7 +44,7 @@ const stageLabels: Record<ConnectionStage | 'prepare', string> = {
   openChannel: '打开 SSH 会话通道', requestPty: '分配远程终端（PTY）', startShell: '启动远程 Shell',
 };
 
-type Tab = { id: string; title: string; alias?: string; host?: HostProfile; initial?: Partial<Address>; status: Status['type']; draft?: boolean; returnTo?: string | null };
+type Tab = { id: string; sessionId?: string; title: string; alias?: string; host?: HostProfile; initial?: Partial<Address>; status: Status['type']; draft?: boolean; returnTo?: string | null };
 
 function tone(status: Status['type']) {
   if (status === 'ready') return 'good';
@@ -171,7 +172,7 @@ function App() {
       const draft = tab.draft && status.type === 'idle';
       if (tab.status === status.type && tab.title === title && tab.draft === draft) return tab;
       const initial = !tab.host && 'address' in status ? status.address : tab.initial;
-      return { ...tab, status: status.type, title, draft, initial };
+      return { ...tab, status: status.type, sessionId: status.type === 'ready' ? status.id : undefined, title, draft, initial };
     }));
   }, [connected]);
 
@@ -275,6 +276,8 @@ function App() {
     <section className="session-area" aria-label="会话工作区" data-split={split?.axis}>
       <div className="library-workspace" role="tabpanel" id="panel-library" aria-labelledby="tab-hosts" hidden={!showLibrary}>
         <HostLibrary hosts={hosts} setHosts={setHosts} preferences={preferences} onEditorChange={setEditingHost} desktop={desktop} view={view} navigate={navigate} snippets={<SnippetsView {...snippetStore} />} logs={<SessionLogs desktop={desktop} />}
+          forwarding={showLibrary && <Forwarding hosts={() => navigate('hosts')} sessions={visibleTabs.flatMap((tab, i) => tab.sessionId && !removing.includes(tab.id)
+            ? [{ id: tab.sessionId, label: `标签 ${i + 1} · ${tab.title} · ${tab.target}` }] : [])} />}
           openManual={(initial) => openTab(undefined, initial)} openHost={(host, intent) => openTab(host, undefined, intent)} openFiles={openFiles} selectedHostId={draft?.host?.id} connecting={!!draft}
           openHostIds={new Set(tabs.flatMap((tab) => tab.host ? [tab.host.id] : []))} atCapacity={tabs.length >= MAX_TABS} />
         <div ref={setDraftMount} className="draft-slot" />
