@@ -1,5 +1,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { FitAddon } from '@xterm/addon-fit';
+import { SearchAddon } from '@xterm/addon-search';
+import { terminalOptions, type Appearance } from './terminal-appearance';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 
@@ -114,6 +116,7 @@ export class SshWorkspace {
     private readonly showOverflow: (overflow: boolean) => void,
     private readonly mac: boolean,
     private readonly showLogWarning: (message: string) => void,
+    private appearance: Appearance,
   ) {
     this.openTerminal();
     this.observer = new ResizeObserver(this.scheduleMeasure);
@@ -123,24 +126,29 @@ export class SshWorkspace {
     this.scheduleMeasure();
   }
 
+  private search!: SearchAddon;
+
+  findOutput(term: string, backward: boolean) {
+    return backward ? this.search.findPrevious(term) : this.search.findNext(term);
+  }
+
+  setAppearance(appearance: Appearance) {
+    this.appearance = appearance;
+    this.terminal.options = terminalOptions(appearance);
+    this.scheduleMeasure();
+  }
+
   private openTerminal() {
     this.fit = new FitAddon();
+    this.search = new SearchAddon();
     this.terminal = new Terminal({
-      theme: {
-        background: '#151827', foreground: '#27db82', cursor: '#27db82', selectionBackground: '#254e52',
-        black: '#25293a', brightBlack: '#8d9da7', red: '#f15f91', brightRed: '#ff93ac',
-        green: '#27db82', brightGreen: '#72f0b1', yellow: '#dfc37d', brightYellow: '#f7de9f',
-        blue: '#87aef8', brightBlue: '#afc9ff', magenta: '#d4a0ec', brightMagenta: '#e7c6f8',
-        cyan: '#77d8dc', brightCyan: '#a0f1f2', white: '#dbe6ed', brightWhite: '#ffffff',
-      },
-      fontFamily: '"SFMono-Regular", Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace',
-      fontSize: 14,
-      lineHeight: 1.15,
+      ...terminalOptions(this.appearance),
       scrollback: 3000,
       cursorBlink: false,
       disableStdin: true,
     });
     this.terminal.loadAddon(this.fit);
+    this.terminal.loadAddon(this.search);
     this.terminal.parser.registerOscHandler(8, () => true);
     this.terminal.open(this.element);
     this.terminal.textarea?.setAttribute('aria-label', 'SSH 终端输入');

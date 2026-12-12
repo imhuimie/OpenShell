@@ -44,7 +44,9 @@ export function AddressFields({ initial }: { initial?: Partial<Address> }) {
 type EditorState = { type: 'edit'; profile?: HostProfile } | { type: 'delete'; profile: HostProfile };
 type HostMenu = { id: string; x: number; y: number; trigger: HTMLElement };
 
-export function HostLibrary({ desktop, view, navigate, snippets, logs, openHost, openFiles, openManual, openHostIds, selectedHostId, atCapacity, connecting, onEditorChange }: {
+export function HostLibrary({ hosts, setHosts, desktop, view, navigate, snippets, logs, openHost, openFiles, openManual, openHostIds, selectedHostId, atCapacity, connecting, onEditorChange }: {
+  hosts: HostProfile[];
+  setHosts: React.Dispatch<React.SetStateAction<HostProfile[]>>;
   onEditorChange: (open: boolean) => void;
   desktop: boolean;
   view: LibraryView;
@@ -59,7 +61,6 @@ export function HostLibrary({ desktop, view, navigate, snippets, logs, openHost,
   atCapacity: boolean;
   connecting: boolean;
 }) {
-  const [hosts, setHosts] = useState<HostProfile[]>([]);
   const [loading, setLoading] = useState(desktop);
   const [loadError, setLoadError] = useState('');
   const [notice, setNotice] = useState('');

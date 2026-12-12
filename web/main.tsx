@@ -6,8 +6,11 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AuthMethods, CredentialFields, credentialLoader, type AuthMethod } from './credentials';
 import { AddressFields, HostLibrary, addressFrom, addressLabel, errorMessage, type HostProfile, type LibraryView } from './hosts';
 import { DismissibleDrawer } from './drawer';
+import { CommandPalette } from './command-palette';
+import { AppearanceDialog, loadAppearance, terminalOptions, type Appearance } from './terminal-appearance';
 import { Icon } from './icons';
 import { SessionLogs } from './session-logs';
+import { SessionTab } from './session-tab';
 import { SftpWorkspace, type SftpWorkspaceHandle } from './sftp';
 import { useSnippets, SnippetsView, TerminalSnippets, type Snippet } from './vault-tools';
 import type { Address, SshWorkspace, Connection, ConnectionStage, SavedConnection, Status } from './session';
@@ -37,7 +40,7 @@ const stageLabels: Record<ConnectionStage | 'prepare', string> = {
   openChannel: '打开 SSH 会话通道', requestPty: '分配远程终端（PTY）', startShell: '启动远程 Shell',
 };
 
-type Tab = { id: string; title: string; host?: HostProfile; initial?: Partial<Address>; status: Status['type']; draft?: boolean; returnTo?: string | null };
+type Tab = { id: string; title: string; alias?: string; host?: HostProfile; initial?: Partial<Address>; status: Status['type']; draft?: boolean; returnTo?: string | null };
 
 function tone(status: Status['type']) {
   if (status === 'ready') return 'good';
@@ -77,7 +80,10 @@ function App() {
   const [navCollapsed, setNavCollapsed] = useState(false);
   const [draftMount, setDraftMount] = useState<HTMLDivElement | null>(null);
   const snippetStore = useSnippets();
-  const visibleTabs = tabs.filter((tab) => !tab.draft);
+  const visibleTabs = tabs.filter((tab) => !tab.draft).map((tab) => ({
+    ...tab, title: tab.alias ?? tab.title,
+    target: tab.host ? `${tab.host.username}@${addressLabel(tab.host)}` : `${tab.initial?.username}@${tab.title}`,
+  }));
   const workspaceTabs = ['hosts', 'sftp', ...visibleTabs.map((tab) => tab.id)];
   const draftTrigger = useRef<HTMLElement | null>(null);
   const preparedConnections = useRef(new Map<string, SavedConnection>());
@@ -152,9 +158,28 @@ function App() {
       if (tab.id !== id) return tab;
       const title = tab.host?.name ?? ('address' in status ? addressLabel(status.address) : tab.title);
       const draft = tab.draft && status.type === 'idle';
-      return tab.status === status.type && tab.title === title && tab.draft === draft ? tab : { ...tab, status: status.type, title, draft };
+      if (tab.status === status.type && tab.title === title && tab.draft === draft) return tab;
+      const initial = !tab.host && 'address' in status ? status.address : tab.initial;
+      return { ...tab, status: status.type, title, draft, initial };
     }));
   }, []);
+
+  function moveTab(id: string, to: string) {
+    setTabs((current) => {
+      const from = current.findIndex((tab) => tab.id === id);
+      const dest = current.findIndex((tab) => tab.id === to);
+      if (from < 0 || dest < 0 || from === dest) return current;
+      const next = current.slice();
+      next.splice(from, 1);
+      next.splice(dest, 0, current[from]!);
+      return next;
+    });
+    requestAnimationFrame(() => {
+      const button = tabButtons.current.get(id);
+      button?.focus({ preventScroll: true });
+      button?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+  }
 
   function tabNavigation(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     let next: number;
@@ -178,6 +203,25 @@ function App() {
     tabButtons.current.get(id)?.focus();
   }
 
+  const [hosts, setHosts] = useState<HostProfile[]>([]);
+  const [appearance, setAppearance] = useState(loadAppearance);
+  const [panel, setPanel] = useState<'commands' | 'appearance' | null>(null);
+  const blocked = !!draft || editingHost;
+  const openCommands = useEffectEvent(() => {
+    if (!blocked && !panel && !document.querySelector('dialog[open], .side-drawer:not([hidden]):not([hidden] *)')) setPanel('commands');
+  });
+  useEffect(() => {
+    function shortcut(event: globalThis.KeyboardEvent) {
+      if (event.isComposing || event.altKey || !event.shiftKey || event.key.toLowerCase() !== 'p' ||
+        (mac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) openCommands();
+    }
+    window.addEventListener('keydown', shortcut, true);
+    return () => window.removeEventListener('keydown', shortcut, true);
+  }, []);
+
   const homeTab = showSftp ? 'sftp' : 'hosts';
   return <main className={`application${showLibrary || showSftp ? '' : ' terminal-mode'}${navCollapsed ? ' nav-collapsed' : ''}`}>
     <header className="session-chrome" aria-label="OpenShell">
@@ -193,24 +237,28 @@ function App() {
             <Icon name={id === 'hosts' ? 'vault' : 'folder'} />{id === 'hosts' ? '工作区' : 'SFTP'}
           </button>
         </div>)}
-        {visibleTabs.map((tab, index) => <div className={`session-tab remote-tab ${selected === tab.id ? 'selected' : ''}`} data-tone={tone(tab.status)} key={tab.id}>
-          <button className="tab-close" type="button" disabled={removing.includes(tab.id)} aria-label={`关闭 ${tab.title} 标签`} onClick={() => { void removeTab(tab.id); }}><Icon name="close" size={15} /></button>
-          <button type="button" role="tab" id={`tab-${tab.id}`} aria-controls={`panel-${tab.id}`} aria-selected={selected === tab.id}
-            aria-label={`${tab.title}，${labels[tab.status]}`} tabIndex={selected === tab.id ? 0 : -1} ref={(node) => {
-              if (node) tabButtons.current.set(tab.id, node);
-              else tabButtons.current.delete(tab.id);
-            }} onClick={() => setSelected(tab.id)} onKeyDown={(event) => tabNavigation(event, index + 2)}>
-            <span className="tab-title">{tab.title}</span><Icon name="terminal" size={16} />
-          </button>
-        </div>)}
+        {visibleTabs.map((tab, index) => <SessionTab key={tab.id} id={tab.id} title={tab.title} selected={selected === tab.id}
+          target={tab.target}
+          state={labels[tab.status]} tone={tone(tab.status)} buttons={tabButtons.current} closing={removing.includes(tab.id)}
+          left={visibleTabs[index - 1]?.id} right={visibleTabs[index + 1]?.id} move={(to) => moveTab(tab.id, to)}
+          rename={(alias) => setTabs((current) => current.map((entry) => entry.id === tab.id ? { ...entry, alias: alias || undefined } : entry))}
+          canCopy={desktop && !blocked && tabs.length < MAX_TABS && !removing.includes(tab.id)} copy={() => openTab(tab.host, tab.initial)}
+          select={() => setSelected(tab.id)} navigate={(event) => tabNavigation(event, index + 2)} close={() => { void removeTab(tab.id); }} />)}
       </div>
       <button className="chrome-button new-session" type="button" disabled={!desktop || editingHost || tabs.length >= MAX_TABS} onClick={() => openTab()} aria-label="新建临时连接" title="新建临时连接"><Icon name="plus" size={18} /></button>
       <div className="titlebar-space" data-tauri-drag-region={windows && desktop ? true : undefined} />
+      <button type="button" className="chrome-button" aria-label="命令面板" disabled={blocked} aria-haspopup="dialog"
+        aria-keyshortcuts={mac ? 'Meta+Shift+P' : 'Control+Shift+P'} title={`命令面板（${mac ? '⌘⇧P' : 'Ctrl+Shift+P'}）`} onClick={() => setPanel('commands')}><Icon name="search" /></button>
+      <button type="button" className="chrome-button" aria-label="终端外观" disabled={blocked} aria-haspopup="dialog" title="终端外观" onClick={() => setPanel('appearance')}><Icon name="computer" /></button>
       <WindowControls />
     </header>
+    {panel === 'commands' && <CommandPalette hosts={hosts} tabs={visibleTabs.filter((tab) => !removing.includes(tab.id)).map((tab) => ({ id: tab.id, title: tab.title, state: labels[tab.status] }))}
+      navigate={(next) => { navigate(next); tabButtons.current.get(next === 'sftp' ? 'sftp' : 'hosts')?.focus(); }} select={setSelected}
+      connect={desktop && tabs.length < MAX_TABS ? openTab : undefined} appearance={() => setPanel('appearance')} close={() => setPanel(null)} />}
+    {panel === 'appearance' && <AppearanceDialog value={appearance} apply={setAppearance} close={() => setPanel(null)} />}
     <section className="session-area" aria-label="会话工作区">
       <div className="library-workspace" role="tabpanel" id="panel-library" aria-labelledby="tab-hosts" hidden={!showLibrary}>
-        <HostLibrary onEditorChange={setEditingHost} desktop={desktop} view={view} navigate={navigate} snippets={<SnippetsView {...snippetStore} />} logs={<SessionLogs desktop={desktop} />}
+        <HostLibrary hosts={hosts} setHosts={setHosts} onEditorChange={setEditingHost} desktop={desktop} view={view} navigate={navigate} snippets={<SnippetsView {...snippetStore} />} logs={<SessionLogs desktop={desktop} />}
           openManual={(initial) => openTab(undefined, initial)} openHost={(host, intent) => openTab(host, undefined, intent)} openFiles={openFiles} selectedHostId={draft?.host?.id} connecting={!!draft}
           openHostIds={new Set(tabs.flatMap((tab) => tab.host ? [tab.host.id] : []))} atCapacity={tabs.length >= MAX_TABS} />
         <div ref={setDraftMount} className="draft-slot" />
@@ -219,14 +267,15 @@ function App() {
         navigate('hosts');
         tabButtons.current.get('hosts')?.focus();
       }} />
-      {tabs.map((tab) => <SessionPane key={tab.id} tab={tab} active={selected === tab.id} panes={panes.current} updateTab={updateTab}
+      {tabs.map((tab) => <SessionPane key={tab.id} appearance={appearance} tab={tab} active={selected === tab.id} panes={panes.current} updateTab={updateTab}
         draftMount={draftMount} takePreparedConnection={takePreparedConnection} snippets={snippetStore.snippets} onManageSnippets={() => navigate('snippets')}
         openFiles={openFiles} filesAvailable={!draft && !editingHost} closeTab={() => { void removeTab(tab.id); }} removing={removing.includes(tab.id)} />)}
     </section>
   </main>;
 }
 
-function SessionPane({ tab, active, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable }: {
+function SessionPane({ appearance, tab, active, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable }: {
+  appearance: Appearance;
   tab: Tab; active: boolean; panes: Map<string, Pick<SshWorkspace, 'close'>>; updateTab: (id: string, status: Status) => void;
   takePreparedConnection: (id: string) => SavedConnection | undefined;
   draftMount: HTMLElement | null; snippets: Snippet[]; onManageSnippets: () => void; closeTab: () => void; removing: boolean;
@@ -234,6 +283,33 @@ function SessionPane({ tab, active, panes, updateTab, closeTab, removing, draftM
 }) {
   const { id, host } = tab;
   const sftpButton = useRef<HTMLButtonElement>(null);
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [noMatch, setNoMatch] = useState(false);
+
+  function openSearch() {
+    if (searchInput.current) {
+      searchInput.current.focus();
+      searchInput.current.select();
+    } else {
+      setNoMatch(false);
+      setSearchOpen(true);
+    }
+  }
+
+  function findOutput(backward = false) {
+    const term = searchInput.current!.value;
+    const found = workspace.current!.findOutput(term, backward);
+    setNoMatch(!!term && !found);
+  }
+
+  function closeSearch() {
+    if (searchInput.current?.value) workspace.current?.findOutput('', false);
+    setSearchOpen(false);
+    if (status.type === 'ready') workspace.current?.focus();
+    else requestAnimationFrame(() => searchButton.current?.focus());
+  }
   const [status, setStatus] = useState<Status>(() => tab.status === 'preparing' && host ? { type: 'preparing', address: host } : { type: 'idle' });
   const [stages, setStages] = useState<ConnectionStage[]>([]);
   const [overflow, setOverflow] = useState(false);
@@ -253,6 +329,11 @@ function SessionPane({ tab, active, panes, updateTab, closeTab, removing, draftM
   const terminalHost = useRef<HTMLDivElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const workspace = useRef<SshWorkspace | null>(null);
+  const appearanceRef = useRef(appearance);
+  useEffect(() => {
+    appearanceRef.current = appearance;
+    workspace.current?.setAppearance(appearance);
+  }, [appearance]);
   const connection = useRef<Connection | null>(null);
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -260,6 +341,7 @@ function SessionPane({ tab, active, panes, updateTab, closeTab, removing, draftM
   const setSessionStatus = useCallback((next: Status) => {
     if (next.type === 'ready') { setHasHistory(true); setReconnect(false); setRecordLog(false); }
     if (next.type === 'preparing') {
+      setSearchOpen(false);
       setReconnect(false);
       setStages([]);
       setHasHistory(false);
@@ -297,7 +379,7 @@ function SessionPane({ tab, active, panes, updateTab, closeTab, removing, draftM
         const { SshWorkspace } = await loadTerminal();
         if (connection.current !== next || !terminalHost.current) return;
         const controller = new SshWorkspace(terminalHost.current, setSessionStatus,
-          (stage) => setStages((current) => [...current, stage]), setOverflow, mac, setLogWarning);
+          (stage) => setStages((current) => [...current, stage]), setOverflow, mac, setLogWarning, appearanceRef.current);
         controller.setActive(activeRef.current);
         workspace.current = controller;
       } catch {
@@ -339,7 +421,9 @@ function SessionPane({ tab, active, panes, updateTab, closeTab, removing, draftM
     (field ?? document.querySelector<HTMLElement>(`button[form="connection-form-${id}"]`))?.focus();
   }, [drawerVisible, checkingFingerprint, busy, draftMount, id]);
   useEffect(() => {
-    if (active && status.type === 'ready') workspace.current?.focus();
+    if (!active) return;
+    if (searchInput.current) searchInput.current.focus();
+    else if (status.type === 'ready') workspace.current?.focus();
   }, [active, status.type]);
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -416,23 +500,52 @@ function SessionPane({ tab, active, panes, updateTab, closeTab, removing, draftM
     <div className={`session-grid${monitorSession ? ' monitor-open' : ''}${monitorSession && monitorExpanded ? ' monitor-expanded' : ''}${showTools ? ' terminal-tools-open' : ''}`}>
       {tab.draft ? draftMount && createPortal(connectionDrawer, draftMount) : connectionDrawer}
       <section className="terminal-panel" aria-label="SSH 终端" aria-hidden={tab.draft ? true : undefined} onKeyDownCapture={(event) => {
+        if (event.nativeEvent.isComposing) return;
+        if (hasHistory && event.key.toLowerCase() === 'f' && !event.altKey &&
+          (mac ? event.metaKey && !event.ctrlKey && !event.shiftKey : event.ctrlKey && event.shiftKey && !event.metaKey)) {
+          event.preventDefault();
+          event.stopPropagation();
+          openSearch();
+          return;
+        }
         if (event.key !== 'F6' || !event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey || !sftpButton.current || sftpButton.current.disabled) return;
         event.preventDefault();
         event.stopPropagation();
         sftpButton.current.focus();
       }}>
-        {!tab.draft && !showTransition && (status.type !== 'ready' || !toolsOpen || host) && <div className="terminal-toolbar">
+        {!tab.draft && !showTransition && <div className="terminal-toolbar">
+          {searchOpen ? <div className="terminal-search" role="search" aria-label="终端输出" onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.key !== 'Escape') return;
+            event.preventDefault();
+            closeSearch();
+          }}>
+            <label><Icon name="search" size={15} />
+              <input ref={searchInput} autoFocus aria-label="查找终端输出" placeholder="查找当前终端" autoComplete="off" spellCheck={false}
+                onChange={() => findOutput()} onKeyDown={(event) => {
+                  if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                  event.preventDefault();
+                  findOutput(event.shiftKey);
+                }} />
+              <span role="status">{noMatch ? '无匹配' : ''}</span>
+            </label>
+            <button className="terminal-button previous" type="button" aria-label="上一处" title="上一处（Shift+Enter）" onClick={() => findOutput(true)}><Icon name="chevronDown" /></button>
+            <button className="terminal-button" type="button" aria-label="下一处" title="下一处（Enter）" onClick={() => findOutput()}><Icon name="chevronDown" /></button>
+            <button className="terminal-button" type="button" aria-label="关闭查找" title="关闭查找（Esc）" onClick={closeSearch}><Icon name="close" /></button>
+          </div> : <>
           <span className={`status ${tone(status.type)}`} role="status"><span className="status-dot" />{labels[status.type]}</span>
           <div className="terminal-actions">
+            {hasHistory && <button ref={searchButton} className="terminal-button" type="button" aria-label="查找终端输出" aria-keyshortcuts={mac ? 'Meta+F' : 'Control+Shift+F'}
+              title={`查找终端输出（${mac ? '⌘F' : 'Ctrl+Shift+F'}）`} onClick={openSearch}><Icon name="search" size={16} /></button>}
             {host && status.type === 'ready' && <button ref={sftpButton} className="terminal-button" type="button" disabled={!filesAvailable}
               aria-keyshortcuts="Control+Shift+F6" title="打开 SFTP（Ctrl+Shift+F6 聚焦）" onClick={() => openFiles(host)}><Icon name="folder" size={15} />打开 SFTP</button>}
             {!busy && !checkingFingerprint && <button className="terminal-button" type="button" onClick={() => setReconnect(true)}>重新连接</button>}
             {status.type === 'closeFailed' && <button className="terminal-button" type="button" onClick={() => { void closeSession(); }}>重试关闭</button>}
             {!toolsOpen && <button className="terminal-button" type="button" aria-label="终端侧栏" title="打开终端侧栏" onClick={() => setToolsOpen(true)}><Icon name="panel" /></button>}
           </div>
+          </>}
         </div>}
         {logWarning && <div className="terminal-log-warning" role="alert"><span>{logWarning}</span><button className="terminal-button" type="button" onClick={() => setLogWarning('')}>知道了</button></div>}
-        <div className="terminal-body">
+        <div className="terminal-body" style={{ backgroundColor: terminalOptions(appearance).theme.background }}>
           <div className="terminal-mount" ref={terminalHost} inert={showTransition} />
           {status.type === 'closed' && <p className="terminal-ended" role="status">远程会话已结束{status.code === null ? '。' : `，退出码 ${status.code}。`}</p>}
           {showTransition && activeAddress && <ConnectionTransition id={id} title={host?.name ?? 'SSH 连接'} address={activeAddress}
