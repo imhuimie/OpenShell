@@ -41,14 +41,14 @@ export function AuthMethods({ value, change }: { value: AuthMethod; change: (met
   </fieldset>;
 }
 
-export function CredentialFields({ method }: { method: AuthMethod }) {
+export function CredentialFields({ method, required = true }: { method: AuthMethod; required?: boolean }) {
   const [fileName, setFileName] = useState('');
   const keyLimit = useId();
   if (method === 'password') {
-    return <label>密码<input name="password" type="password" autoComplete="off" required maxLength={MAX_CREDENTIAL_BYTES} placeholder="输入 SSH 密码" /></label>;
+    return <label>密码<input name="password" type="password" autoComplete="off" required={required} maxLength={MAX_CREDENTIAL_BYTES} placeholder="输入 SSH 密码" /></label>;
   }
   return <div className="key-fields">
-    <label>私钥文件<span className="file-picker"><input name="privateKey" type="file" required aria-describedby={keyLimit} onChange={(event) => {
+    <label>私钥文件<span className="file-picker"><input name="privateKey" type="file" required={required} aria-describedby={keyLimit} onChange={(event) => {
       setFileName(event.target.files?.[0]?.name ?? '');
     }} /><span className="file-button">选择文件</span><span className="file-name">{fileName || '未选择文件'}</span></span></label>
     <p id={keyLimit} className="hint">最大 128 KiB，仅在连接或明确保存凭据时读取。</p>

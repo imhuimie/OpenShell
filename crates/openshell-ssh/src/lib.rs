@@ -302,7 +302,74 @@ impl Drop for SocketGuard {
     }
 }
 
+#[derive(Clone)]
+pub struct JumpHost {
+    slots: Arc<tokio::sync::Semaphore>,
+    client: SharedClient,
+    closed: watch::Receiver<bool>,
+}
+
+impl JumpHost {
+    async fn connect(
+        mut self,
+        endpoint: &Endpoint,
+    ) -> Result<(tokio::io::DuplexStream, TransportGuard), Error> {
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::ChannelOpenFailed)?;
+        let host = endpoint.host.clone();
+        let port = endpoint.port;
+        let (ready, opened) = tokio::sync::oneshot::channel();
+        let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+        // Even after cancellation, collect a late open confirmation so russh can close the channel.
+        tokio::spawn(async move {
+            let _slot = slot;
+            let channel = tokio::select! {
+                biased;
+                _ = self.closed.wait_for(|closed| *closed) => return,
+                result = async {
+                    let client = self.client.read().await;
+                    let handle = client.as_ref().ok_or(Error::SessionClosed)?;
+                    handle.channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0)
+                        .await.map_err(|_| Error::ChannelOpenFailed)
+                } => result,
+            };
+            let mut channel = match channel {
+                Ok(channel) => channel.into_stream(),
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
+            let (stream, mut relay) = tokio::io::duplex(PACKET_SIZE);
+            if ready.send(Ok(stream)).is_err() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = self.closed.wait_for(|closed| *closed) => {},
+                _ = cancelled => {},
+                _ = tokio::io::copy_bidirectional(&mut relay, &mut channel) => {},
+            }
+        });
+        let stream = opened.await.map_err(|_| Error::SessionClosed)??;
+        Ok((stream, TransportGuard::Jump { _cancel: cancel }))
+    }
+}
+
+enum TransportGuard {
+    Direct {
+        _socket: SocketGuard,
+    },
+    Jump {
+        _cancel: tokio::sync::oneshot::Sender<()>,
+    },
+}
+
 pub struct Session {
+    jump_host: Option<JumpHost>,
     monitor: MonitorExec,
     forwards: LocalForwards,
     read: ChannelReadHalf,
@@ -311,7 +378,7 @@ pub struct Session {
     early_output: VecDeque<Vec<u8>>,
     exit_status: Option<u32>,
     closed: watch::Sender<bool>,
-    _socket: SocketGuard,
+    _transport: TransportGuard,
 }
 
 #[derive(Clone)]
@@ -339,6 +406,7 @@ enum Credentials {
 pub enum ConnectionStage {
     ResolveAddress,
     ConnectTcp,
+    OpenJumpChannel,
     Handshake,
     Authenticate,
     OpenChannel,
@@ -378,13 +446,49 @@ fn keepalive_presets_preserve_default_and_disable_explicitly() {
     assert_eq!(Keepalive::Long.interval(), Some(Duration::from_secs(60)));
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SetupTimeout {
+    Short,
+    #[default]
+    Standard,
+    Long,
+    Extended,
+}
+
+impl SetupTimeout {
+    pub fn duration(self) -> Duration {
+        match self {
+            Self::Short => Duration::from_secs(10),
+            Self::Standard => OPEN_TIMEOUT,
+            Self::Long => Duration::from_secs(60),
+            Self::Extended => Duration::from_secs(120),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct SessionOptions {
+    pub jump: Option<JumpHost>,
+    pub keepalive: Keepalive,
+    pub setup_timeout: SetupTimeout,
+}
+
 pub async fn open(
     endpoint: Endpoint,
     auth: Auth,
     size: TerminalSize,
     trust: HostTrust,
 ) -> Result<Session, Error> {
-    open_with_progress(endpoint, auth, size, trust, Keepalive::default(), |_| {}).await
+    open_with_progress(
+        endpoint,
+        auth,
+        size,
+        trust,
+        SessionOptions::default(),
+        |_| {},
+    )
+    .await
 }
 
 pub async fn open_with_progress(
@@ -392,13 +496,13 @@ pub async fn open_with_progress(
     auth: Auth,
     size: TerminalSize,
     trust: HostTrust,
-    keepalive: Keepalive,
+    options: SessionOptions,
     mut progress: impl FnMut(ConnectionStage),
 ) -> Result<Session, Error> {
     validate_size(size)?;
     timeout(
-        OPEN_TIMEOUT,
-        open_session(endpoint, auth, size, trust, keepalive, &mut progress),
+        options.setup_timeout.duration(),
+        open_session(endpoint, auth, size, trust, options, &mut progress),
     )
     .await
     .map_err(|_| Error::SetupTimeout)?
@@ -408,9 +512,9 @@ async fn authenticate(
     endpoint: Endpoint,
     auth: Auth,
     trust: HostTrust,
-    keepalive: Keepalive,
+    options: SessionOptions,
     progress: &mut impl FnMut(ConnectionStage),
-) -> Result<(client::Handle<HostVerifier>, String, SocketGuard), Error> {
+) -> Result<(client::Handle<HostVerifier>, String, TransportGuard), Error> {
     let credentials = match auth {
         Auth::Password(password) => Credentials::Password(Zeroizing::new(password)),
         Auth::PrivateKey { key, passphrase } => Credentials::PrivateKey {
@@ -421,33 +525,6 @@ async fn authenticate(
     if endpoint.host.is_empty() || endpoint.port == 0 || endpoint.username.is_empty() {
         return Err(Error::InvalidEndpoint);
     }
-    let stream = if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
-        progress(ConnectionStage::ConnectTcp);
-        TcpStream::connect((ip, endpoint.port)).await
-    } else {
-        progress(ConnectionStage::ResolveAddress);
-        let addresses: Vec<_> = tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
-            .await
-            .map_err(|error| Error::Connect(error.kind()))?
-            .collect();
-        if addresses.is_empty() {
-            return Err(Error::Connect(ErrorKind::InvalidInput));
-        }
-        progress(ConnectionStage::ConnectTcp);
-        TcpStream::connect(addresses.as_slice()).await
-    }
-    .map_err(|error| Error::Connect(error.kind()))?;
-    stream
-        .set_nodelay(true)
-        .map_err(|error| Error::Connect(error.kind()))?;
-    let socket = stream
-        .into_std()
-        .map_err(|error| Error::Connect(error.kind()))?;
-    let transport = socket
-        .try_clone()
-        .map_err(|error| Error::Connect(error.kind()))?;
-    let socket = SocketGuard(socket);
-    let stream = TcpStream::from_std(transport).map_err(|error| Error::Connect(error.kind()))?;
     let mut preferred = Preferred::DEFAULT;
     preferred
         .key
@@ -458,11 +535,26 @@ async fn authenticate(
         channel_buffer_size: CHANNEL_BUFFER,
         window_size: (PACKET_SIZE * CHANNEL_BUFFER) as u32,
         maximum_packet_size: PACKET_SIZE as u32,
-        keepalive_interval: keepalive.interval(),
+        keepalive_interval: options.keepalive.interval(),
         ..client::Config::default()
     });
-    progress(ConnectionStage::Handshake);
-    let mut client = client::connect_stream(config, stream, HostVerifier(trust.clone())).await?;
+    let verifier = HostVerifier(trust.clone());
+    let (mut client, transport) = if let Some(jump) = options.jump {
+        progress(ConnectionStage::OpenJumpChannel);
+        let (stream, guard) = jump.connect(&endpoint).await?;
+        progress(ConnectionStage::Handshake);
+        (
+            client::connect_stream(config, stream, verifier).await?,
+            guard,
+        )
+    } else {
+        let (stream, socket) = connect_tcp(&endpoint, progress).await?;
+        progress(ConnectionStage::Handshake);
+        (
+            client::connect_stream(config, stream, verifier).await?,
+            TransportGuard::Direct { _socket: socket },
+        )
+    };
     let fingerprint = match trust {
         HostTrust::Known(fingerprint) | HostTrust::Confirmed(fingerprint) => fingerprint,
         HostTrust::Unknown => return Err(Error::Transport),
@@ -499,7 +591,41 @@ async fn authenticate(
     if !authenticated.success() {
         return Err(Error::AuthenticationRejected);
     }
-    Ok((client, fingerprint, socket))
+    Ok((client, fingerprint, transport))
+}
+
+async fn connect_tcp(
+    endpoint: &Endpoint,
+    progress: &mut impl FnMut(ConnectionStage),
+) -> Result<(TcpStream, SocketGuard), Error> {
+    let stream = if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
+        progress(ConnectionStage::ConnectTcp);
+        TcpStream::connect((ip, endpoint.port)).await
+    } else {
+        progress(ConnectionStage::ResolveAddress);
+        let addresses: Vec<_> = tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+            .await
+            .map_err(|error| Error::Connect(error.kind()))?
+            .collect();
+        if addresses.is_empty() {
+            return Err(Error::Connect(ErrorKind::InvalidInput));
+        }
+        progress(ConnectionStage::ConnectTcp);
+        TcpStream::connect(addresses.as_slice()).await
+    }
+    .map_err(|error| Error::Connect(error.kind()))?;
+    stream
+        .set_nodelay(true)
+        .map_err(|error| Error::Connect(error.kind()))?;
+    let socket = stream
+        .into_std()
+        .map_err(|error| Error::Connect(error.kind()))?;
+    let transport = socket
+        .try_clone()
+        .map_err(|error| Error::Connect(error.kind()))?;
+    let socket = SocketGuard(socket);
+    let stream = TcpStream::from_std(transport).map_err(|error| Error::Connect(error.kind()))?;
+    Ok((stream, socket))
 }
 
 async fn open_session(
@@ -507,11 +633,12 @@ async fn open_session(
     auth: Auth,
     size: TerminalSize,
     trust: HostTrust,
-    keepalive: Keepalive,
+    options: SessionOptions,
     progress: &mut impl FnMut(ConnectionStage),
 ) -> Result<Session, Error> {
-    let (client, fingerprint, socket) =
-        authenticate(endpoint, auth, trust, keepalive, progress).await?;
+    let direct = options.jump.is_none();
+    let (client, fingerprint, transport) =
+        authenticate(endpoint, auth, trust, options, progress).await?;
     progress(ConnectionStage::OpenChannel);
     let channel = client
         .channel_open_session()
@@ -529,6 +656,11 @@ async fn open_session(
     };
     let client = Arc::new(tokio::sync::RwLock::new(Some(client)));
     let mut session = Session {
+        jump_host: direct.then(|| JumpHost {
+            slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            client: client.clone(),
+            closed: closed_receiver.clone(),
+        }),
         forwards: LocalForwards::new(client.clone(), closed_receiver.clone()),
         monitor: MonitorExec::new(client, closed_receiver),
         read,
@@ -537,7 +669,7 @@ async fn open_session(
         early_output: VecDeque::new(),
         exit_status: None,
         closed,
-        _socket: socket,
+        _transport: transport,
     };
     progress(ConnectionStage::RequestPty);
     session
@@ -590,6 +722,10 @@ impl Session {
         self.write.resize(size).await
     }
 
+    pub fn jump_host(&self) -> Option<JumpHost> {
+        self.jump_host.clone().filter(|_| !*self.closed.borrow())
+    }
+
     pub fn writer(&self) -> SessionWriter {
         self.write.clone()
     }
@@ -633,7 +769,7 @@ impl Session {
             write,
             monitor,
             closed,
-            _socket,
+            _transport,
             ..
         } = self;
         let was_closed = closed.send_replace(true);

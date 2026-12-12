@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { CredentialFields, credentialLoader } from './credentials';
 import { addressLabel, errorMessage, type HostProfile } from './hosts';
 import { Icon } from './icons';
+import { defaultDirectory, saveDirectory } from './sftp-directory';
 import type { Auth } from './session';
 
 type Side = 'left' | 'right';
@@ -33,19 +34,6 @@ type EditSession = { id: string; location: Location; name: string };
 type EditStatus = { changed: boolean; connected: boolean };
 type Progress = { received: number; total: number | null; name?: string; bytesPerSecond?: number };
 
-async function directoryKey(profile: HostProfile) {
-  const identity = JSON.stringify([profile.host, profile.port, profile.username]);
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(identity));
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
-}
-
-async function defaultDirectory(profile: HostProfile) {
-  try {
-    const value = JSON.parse(localStorage.getItem(`openshell.sftp.home.${profile.id}`) ?? 'null');
-    if (typeof value?.path === 'string' && value.path.startsWith('/') && !value.path.includes('\0') &&
-        value.identity === await directoryKey(profile)) return value.path as string;
-  } catch { return; }
-}
 type Conflict = 'ask' | 'keepBoth' | 'replace';
 type JobRequest =
   | { type: 'copy'; source: Location; target: Location; name: string; conflict: Conflict }
@@ -1492,11 +1480,7 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
         dismissMenu(); focus(menu.trigger);
         const current = connection.current;
         try {
-          const key = `openshell.sftp.home.${host.id}`;
-          const identity = await directoryKey(host);
-          if (!current || current !== connection.current) return;
-          if (directory.path === root) localStorage.removeItem(key);
-          else localStorage.setItem(key, JSON.stringify({ identity, path: directory.path }));
+          if (!current || !await saveDirectory(host, directory.path === root ? '' : directory.path, () => current === connection.current)) return;
           setEditNotice(directory.path === root ? '已恢复默认主目录。' : `已在本机保存默认目录：${directory.path}`);
         } catch { setListError('无法在本机保存默认目录。'); }
       }}><Icon name="star" />{directory.path === root ? '恢复默认主目录' : '设为默认目录'}</button>}

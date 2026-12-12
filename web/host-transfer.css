@@ -1,3 +1,5 @@
+.host-transfer .batch-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 14px; font-size: 12px; }
+.host-transfer .batch-summary button { flex: none; }
 .host-transfer .transfer-options { display: flex; gap: 6px; flex-wrap: wrap; }
 .host-transfer .transfer-options [aria-pressed=true] { color: var(--selected-ink); background: var(--selected-bg); }
 .host-transfer .drawer-section { min-width: 0; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }

@@ -7,6 +7,7 @@ import { AuthMethods, CredentialFields, credentialLoader, type AuthMethod } from
 import { AddressFields, HostLibrary, addressFrom, addressLabel, errorMessage, type HostProfile, type LibraryView } from './hosts';
 import { DismissibleDrawer } from './drawer';
 import { useHostPreferences } from './host-preferences';
+import { AppMenu } from './app-menu';
 import { CommandPalette } from './command-palette';
 import { AppearanceDialog, loadAppearance, terminalOptions, type Appearance } from './terminal-appearance';
 import { Icon } from './icons';
@@ -18,7 +19,7 @@ import { Forwarding } from './forwarding';
 import { SettingsDialog, useDisplay } from './settings';
 import { SftpWorkspace, type SftpWorkspaceHandle } from './sftp';
 import { useSnippets, SnippetsView, TerminalSnippets, type Snippet } from './vault-tools';
-import type { Address, SshWorkspace, Connection, ConnectionStage, SavedConnection, Status } from './session';
+import type { Address, SshWorkspace, Connection, ConnectionStage, JumpSession, SavedConnection, Status } from './session';
 
 const desktop = isTauri();
 const mac = /Mac/.test(navigator.platform);
@@ -41,11 +42,31 @@ const labels: Record<Status['type'], string> = {
 
 const stageLabels: Record<ConnectionStage | 'prepare', string> = {
   prepare: '准备终端和凭据', resolveAddress: '解析主机地址', connectTcp: '建立 TCP 连接',
-  handshake: 'SSH 握手与主机密钥校验', authenticate: '验证登录凭据',
+  openJumpChannel: '打开 SSH 跳板通道', handshake: 'SSH 握手与主机密钥校验', authenticate: '验证登录凭据',
   openChannel: '打开 SSH 会话通道', requestPty: '分配远程终端（PTY）', startShell: '启动远程 Shell',
 };
 
-type Tab = { id: string; sessionId?: string; title: string; alias?: string; host?: HostProfile; initial?: Partial<Address>; status: Status['type']; draft?: boolean; returnTo?: string | null };
+const stageAdvice: Record<ConnectionStage | 'prepare', string> = {
+  prepare: '尚未收到 SSH 阶段信息。请核对凭据是否可用，并查看下方错误。',
+  resolveAddress: '请核对域名拼写、DNS 和当前网络，内网域名可能需要先连接 VPN。',
+  connectTcp: '请核对主机地址和 SSH 端口，确认网络可达且服务器正在监听该端口。',
+  openJumpChannel: '请确认跳板会话仍已连接、允许 TCP 转发，且能访问目标主机和端口。',
+  handshake: '请确认目标端口提供 SSH 服务，并与管理员核对握手配置及主机身份。',
+  authenticate: '请核对用户名、认证方式和对应的密码或私钥。已保存的凭据需在主机编辑中更新。',
+  openChannel: '请检查服务器的会话数量限制，以及该账号是否允许交互式登录。',
+  requestPty: '请确认账号和所用密钥允许分配交互式终端（PTY）。',
+  startShell: '请与管理员确认该账号的登录 Shell 可用，且允许启动交互式会话。',
+};
+
+type ConnectionStep = { stage: ConnectionStage | 'prepare'; time: number };
+
+function endMessage(status: Status) {
+  if (status.type === 'disconnected') return '已在本机断开连接。';
+  if (status.type === 'closed') return status.code === null ? '远程会话已结束，未收到退出码。' : `远程会话已结束，退出码 ${status.code}。`;
+  return '';
+}
+
+type Tab = { id: string; sessionId?: string; jump?: JumpSession; title: string; alias?: string; host?: HostProfile; initial?: Partial<Address>; status: Status['type']; draft?: boolean; returnTo?: string | null };
 
 function tone(status: Status['type']) {
   if (status === 'ready') return 'good';
@@ -84,6 +105,7 @@ function App() {
   const sftp = useRef<SftpWorkspaceHandle>(null);
   const tabButtons = useRef(new Map<string, HTMLButtonElement>());
   const [editingHost, setEditingHost] = useState(false);
+  const [hostActions, setHostActions] = useState<{ newHost: () => void } | null>(null);
   const [view, setView] = useState<LibraryView>('hosts');
   const [navCollapsed, setNavCollapsed] = useState(false);
   const [draftMount, setDraftMount] = useState<HTMLDivElement | null>(null);
@@ -92,6 +114,8 @@ function App() {
     ...tab, title: tab.alias ?? tab.title,
     target: tab.host ? `${tab.host.username}@${addressLabel(tab.host)}` : `${tab.initial?.username}@${tab.title}`,
   }));
+  const jumpSessions = visibleTabs.flatMap((tab, i) => tab.status === 'ready' && tab.sessionId && !tab.jump && !removing.includes(tab.id)
+    ? [{ sessionId: tab.sessionId, label: `${tab.host?.name ?? tab.title} · ${tab.target}`, number: i + 1 }] : []);
   const currentSession = visibleTabs.find((tab) => tab.id === selected && tab.status === 'ready' && !removing.includes(tab.id));
   const workspaceTabs = ['hosts', 'sftp', ...visibleTabs.map((tab) => tab.id)];
   const draftTrigger = useRef<HTMLElement | null>(null);
@@ -116,8 +140,8 @@ function App() {
     tabButtons.current.get('sftp')?.focus();
   }
 
-  function openTab(host?: HostProfile, initial?: Partial<Address>, intent?: SavedConnection | 'options') {
-    if (!desktop || (editingHost && typeof intent !== 'object')) return;
+  function openTab(host?: HostProfile, initial?: Partial<Address>, intent?: SavedConnection | 'options', jump?: JumpSession) {
+    if (!desktop || (editingHost && intent === undefined)) return;
     if (draft) { setSelected(draft.id); return; }
     if (tabs.length >= MAX_TABS) return;
     const id = crypto.randomUUID();
@@ -133,7 +157,7 @@ function App() {
     }
     setView('hosts');
     setTabs((current) => [...current, {
-      id, title: host?.name ?? '临时连接', status: prepared ? 'preparing' : 'idle', host, initial, draft: !prepared, returnTo: selected,
+      id, jump, title: host?.name ?? '临时连接', status: prepared ? 'preparing' : 'idle', host, initial, draft: !prepared, returnTo: selected,
     }]);
     setSelected(id);
   }
@@ -165,7 +189,7 @@ function App() {
 
   const preferences = useHostPreferences();
   const { connected } = preferences;
-  const updateTab = useCallback((id: string, status: Status, hostId?: string) => {
+  const updateTab = useCallback((id: string, status: Status, hostId?: string, jump?: JumpSession) => {
     if (status.type === 'ready' && hostId) connected(hostId);
     if (status.type !== 'ready') setPair((current) => current && (current.first === id || current.second === id) ? null : current);
     setTabs((current) => current.map((tab) => {
@@ -174,7 +198,7 @@ function App() {
       const draft = tab.draft && status.type === 'idle';
       if (tab.status === status.type && tab.title === title && tab.draft === draft) return tab;
       const initial = !tab.host && 'address' in status ? status.address : tab.initial;
-      return { ...tab, status: status.type, sessionId: status.type === 'ready' ? status.id : undefined, title, draft, initial };
+      return { ...tab, jump: status.type === 'preparing' ? jump : tab.jump, status: status.type, sessionId: status.type === 'ready' ? status.id : undefined, title, draft, initial };
     }));
   }, [connected]);
 
@@ -222,16 +246,20 @@ function App() {
   const display = useDisplay(!showLibrary && !showSftp);
   const [panel, setPanel] = useState<'commands' | 'appearance' | 'settings' | 'templates' | null>(null);
   const blocked = !!draft || editingHost;
-  const openCommands = useEffectEvent(() => {
-    if (!blocked && !panel && !document.querySelector('dialog[open], .side-drawer:not([hidden]):not([hidden] *)')) setPanel('commands');
+  const openShortcut = useEffectEvent((target: 'settings' | 'commands') => {
+    if (!blocked && !panel && !document.querySelector('dialog[open], .side-drawer:not(.host-summary):not([hidden]):not([hidden] *)')) setPanel(target);
   });
   useEffect(() => {
     function shortcut(event: globalThis.KeyboardEvent) {
-      if (event.isComposing || event.altKey || !event.shiftKey || display.commandKey === 'off' || event.key.toUpperCase() !== display.commandKey ||
+      if (event.isComposing || event.defaultPrevented || event.altKey ||
         (mac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey)) return;
+      const settings = !event.shiftKey && event.key === ',';
+      if (settings) {
+        if (event.target instanceof Element && event.target.closest('.terminal-mount, .xterm')) return;
+      } else if (!event.shiftKey || display.commandKey === 'off' || event.key.toUpperCase() !== display.commandKey) return;
       event.preventDefault();
       event.stopPropagation();
-      if (!event.repeat) openCommands();
+      if (!event.repeat) openShortcut(settings ? 'settings' : 'commands');
     }
     window.addEventListener('keydown', shortcut, true);
     return () => window.removeEventListener('keydown', shortcut, true);
@@ -240,7 +268,11 @@ function App() {
   const homeTab = showSftp ? 'sftp' : 'hosts';
   return <main className={`application${showLibrary || showSftp ? '' : ' terminal-mode'}${navCollapsed ? ' nav-collapsed' : ''}`}>
     <header className="session-chrome" aria-label="OpenShell">
-      <button className="chrome-button" type="button" aria-pressed={navCollapsed} aria-label="折叠工作区导航" title="折叠工作区导航" disabled={!showLibrary} onClick={() => setNavCollapsed((value) => !value)}><Icon name="menu" /></button>
+      <AppMenu mac={mac} commandKey={display.commandKey} blocked={blocked} panel={setPanel}
+        navigate={next => { navigate(next); tabButtons.current.get(next)?.focus(); }}
+        newHost={hostActions ? () => { navigate('hosts'); hostActions.newHost(); } : undefined}
+        connect={desktop && tabs.length < MAX_TABS ? () => openTab() : undefined}
+        collapsed={navCollapsed} toggleNav={showLibrary ? () => setNavCollapsed(value => !value) : undefined} />
       <div className="tab-strip" role="tablist" aria-label="标签页">
         {(['hosts', 'sftp'] as const).map((id, index) => <div className={`session-tab home-tab ${(showLibrary || showSftp) && homeTab === id ? 'selected' : ''}`} key={id}>
           <button type="button" role="tab" id={`tab-${id}`} aria-controls={id === 'sftp' ? 'panel-sftp' : 'panel-library'} aria-selected={(showLibrary || showSftp) && homeTab === id} tabIndex={(showLibrary || showSftp) && homeTab === id ? 0 : -1}
@@ -259,7 +291,7 @@ function App() {
           state={labels[tab.status]} tone={tone(tab.status)} buttons={tabButtons.current} closing={removing.includes(tab.id)}
           left={visibleTabs[index - 1]?.id} right={visibleTabs[index + 1]?.id} move={(to) => moveTab(tab.id, to)}
           rename={(alias) => setTabs((current) => current.map((entry) => entry.id === tab.id ? { ...entry, alias: alias || undefined } : entry))}
-          canCopy={desktop && !blocked && tabs.length < MAX_TABS && !removing.includes(tab.id)} copy={() => openTab(tab.host, tab.initial)}
+          canCopy={desktop && !blocked && tabs.length < MAX_TABS && !removing.includes(tab.id)} copy={() => openTab(tab.host, tab.initial, tab.jump ? 'options' : undefined, tab.jump)}
           select={() => setSelected(tab.id)} navigate={(event) => tabNavigation(event, index + 2)} close={() => { void removeTab(tab.id); }} />)}
       </div>
       <button className="chrome-button new-session" type="button" disabled={!desktop || editingHost || tabs.length >= MAX_TABS} onClick={() => openTab()} aria-label="新建临时连接" title="新建临时连接"><Icon name="plus" size={18} /></button>
@@ -267,7 +299,6 @@ function App() {
       <button type="button" className="chrome-button" aria-label="命令面板" disabled={blocked} aria-haspopup="dialog"
         aria-keyshortcuts={display.commandKey === 'off' ? undefined : `${mac ? 'Meta' : 'Control'}+Shift+${display.commandKey}`} title={display.commandKey === 'off' ? '命令面板' : `命令面板（${mac ? '⌘⇧' : 'Ctrl+Shift+'}${display.commandKey}）`} onClick={() => setPanel('commands')}><Icon name="search" /></button>
       <button type="button" className="chrome-button" aria-label="终端外观" disabled={blocked} aria-haspopup="dialog" title="终端外观" onClick={() => setPanel('appearance')}><Icon name="computer" /></button>
-      <button type="button" className="chrome-button" aria-label="应用设置" disabled={blocked} aria-haspopup="dialog" title="应用设置" onClick={() => setPanel('settings')}><Icon name="settings" size={18} /></button>
       <WindowControls />
     </header>
     {panel === 'commands' && <CommandPalette hosts={hosts} tabs={visibleTabs.filter((tab) => !removing.includes(tab.id)).map((tab) => ({ id: tab.id, title: tab.title, state: labels[tab.status] }))}
@@ -286,7 +317,7 @@ function App() {
     {panel === 'appearance' && <AppearanceDialog value={appearance} apply={setAppearance} close={() => setPanel(null)} />}
     <section className="session-area" aria-label="会话工作区" data-split={split?.axis}>
       <div className="library-workspace" role="tabpanel" id="panel-library" aria-labelledby="tab-hosts" hidden={!showLibrary}>
-        <HostLibrary hosts={hosts} setHosts={setHosts} preferences={preferences} onEditorChange={setEditingHost} desktop={desktop} view={view} navigate={navigate} snippets={<SnippetsView {...snippetStore} />} logs={<SessionLogs desktop={desktop} />}
+        <HostLibrary ref={setHostActions} hosts={hosts} setHosts={setHosts} preferences={preferences} onEditorChange={setEditingHost} desktop={desktop} view={view} navigate={navigate} snippets={<SnippetsView {...snippetStore} />} logs={<SessionLogs desktop={desktop} />}
           forwarding={showLibrary && <Forwarding hosts={() => navigate('hosts')} sessions={visibleTabs.flatMap((tab, i) => tab.sessionId && !removing.includes(tab.id)
             ? [{ id: tab.sessionId, label: `标签 ${i + 1} · ${tab.title} · ${tab.target}` }] : [])} />}
           openManual={(initial) => openTab(undefined, initial)} openHost={(host, intent) => openTab(host, undefined, intent)} openFiles={openFiles} selectedHostId={draft?.host?.id} connecting={!!draft}
@@ -299,6 +330,7 @@ function App() {
       }} />
       {pair && <SplitDivider axis={pair.axis} visible={!!split} ratio={ratio} setRatio={setRatio} />}
       {tabs.map((tab) => <SessionPane key={tab.id} appearance={appearance} tab={tab} active={selected === tab.id} panes={panes.current} updateTab={updateTab}
+        jumpSessions={jumpSessions.filter(jump => jump.sessionId !== tab.sessionId)}
         tabNumber={workspaceTabs.indexOf(tab.id) - 1} position={split?.first === tab.id ? 'first' : split?.second === tab.id ? 'second' : undefined}
         activate={() => setSelected(tab.id)} exitSplit={() => { setPair(null); setSelected(tab.id); }}
         draftMount={draftMount} takePreparedConnection={takePreparedConnection} snippets={snippetStore.snippets} onManageSnippets={() => navigate('snippets')}
@@ -307,10 +339,11 @@ function App() {
   </main>;
 }
 
-function SessionPane({ appearance, tab, tabNumber, active, position, activate, exitSplit, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable }: {
+function SessionPane({ appearance, tab, jumpSessions, tabNumber, active, position, activate, exitSplit, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable }: {
   appearance: Appearance;
+  jumpSessions: (JumpSession & { number: number })[];
   tabNumber: number; position?: 'first' | 'second'; activate: () => void; exitSplit: () => void;
-  tab: Tab; active: boolean; panes: Map<string, Pick<SshWorkspace, 'close'>>; updateTab: (id: string, status: Status, hostId?: string) => void;
+  tab: Tab; active: boolean; panes: Map<string, Pick<SshWorkspace, 'close'>>; updateTab: (id: string, status: Status, hostId?: string, jump?: JumpSession) => void;
   takePreparedConnection: (id: string) => SavedConnection | undefined;
   draftMount: HTMLElement | null; snippets: Snippet[]; onManageSnippets: () => void; closeTab: () => void; removing: boolean;
   openFiles: (host: HostProfile) => void; filesAvailable: boolean;
@@ -345,7 +378,9 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
     else requestAnimationFrame(() => searchButton.current?.focus());
   }
   const [status, setStatus] = useState<Status>(() => tab.status === 'preparing' && host ? { type: 'preparing', address: host } : { type: 'idle' });
-  const [stages, setStages] = useState<ConnectionStage[]>([]);
+  const [stages, setStages] = useState<ConnectionStep[]>([]);
+  const [finishedAt, setFinishedAt] = useState<number>();
+  const [attempt, setAttempt] = useState(0);
   const [overflow, setOverflow] = useState(false);
   const [hasHistory, setHasHistory] = useState(false);
   const [method, setMethod] = useState<AuthMethod>(host?.authMethod ?? 'password');
@@ -360,6 +395,11 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
   const [logWarning, setLogWarning] = useState('');
   const [recordLog, setRecordLog] = useState(false);
   const [reconnect, setReconnect] = useState(false);
+  const [selectedJump, setSelectedJump] = useState(tab.jump);
+  const unavailable = (jump?: JumpSession) => !!jump && !jumpSessions.some(item => item.sessionId === jump.sessionId);
+  const jumpLost = unavailable(tab.jump);
+  const selectionLost = unavailable(selectedJump);
+  const route = tab.jump ? `经 SSH 跳板${jumpLost ? '（已失效）' : ''} ${tab.jump.label}` : '直连';
   const terminalHost = useRef<HTMLDivElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const workspace = useRef<SshWorkspace | null>(null);
@@ -373,11 +413,16 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
   activeRef.current = active;
 
   const setSessionStatus = useCallback((next: Status) => {
+    if (next.type !== 'preparing' && next.type !== 'connecting') {
+      const now = performance.now();
+      setFinishedAt(previous => previous ?? now);
+    }
     if (next.type === 'ready') { setHasHistory(true); setReconnect(false); setRecordLog(false); }
+    if (next.type === 'error' || next.type === 'cancelled' || next.type === 'hostKeyChanged') setRecordLog(false);
     if (next.type === 'preparing') {
       setSearchOpen(false);
       setReconnect(false);
-      setStages([]);
+      setValidation('');
       setHasHistory(false);
       setMonitorSession(null);
       setMonitorExpanded(false);
@@ -385,7 +430,7 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
     if (next.type !== 'preparing' && next.type !== 'connecting' && next.type !== 'unknownHost') connection.current = null;
     if (next.type === 'ready' || next.type === 'hostKeyChanged' || next.type === 'cancelled') setSecretVersion((value) => value + 1);
     setStatus(next);
-    updateTab(id, next, host?.id);
+    updateTab(id, next, host?.id, connection.current?.jump);
   }, [id, updateTab, host?.id]);
 
   const closeSession = useCallback(async () => {
@@ -406,6 +451,9 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
 
   async function startConnection(next: Connection, fingerprint: string | null = null) {
     setLogWarning('');
+    setStages([{ stage: 'prepare', time: performance.now() }]);
+    setFinishedAt(undefined);
+    if (fingerprint === null) setAttempt(count => count + 1);
     connection.current = next;
     if (!workspace.current) {
       setSessionStatus({ type: 'preparing', address: next.address });
@@ -413,7 +461,10 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
         const { SshWorkspace } = await loadTerminal();
         if (connection.current !== next || !terminalHost.current) return;
         const controller = new SshWorkspace(terminalHost.current, setSessionStatus,
-          (stage) => setStages((current) => [...current, stage]), setOverflow, mac, setLogWarning, appearanceRef.current);
+          stage => {
+            const step = { stage, time: performance.now() };
+            setStages(current => [...current, step]);
+          }, setOverflow, mac, setLogWarning, appearanceRef.current);
         controller.setActive(activeRef.current);
         workspace.current = controller;
       } catch {
@@ -443,11 +494,14 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
     else {
       if (busy) void closeSession();
       setRecordLog(false);
+      setSelectedJump(tab.jump);
       setReconnect(false);
     }
   }
 
   const drawerVisible = active && (tab.draft || (reconnect && !busy));
+  const duration = finishedAt !== undefined && stages[0] ? Math.round(finishedAt - stages[0].time) : undefined;
+  const ended = endMessage(status);
   const connectionError = status.type === 'error' || status.type === 'closeFailed' || status.type === 'hostKeyChanged';
   useEffect(() => {
     if (!drawerVisible || checkingFingerprint || busy) return;
@@ -462,7 +516,7 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!desktop || connection.current || busy || checkingFingerprint) return;
+    if (!desktop || connection.current || busy || checkingFingerprint || selectionLost) return;
     try {
       const fields = new FormData(event.currentTarget);
       const recordLog = fields.has('recordLog');
@@ -472,7 +526,7 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
         ? { type: 'saved', hostId: host.id, address: host, authMethod: host.authMethod, recordLog, passphrase, loadAuth: useStored ? async () => null : credentialLoader(fields, method) }
         : { type: 'manual', address: addressFrom(fields), recordLog, loadAuth: credentialLoader(fields, method) };
       setValidation('');
-      void startConnection(next);
+      void startConnection({ ...next, jump: selectedJump });
     } catch (error) {
       setValidation(errorMessage(error, '请检查连接和认证信息。'));
     }
@@ -498,6 +552,18 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
               {!!host.tags?.length && <div className="field-display"><Icon name="tag" /><span className="host-tags tags-wrap">{host.tags.map((label) => <span key={label}>{label}</span>)}</span></div>}
               <div className="field-display"><Icon name="terminal" />SSH · {host.username} · 端口 {host.port}</div>
             </div>}
+            <div className="drawer-section">
+              <h3><label htmlFor={`jump-${id}`}>SSH 跳板</label></h3>
+              <select className="jump-select" id={`jump-${id}`} value={selectedJump?.sessionId ?? ''} aria-describedby={`jump-note-${id}`}
+                onChange={event => setSelectedJump(jumpSessions.find(item => item.sessionId === event.target.value))}>
+                <option value="">直连</option>
+                {selectedJump && selectionLost && <option disabled value={selectedJump.sessionId}>已失效 · {selectedJump.label}</option>}
+                {jumpSessions.map(item => <option key={item.sessionId} value={item.sessionId}>标签 {item.number} · {item.label}</option>)}
+              </select>
+              <p id={`jump-note-${id}`} className={selectionLost ? 'field-error' : 'hint'} role="status">
+                {selectionLost ? '跳板会话已失效，请重新选择跳板或手动切换为直连。' : selectedJump ? '请保持跳板会话连接。跳板选择仅用于本标签。' : '可选择已连接的直连标签作为跳板。'}
+              </p>
+            </div>
             <div className="drawer-section"><h3>SSH 凭据</h3>
               {!host && <AuthMethods value={method} change={setMethod} />}
               {host && <p className="auth-description">认证方式：{method === 'password' ? '密码' : '私钥'}</p>}
@@ -519,10 +585,11 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
             <dt>本次收到的指纹</dt><dd><code className="fingerprint">{status.actual}</code></dd></dl>
         </section>}
         {(status.type === 'error' || status.type === 'closeFailed') && <p className="notice danger" role="alert">{status.message}</p>}
-        {status.type === 'closed' && <p className="notice" role="status">远程会话已结束{status.code === null ? '。' : `，退出码 ${status.code}。`}</p>}
+        {ended && drawerVisible && <p className="notice" role="status">{ended}</p>}
+        {reconnect && <p className="hint">将建立新会话，不恢复远端进程或重放输入。需要日志时请重新勾选。</p>}
       </div>
       <div className="drawer-footer">
-        <button className="button primary" type="submit" form={formId} disabled={!desktop || busy}>
+        <button className="button primary" type="submit" form={formId} disabled={!desktop || busy || selectionLost}>
           {reconnect ? '重试连接' : '连接'}
         </button>
       </div>
@@ -574,15 +641,16 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
             <button className="terminal-button" type="button" aria-label="关闭查找" title="关闭查找（Esc）" onClick={closeSearch}><Icon name="close" /></button>
           </div> : <>
           <span className={`status ${tone(status.type)}`} role="status"><span className="status-dot" />{labels[status.type]}</span>
+          <span className="terminal-route" title={route}>{route}</span>
           <div className="terminal-actions">
             {hasHistory && <button ref={searchButton} className="terminal-button" type="button" aria-label="查找终端输出" aria-keyshortcuts={mac ? 'Meta+F' : 'Control+Shift+F'}
               title={`查找终端输出（${mac ? '⌘F' : 'Ctrl+Shift+F'}）`} onClick={openSearch}><Icon name="search" size={16} /></button>}
-            {host && status.type === 'ready' && <button ref={sftpButton} className="terminal-button" type="button" disabled={!filesAvailable}
+            {host && !tab.jump && status.type === 'ready' && <button ref={sftpButton} className="terminal-button" type="button" disabled={!filesAvailable}
               aria-keyshortcuts="Control+Shift+F6" title="打开 SFTP（Ctrl+Shift+F6 聚焦）" onClick={() => openFiles(host)}><Icon name="folder" size={15} />打开 SFTP</button>}
-            {!busy && !checkingFingerprint && <button className="terminal-button" type="button" onClick={() => setReconnect(true)}>重新连接</button>}
+            {!busy && !checkingFingerprint && !removing && <button className="terminal-button reconnect-action" type="button" onClick={() => setReconnect(true)}>重新连接</button>}
             {hasHistory && !busy && !removing && host && useStored && !needsPassphrase && ['closed', 'disconnected', 'error'].includes(status.type) &&
-              <button className="terminal-button" type="button" title="新建会话，不恢复远端进程或日志授权" onClick={() => {
-                if (!connection.current) void startConnection({ type: 'saved', hostId: host.id, address: host, authMethod: host.authMethod, recordLog: false, loadAuth: async () => null });
+              <button className="terminal-button" type="button" disabled={jumpLost} title={jumpLost ? '跳板已失效，请通过“重新连接”更改跳板。' : '新建会话，不恢复远端进程或日志授权'} onClick={() => {
+                if (!connection.current) void startConnection({ type: 'saved', jump: tab.jump, hostId: host.id, address: host, authMethod: host.authMethod, recordLog: false, loadAuth: async () => null });
               }}>用已存凭据重连</button>}
             {status.type === 'closeFailed' && <button className="terminal-button" type="button" onClick={() => { void closeSession(); }}>重试关闭</button>}
             {!position && !toolsOpen && <button className="terminal-button" type="button" aria-label="终端侧栏" title="打开终端侧栏" onClick={() => setToolsOpen(true)}><Icon name="panel" /></button>}
@@ -592,9 +660,13 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
         {logWarning && <div className="terminal-log-warning" role="alert"><span>{logWarning}</span><button className="terminal-button" type="button" onClick={() => setLogWarning('')}>知道了</button></div>}
         <div className="terminal-body" style={{ backgroundColor: terminalOptions(appearance).theme.background }}>
           <div className="terminal-mount" ref={terminalHost} inert={showTransition} />
-          {status.type === 'closed' && <p className="terminal-ended" role="status">远程会话已结束{status.code === null ? '。' : `，退出码 ${status.code}。`}</p>}
+          {ended && !drawerVisible && <p className="terminal-ended" role="status">{ended}</p>}
           {showTransition && activeAddress && <ConnectionTransition id={id} title={host?.name ?? 'SSH 连接'} address={activeAddress}
-            status={status} stages={stages} active={active} removing={removing} close={closeTab} retry={() => setReconnect(true)}
+            status={status} stages={stages} finishedAt={finishedAt} attempt={attempt} active={active} removing={removing} close={closeTab}
+            route={route} jumpLost={jumpLost} retry={() => {
+              if (checkingFingerprint && activeAddress) setSessionStatus({ type: 'cancelled', address: activeAddress });
+              setReconnect(true);
+            }}
             confirm={(fingerprint) => { if (connection.current) void startConnection(connection.current, fingerprint); }} />}
           {hasHistory && connectionError && !drawerVisible && <div className="terminal-connection-error"><ConnectionError status={status} /></div>}
           {overflow && <div className="input-notice" role="alert">
@@ -616,8 +688,11 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
         {tool === 'snippets' ? <TerminalSnippets snippets={snippets} onManage={onManageSnippets} /> : <div className="terminal-details">
           <h2>会话详情</h2>
           {activeAddress && <p>{activeAddress.username}@{addressLabel(activeAddress)}</p>}
+          {tab.jump && <p className="hint">{route}。关闭跳板会同时断开本会话。SFTP 不沿用此路由。</p>}
           <p className={`status ${tone(status.type)}`} role="status"><span className="status-dot" />{labels[status.type]}</p>
           <p className="hint">{mac ? '⌘C 复制 · ⌘V 粘贴 · Ctrl+C 中断' : 'Ctrl+C 复制选区或中断 · Ctrl+V 粘贴'}</p>
+          {hasHistory && duration !== undefined && <p className="hint">第 {attempt} 次连接 · 建立耗时 {duration} ms</p>}
+          {hasHistory && status.type === 'error' && <p className="hint">会话在就绪后中断。重连前请核对上次操作是否完成，避免重复执行。</p>}
           {hasHistory && <button className="terminal-button" type="button" title="保留光标所在行，不影响远端和会话日志" onClick={() => { if (searchOpen) closeSearch(); workspace.current?.clearBuffer(); }}>清空滚动缓冲</button>}
           {status.type === 'ready' && <button className="terminal-button" type="button" onClick={() => { void closeSession(); }}><Icon name="unlink" />断开连接</button>}
         </div>}
@@ -638,8 +713,10 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
   </section>;
 }
 
-function ConnectionTransition({ id, title, address, status, stages, active, removing, close, retry, confirm }: {
-  id: string; title: string; address: Address; status: Status; stages: readonly ConnectionStage[];
+function ConnectionTransition({ id, title, address, status, stages, finishedAt, attempt, active, removing, close, retry, confirm, route, jumpLost }: {
+  route: string; jumpLost: boolean;
+  id: string; title: string; address: Address; status: Status; stages: readonly ConnectionStep[];
+  finishedAt?: number; attempt: number;
   active: boolean; removing: boolean; close: () => void; retry: () => void; confirm: (fingerprint: string) => void;
 }) {
   const [logsOpen, setLogsOpen] = useState(false);
@@ -649,10 +726,10 @@ function ConnectionTransition({ id, title, address, status, stages, active, remo
 
   const failed = status.type === 'error' || status.type === 'closeFailed' || status.type === 'hostKeyChanged';
   const running = status.type === 'preparing' || status.type === 'connecting';
-  const current = stages.at(-1) ?? 'prepare';
+  const current = stages.at(-1)?.stage ?? 'prepare';
   const terminalStage = current === 'requestPty' || current === 'startShell';
   const currentLabel = running ? `正在${stageLabels[current]}`
-    : failed && status.type !== 'closeFailed' ? `${stageLabels[current]}失败` : labels[status.type];
+    : status.type === 'error' && current !== 'prepare' ? `${stageLabels[current]}失败` : labels[status.type];
   const phaseState = failed ? 'failed' : checkingFingerprint ? 'waiting' : running ? 'running' : 'stopped';
   return <section className="connection-transition" aria-label="SSH 连接进度">
     <div className="connection-summary">
@@ -660,7 +737,8 @@ function ConnectionTransition({ id, title, address, status, stages, active, remo
         <span className="connection-host-icon"><Icon name="server" size={23} /></span>
         <div className="connection-endpoint">
           <h3>{title}</h3>
-          <p className="connection-target">SSH {addressLabel(address)}</p>
+          <p className="connection-target">SSH {addressLabel(address)}{attempt > 1 && ` · 第 ${attempt} 次连接`}</p>
+          <p className="connection-target">{route}</p>
         </div>
         <button className="connection-button" type="button" aria-expanded={logsOpen} aria-controls={`connection-log-${id}`}
           onClick={() => setLogsOpen((open) => !open)}>{logsOpen ? '收起日志' : '显示日志'}</button>
@@ -685,15 +763,18 @@ function ConnectionTransition({ id, title, address, status, stages, active, remo
         <h4 ref={fingerprintHeading} id={`fingerprint-title-${id}`} tabIndex={-1}>确认主机指纹</h4>
         <p>请通过独立可信的渠道向管理员核对完整指纹，不一致就不要连接。确认前不会验证登录凭据。</p>
         <code className="fingerprint">{status.fingerprint}</code>
-        <button className="button primary" type="button" disabled={removing} onClick={() => confirm(status.fingerprint)}>信任并重新连接</button>
+        {jumpLost && <p role="alert">原跳板已断开，请重新选择跳板并核对目标指纹。</p>}
+        <button className="button primary" type="button" disabled={removing || jumpLost} onClick={() => confirm(status.fingerprint)}>信任并重新连接</button>
+        {jumpLost && <button className="button secondary" type="button" disabled={removing} onClick={retry}>重新选择跳板</button>}
       </section>}
-      {failed && <ConnectionError status={status} />}
+      {failed && <ConnectionError status={status} stage={current} />}
       <ol id={`connection-log-${id}`} className="connection-log" aria-label="连接阶段" hidden={!logsOpen}>
-        {(['prepare', ...stages] as const).map((stage, index) => {
-          const previous = index < stages.length;
-          return <li key={stage} data-state={previous ? 'done' : phaseState} aria-current={previous ? undefined : 'step'}>
+        {stages.map(({ stage, time }, index) => {
+          const previous = index + 1 < stages.length;
+          const end = stages[index + 1]?.time ?? finishedAt;
+          return <li key={index} data-state={previous ? 'done' : phaseState} aria-current={previous ? undefined : 'step'}>
             <Icon name={previous ? 'check' : failed ? 'close' : checkingFingerprint ? 'fingerprint' : 'clock'} size={15} />
-            <span>{stageLabels[stage]}</span><span className="connection-stage-label">{previous ? '已完成' : running ? '进行中' : labels[status.type]}</span>
+            <span>{stageLabels[stage]}</span><span className="connection-stage-label">{end !== undefined && `${Math.round(end - time)} ms · `}{previous ? '已完成' : running ? '进行中' : labels[status.type]}</span>
           </li>;
         })}
       </ol>
@@ -701,9 +782,11 @@ function ConnectionTransition({ id, title, address, status, stages, active, remo
   </section>;
 }
 
-function ConnectionError({ status }: { status: Extract<Status, { type: 'error' | 'closeFailed' | 'hostKeyChanged' }> }) {
+function ConnectionError({ status, stage }: { status: Extract<Status, { type: 'error' | 'closeFailed' | 'hostKeyChanged' }>; stage?: ConnectionStep['stage'] }) {
+  const interrupted = !stage && status.type === 'error';
   return <div className="connection-error" role="alert">
-    <h4><Icon name="info" />{status.type === 'hostKeyChanged' ? '连接已阻止' : labels[status.type]}</h4>
+    <h4><Icon name="info" />{interrupted ? '会话已中断' : status.type === 'hostKeyChanged' ? '连接已阻止' : labels[status.type]}</h4>
+    {status.type === 'error' && <p>{stage ? stageAdvice[stage] : '请先核对上次操作是否完成。重新连接不会自动重放输入。'}</p>}
     {status.type === 'hostKeyChanged' ? <>
       <p>请向管理员核实主机密钥变更。OpenShell 不会覆盖已信任的指纹。</p>
       <dl><dt>已信任指纹</dt><dd><code>{status.expected}</code></dd><dt>本次收到的指纹</dt><dd><code>{status.actual}</code></dd></dl>

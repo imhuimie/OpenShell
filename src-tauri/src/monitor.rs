@@ -67,6 +67,12 @@ pub(crate) async fn diagnostic_run(
     on_hop: Channel<TraceHop>,
 ) -> Result<DiagnosticResult, MonitorError> {
     let live = sessions.active(id).ok_or_else(disconnected)?;
+    if live.jump_host.is_none() {
+        return Err(MonitorError::new(
+            ErrorKind::InvalidRequest,
+            "此会话经跳板连接，不从本机直接探测目标。",
+        ));
+    }
     let target = DiagnosticTarget::new(&live.endpoint.host, live.endpoint.port).map_err(|_| {
         MonitorError::new(ErrorKind::InvalidRequest, "当前地址不支持本机网络诊断。")
     })?;

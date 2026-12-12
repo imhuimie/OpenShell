@@ -31,6 +31,8 @@ enum Event {
     OutputStarted(usize),
     OutputFinished(usize),
     InputFinished(usize),
+    JumpOpening,
+    JumpClosed,
     MonitorOpening,
     MonitorRequested,
     MonitorClosed,
@@ -41,6 +43,7 @@ enum Event {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shell {
     Echo,
+    Jump(u16),
     RejectPty,
     DenyStart,
     Flood,
@@ -166,6 +169,31 @@ impl server::Handler for Handler {
         reply: ChannelOpenHandle,
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        if let Shell::Jump(allowed) = self.shell {
+            assert_eq!(source, "127.0.0.1");
+            assert_eq!(port, u32::from(allowed));
+            self.events.send(Event::JumpOpening).unwrap();
+            if target == "127.0.0.1" {
+                return Ok(());
+            }
+            let gate = match target {
+                "delayed.invalid" => self.open_gate.take(),
+                "target.invalid" => None,
+                _ => panic!("unexpected jump destination"),
+            };
+            tokio::spawn(async move {
+                if let Some(gate) = gate {
+                    gate.await.unwrap();
+                }
+                let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", allowed))
+                    .await
+                    .unwrap();
+                reply.accept().await;
+                let mut stream = channel.into_stream();
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut socket).await;
+            });
+            return Ok(());
+        }
         assert_eq!((target, source), ("127.0.0.1", "127.0.0.1"));
         if port == 8080 {
             reply.accept().await;
@@ -282,6 +310,11 @@ impl server::Handler for Handler {
         channel: ChannelId,
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        if matches!(self.shell, Shell::Jump(_))
+            && self.channel.as_ref().map(Channel::id) != Some(channel)
+        {
+            let _ = self.events.send(Event::JumpClosed);
+        }
         if Some(channel) == self.monitor_channel {
             self.events.send(Event::MonitorClosed).unwrap();
         }
@@ -1264,6 +1297,167 @@ async fn output(session: &mut Session, expected: &[u8]) {
 }
 
 #[tokio::test]
+async fn jump_verifies_and_authenticates_target_and_releases_only_child() {
+    use ConnectionStage::*;
+    let mut target = Server::start(Shell::Echo, None).await;
+    let mut gateway = Server::start(Shell::Jump(target.endpoint.port), None).await;
+    let mut parent = gateway.known().await;
+    gateway.initialized(0).await;
+    output(&mut parent, b"ready").await;
+    let options = openshell_ssh::SessionOptions {
+        jump: Some(parent.jump_host().unwrap()),
+        ..Default::default()
+    };
+    let mut endpoint = target.endpoint.clone();
+    endpoint.host = "target.invalid".into();
+    let trust = HostTrust::Known(target.fingerprint.clone());
+    for (id, auth, policy, expected) in [
+        (
+            0,
+            password(),
+            HostTrust::Unknown,
+            Error::UnknownHost {
+                fingerprint: target.fingerprint.clone(),
+            },
+        ),
+        (
+            1,
+            password(),
+            HostTrust::Known(gateway.fingerprint.clone()),
+            Error::HostKeyChanged {
+                expected: gateway.fingerprint.clone(),
+                actual: target.fingerprint.clone(),
+            },
+        ),
+        (
+            2,
+            Auth::Password("wrong".into()),
+            trust.clone(),
+            Error::AuthenticationRejected,
+        ),
+    ] {
+        let result = within(open_with_progress(
+            endpoint.clone(),
+            auth,
+            SIZE,
+            policy,
+            options.clone(),
+            |_| {},
+        ))
+        .await;
+        assert_eq!(result.err(), Some(expected));
+        gateway.event(Event::JumpOpening).await;
+        gateway.event(Event::JumpClosed).await;
+        if id == 2 {
+            target.event(Event::Auth(id)).await;
+        }
+        target.event(Event::Disconnected(id)).await;
+    }
+    let mut stages = Vec::new();
+    let mut child = within(open_with_progress(
+        endpoint.clone(),
+        password(),
+        SIZE,
+        trust.clone(),
+        options.clone(),
+        |stage| stages.push(stage),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        stages,
+        [
+            OpenJumpChannel,
+            Handshake,
+            Authenticate,
+            OpenChannel,
+            RequestPty,
+            StartShell
+        ]
+    );
+    assert_eq!(child.fingerprint(), target.fingerprint);
+    assert!(child.jump_host().is_none());
+    gateway.event(Event::JumpOpening).await;
+    target.initialized(3).await;
+    output(&mut child, b"ready").await;
+    child.write(b"child").await.unwrap();
+    output(&mut child, b"child!").await;
+    within(child.close()).await;
+    gateway.event(Event::JumpClosed).await;
+    target.event(Event::Disconnected(3)).await;
+    parent.write(b"parent").await.unwrap();
+    output(&mut parent, b"parent!").await;
+    let mut child = within(open_with_progress(
+        endpoint.clone(),
+        password(),
+        SIZE,
+        trust.clone(),
+        options.clone(),
+        |_| {},
+    ))
+    .await
+    .unwrap();
+    output(&mut child, b"ready").await;
+    within(parent.close()).await;
+    assert_eq!(next(&mut child).await, SessionEvent::Closed(None));
+    let stale = within(open_with_progress(
+        endpoint,
+        password(),
+        SIZE,
+        trust,
+        options,
+        |_| {},
+    ))
+    .await;
+    assert_eq!(stale.err(), Some(Error::SessionClosed));
+}
+
+#[tokio::test]
+async fn jump_refusal_never_dials_directly_and_cancel_closes_late_confirmation() {
+    let target = Server::start(Shell::Echo, None).await;
+    let mut gateway = Server::start(Shell::Jump(target.endpoint.port), None).await;
+    let mut parent = gateway.known().await;
+    gateway.initialized(0).await;
+    let options = openshell_ssh::SessionOptions {
+        jump: parent.jump_host(),
+        ..Default::default()
+    };
+    let trust = HostTrust::Known(target.fingerprint.clone());
+    let mut stages = Vec::new();
+    let refused = within(open_with_progress(
+        target.endpoint.clone(),
+        password(),
+        SIZE,
+        trust.clone(),
+        options.clone(),
+        |stage| stages.push(stage),
+    ))
+    .await;
+    assert_eq!(refused.err(), Some(Error::ChannelOpenFailed));
+    assert_eq!(stages, [ConnectionStage::OpenJumpChannel]);
+    gateway.event(Event::JumpOpening).await;
+    let mut endpoint = target.endpoint.clone();
+    endpoint.host = "delayed.invalid".into();
+    let opening = tokio::spawn(open_with_progress(
+        endpoint,
+        password(),
+        SIZE,
+        trust,
+        options,
+        |_| {},
+    ));
+    gateway.event(Event::JumpOpening).await;
+    opening.abort();
+    assert!(opening.await.err().unwrap().is_cancelled());
+    gateway.open_gate.take().unwrap().send(()).unwrap();
+    gateway.event(Event::JumpClosed).await;
+    output(&mut parent, b"ready").await;
+    parent.write(b"still alive").await.unwrap();
+    output(&mut parent, b"still alive!").await;
+    within(parent.close()).await;
+}
+
+#[tokio::test]
 async fn reports_real_connection_stages_and_stops_at_the_failed_operation() {
     use ConnectionStage::*;
 
@@ -1292,7 +1486,10 @@ async fn reports_real_connection_stages_and_stops_at_the_failed_operation() {
             auth,
             SIZE,
             trust,
-            openshell_ssh::Keepalive::Short,
+            openshell_ssh::SessionOptions {
+                keepalive: openshell_ssh::Keepalive::Short,
+                ..Default::default()
+            },
             |stage| {
                 stages.push(stage);
             },
@@ -1340,12 +1537,55 @@ async fn reports_real_connection_stages_and_stops_at_the_failed_operation() {
         password(),
         SIZE,
         HostTrust::Unknown,
-        openshell_ssh::Keepalive::Off,
+        openshell_ssh::SessionOptions {
+            keepalive: openshell_ssh::Keepalive::Off,
+            ..Default::default()
+        },
         |stage| stages.push(stage),
     ))
     .await;
     assert!(matches!(result, Err(Error::Connect(_))));
     assert_eq!(stages, [ConnectTcp]);
+}
+
+#[tokio::test]
+async fn setup_deadline_closes_a_stalled_handshake() {
+    use openshell_ssh::{SessionOptions, SetupTimeout};
+    use tokio::io::AsyncReadExt;
+    assert_eq!(SetupTimeout::default().duration(), Duration::from_secs(30));
+    assert_eq!(SetupTimeout::Long.duration(), Duration::from_secs(60));
+    assert_eq!(SetupTimeout::Extended.duration(), Duration::from_secs(120));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let endpoint = Endpoint {
+        host: "127.0.0.1".into(),
+        port: listener.local_addr().unwrap().port(),
+        username: "test".into(),
+    };
+    let mut stages = Vec::new();
+    let started = tokio::time::Instant::now();
+    let result = timeout(
+        Duration::from_secs(15),
+        open_with_progress(
+            endpoint,
+            password(),
+            SIZE,
+            HostTrust::Unknown,
+            SessionOptions {
+                setup_timeout: SetupTimeout::Short,
+                ..Default::default()
+            },
+            |stage| stages.push(stage),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.err(), Some(Error::SetupTimeout));
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    assert_eq!(stages.last(), Some(&ConnectionStage::Handshake));
+    let (mut peer, _) = within(listener.accept()).await.unwrap();
+    let mut bytes = Vec::new();
+    within(peer.read_to_end(&mut bytes)).await.unwrap();
+    assert!(bytes.starts_with(b"SSH-"));
 }
 
 #[tokio::test]

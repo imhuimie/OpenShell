@@ -47,6 +47,37 @@ test('OpenSSH 预览、取消、部分失败后重试不重复保存或连接', 
   ]);
 });
 
+test('批量筛选跨搜索保留选择，部分失败只重试剩余主机', async ({ page }) => {
+  await page.getByLabel(/粘贴 OpenSSH/).fill('Host first\n User ops');
+  await page.getByText('确认导入 1 台').click();
+  await page.getByRole('button', { name: '导入与管理' }).click();
+  await page.getByText('批量编辑').click();
+  const filter = page.getByLabel('筛选批量编辑主机');
+  await filter.fill('old.test');
+  await page.getByLabel(/全选可编辑主机/).check();
+  await filter.fill('first');
+  await expect(page.getByText('已选 1 台，其中 1 台不在当前筛选中')).toBeVisible();
+  await page.getByLabel(/全选可编辑主机/).check();
+  await filter.fill('');
+  await page.getByLabel('追加标签').fill('test');
+  await page.evaluate(() => {
+    const ipc = (window as any).__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    ipc.invoke = (command: string, args: any) => {
+      if (command === 'hosts_save' && args.request.id === 'first') {
+        ipc.invoke = invoke;
+        return Promise.reject('写入失败');
+      }
+      return invoke(command, args);
+    };
+  });
+  await page.getByText('保存更改 2 台').click();
+  await expect(page.getByRole('alert')).toContainText('已保存 1 台');
+  await page.getByText('保存更改 1 台').click();
+  await expect(page.getByText('已更新 1 台主机。')).toBeVisible();
+  expect(await page.evaluate(() => (window as any).saved.map((request: any) => request.id))).toEqual([null, 'a', 'first']);
+});
+
 test('导出白名单、JSON 回读与批量编辑保留凭据', async ({ page }) => {
   await page.getByRole('button', { name: '导出', exact: true }).click();
   const exported = JSON.parse(await page.getByLabel('导出配置 JSON').inputValue());

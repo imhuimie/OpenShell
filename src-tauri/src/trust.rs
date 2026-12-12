@@ -49,7 +49,16 @@ impl TrustStore {
         endpoint: &Endpoint,
         confirmation: Option<&str>,
     ) -> Result<HostTrust, String> {
-        let key = key_for(endpoint);
+        self.prepare_via(endpoint, None, confirmation)
+    }
+
+    pub(crate) fn prepare_via(
+        &mut self,
+        endpoint: &Endpoint,
+        jump: Option<&Endpoint>,
+        confirmation: Option<&str>,
+    ) -> Result<HostTrust, String> {
+        let key = key_for(endpoint, jump);
         let _lock = self
             .lock()
             .map_err(|_| "无法锁定主机信任记录。".to_owned())?;
@@ -79,6 +88,15 @@ impl TrustStore {
     }
 
     pub(crate) fn challenge(&mut self, endpoint: &Endpoint, fingerprint: String) {
+        self.challenge_via(endpoint, None, fingerprint);
+    }
+
+    pub(crate) fn challenge_via(
+        &mut self,
+        endpoint: &Endpoint,
+        jump: Option<&Endpoint>,
+        fingerprint: String,
+    ) {
         self.expire_challenges();
         if self.pending.len() == MAX_PENDING {
             if let Some(key) = self
@@ -91,7 +109,7 @@ impl TrustStore {
             }
         }
         self.pending
-            .insert(key_for(endpoint), (fingerprint, Instant::now()));
+            .insert(key_for(endpoint, jump), (fingerprint, Instant::now()));
     }
 
     fn expire_challenges(&mut self) {
@@ -120,8 +138,12 @@ impl TrustStore {
     }
 }
 
-fn key_for(endpoint: &Endpoint) -> String {
-    format!("[{}]:{}", endpoint.host, endpoint.port)
+fn key_for(endpoint: &Endpoint, jump: Option<&Endpoint>) -> String {
+    let target = format!("[{}]:{}", endpoint.host, endpoint.port);
+    match jump {
+        Some(parent) => format!("{target} via [{}]:{}", parent.host, parent.port),
+        None => target,
+    }
 }
 
 fn write_known(path: &Path, known: &BTreeMap<String, String>) -> io::Result<()> {
@@ -171,6 +193,47 @@ mod tests {
             store.prepare(&endpoint, Some("SHA256:pending")),
             Ok(HostTrust::Known(_))
         ));
+    }
+
+    #[test]
+    fn jump_challenges_and_keys_are_scoped_to_the_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = TrustStore::new(dir.path().join("known-hosts.json"));
+        let target = Endpoint {
+            host: "internal.test".into(),
+            port: 22,
+            username: "ops".into(),
+        };
+        let first = Endpoint {
+            host: "gateway.test".into(),
+            ..target.clone()
+        };
+        let second = Endpoint {
+            port: 2222,
+            ..first.clone()
+        };
+        let fingerprint = "SHA256:target";
+        store.challenge_via(&target, Some(&first), fingerprint.into());
+        assert!(store.prepare(&target, Some(fingerprint)).is_err());
+        assert!(store
+            .prepare_via(&target, Some(&second), Some(fingerprint))
+            .is_err());
+        assert!(matches!(
+            store.prepare_via(&target, Some(&first), Some(fingerprint)),
+            Ok(HostTrust::Known(_))
+        ));
+        assert!(matches!(
+            store.prepare(&target, None),
+            Ok(HostTrust::Unknown)
+        ));
+        assert!(matches!(
+            store.prepare_via(&target, Some(&second), None),
+            Ok(HostTrust::Unknown)
+        ));
+        assert_eq!(
+            store.list().unwrap()[0].endpoint,
+            "[internal.test]:22 via [gateway.test]:22"
+        );
     }
 
     #[test]

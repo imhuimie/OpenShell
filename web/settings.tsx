@@ -1,8 +1,8 @@
-import { useLayoutEffect, useState } from 'react';
+import { useLayoutEffect, useState, type ReactNode } from 'react';
 import { WorkspaceDialog } from './command-palette';
 import type { useHostPreferences } from './host-preferences';
 import { Icon } from './icons';
-import { keepaliveOptions, readKeepalive, saveKeepalive, type Keepalive } from './keepalive';
+import { keepaliveOptions, readKeepalive, saveKeepalive, type Keepalive, timeoutOptions, readSetupTimeout, saveSetupTimeout, type SetupTimeout } from './keepalive';
 import './settings.css';
 
 const storageKey = 'openshell.interface';
@@ -53,16 +53,23 @@ export function useDisplay(terminal: boolean) {
   return { value, unsaved, change, commandKey, bindCommand, shortcutError };
 }
 
-const sections = ['外观', '快捷键', '连接', '隐私'] as const;
+function SettingsGroup({ title, children }: { title: string; children: ReactNode }) {
+  return <section><h3>{title}</h3><div className="settings-card">{children}</div></section>;
+}
+
+const sections = [['外观', 'computer'], ['快捷键', 'key'], ['连接', 'server'], ['隐私', 'lock']] as const;
 export function SettingsDialog({ display, preferences, mac, appearance, close }: {
   display: ReturnType<typeof useDisplay>; preferences: ReturnType<typeof useHostPreferences>;
   mac: boolean; appearance: () => void; close: () => void;
 }) {
-  const [section, setSection] = useState<typeof sections[number]>('外观');
+  const [section, setSection] = useState<typeof sections[number][0]>('外观');
   const { value, change } = display;
   const [keepalive, setKeepalive] = useState(readKeepalive);
   const [keepaliveError, setKeepaliveError] = useState(false);
+  const [setupTimeout, setSetupTimeout] = useState(() => readSetupTimeout() ?? 'standard');
+  const [timeoutError, setTimeoutError] = useState(false);
   const shortcuts = [
+    ['打开应用设置', mac ? '⌘ ,' : 'Ctrl + ,'],
     ['命令面板', display.commandKey === 'off' ? '已关闭' : `${mac ? '⌘ ⇧ ' : 'Ctrl + Shift + '}${display.commandKey}`], ['查找当前终端', mac ? '⌘ F' : 'Ctrl + Shift + F'],
     ['查找下一处 / 上一处', 'Enter / Shift + Enter'], ['聚焦终端的 SFTP 入口', 'Ctrl + Shift + F6'],
     ['聚焦标签后重命名', 'F2'], ['打开标签菜单', 'Shift + F10'], ['移动聚焦的标签', 'Ctrl + Shift + ← / →'],
@@ -71,30 +78,57 @@ export function SettingsDialog({ display, preferences, mac, appearance, close }:
   return <WorkspaceDialog title="应用设置" close={close}>
     <section className="settings">
       <header><h2>应用设置</h2><button type="button" className="icon-button" aria-label="关闭应用设置" onClick={close}><Icon name="close" /></button></header>
-      <nav aria-label="设置分类">{sections.map((item) => <button type="button" key={item} aria-pressed={section === item} onClick={() => setSection(item)}>{item}</button>)}</nav>
-      <div className="settings-page" key={section}>
+      <nav aria-label="设置分类">{sections.map(([item, icon], index) =>
+        <button type="button" key={item} aria-pressed={section === item} onClick={() => setSection(item)}
+          onKeyDown={event => {
+            const next = { ArrowUp: index - 1, ArrowLeft: index - 1, ArrowDown: index + 1, ArrowRight: index + 1, Home: 0, End: sections.length - 1 }[event.key];
+            if (next === undefined) return;
+            event.preventDefault();
+            const target = (next + sections.length) % sections.length;
+            const button = event.currentTarget.parentElement!.querySelectorAll('button').item(target);
+            button.focus();
+            button.click();
+          }}><Icon name={icon} size={18} />{item}</button>)}
+      </nav>
+      <div className="settings-page" key={section} role="region" aria-label={section} tabIndex={0}>
         {section === '外观' && <>
-          <h3>应用主题</h3>
-          <div className="theme-options">{(Object.keys(themes) as Display['theme'][]).map((theme) =>
-            <button key={theme} type="button" aria-pressed={theme === value.theme} onClick={() => change({ ...value, theme })}>
-              <span className="theme-sample" data-sample={theme} aria-hidden="true" />{themes[theme]}
-            </button>)}
-          </div>
-          <label className="setting-line"><span>紧凑布局<small>减少主机卡片、导航和文件列表的间距</small></span>
-            <input aria-label="紧凑布局" type="checkbox" role="switch" checked={value.compact} onChange={(e) => change({ ...value, compact: e.target.checked })} />
-          </label>
-          <button type="button" className="setting-line" onClick={appearance}><span>终端外观<small>独立设置字体、字号、行距和配色</small></span><Icon name="chevronRight" /></button>
+          <SettingsGroup title="应用主题">
+            <div className="theme-options">{(Object.keys(themes) as Display['theme'][]).map((theme) =>
+              <button key={theme} type="button" aria-pressed={theme === value.theme} onClick={() => change({ ...value, theme })}>
+                <span className="theme-sample" data-sample={theme} aria-hidden="true" />{themes[theme]}
+              </button>)}
+            </div>
+          </SettingsGroup>
+          <SettingsGroup title="布局与终端">
+            <label className="setting-line"><span>紧凑布局<small>减少主机卡片、导航和文件列表的间距</small></span>
+              <input aria-label="紧凑布局" type="checkbox" role="switch" checked={value.compact} onChange={(e) => change({ ...value, compact: e.target.checked })} />
+            </label>
+            <button type="button" className="setting-line" onClick={appearance}><span>终端外观<small>独立设置字体、字号、行距和配色</small></span><Icon name="chevronRight" /></button>
+          </SettingsGroup>
           {display.unsaved && <div className="field-error" role="alert">无法保存外观偏好，本次更改仅在当前窗口有效。</div>}
         </>}
         {section === '快捷键' && <>
-          <label className="setting-line">命令面板快捷键<select value={display.commandKey} onChange={(event) => display.bindCommand(event.target.value)}>
-            {['P', 'K', 'J'].map(key => <option key={key} value={key}>{mac ? '⌘⇧' : 'Ctrl+Shift+'}{key}{key === 'P' ? '（默认）' : ''}</option>)}
-            <option value="off">关闭</option>
-          </select></label>
-          {display.shortcutError && <div className="field-error" role="alert">无法保存快捷键，仅当前窗口有效。</div>}
-          <dl>{shortcuts.map(([label, keys]) => <div key={label}><dt>{label}</dt><dd><kbd>{keys}</kbd></dd></div>)}</dl>
+          <SettingsGroup title="快捷键设置">
+            <label className="setting-line">命令面板快捷键<select value={display.commandKey} onChange={(event) => display.bindCommand(event.target.value)}>
+              {['P', 'K', 'J'].map(key => <option key={key} value={key}>{mac ? '⌘⇧' : 'Ctrl+Shift+'}{key}{key === 'P' ? '（默认）' : ''}</option>)}
+              <option value="off">关闭</option>
+            </select></label>
+            {display.shortcutError && <div className="field-error" role="alert">无法保存快捷键，仅当前窗口有效。</div>}
+          </SettingsGroup>
+          <SettingsGroup title="快捷键一览">
+            <dl>{shortcuts.map(([label, keys]) => <div key={label}><dt>{label}</dt><dd><kbd>{keys}</kbd></dd></div>)}</dl>
+          </SettingsGroup>
         </>}
-        {section === '连接' && <>
+        {section === '连接' && <SettingsGroup title="SSH 连接">
+          <label className="setting-line">SSH 连接超时<select value={setupTimeout} onChange={event => {
+            const next = event.target.value as SetupTimeout;
+            try { saveSetupTimeout(next); setSetupTimeout(next); setTimeoutError(false); }
+            catch { setTimeoutError(true); }
+          }}>
+            {Object.entries(timeoutOptions).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          </select></label>
+          <small>从解析地址到启动 Shell 的总时限，不含等待确认指纹的时间。不会断开已就绪的终端。</small>
+          {timeoutError && <div role="alert" className="field-error">无法保存设置，连接超时未更改。</div>}
           <label className="setting-line">SSH 保活间隔<select value={keepalive} onChange={event => {
             const next = event.target.value as Keepalive;
             try { saveKeepalive(next); setKeepalive(next); setKeepaliveError(false); }
@@ -102,18 +136,22 @@ export function SettingsDialog({ display, preferences, mac, appearance, close }:
           }}>
             {Object.entries(keepaliveOptions).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </select></label>
-          <small>仅影响之后连接的 SSH 终端。空闲时定期发送保活请求，不会自动重连。独立 SFTP 仍使用 30 秒。</small>
-          {keepaliveError && <p role="alert" className="field-error">无法保存设置，保活间隔未更改。</p>}
-        </>}
+          <small>适用于临时连接和继承全局设置的主机，下次连接生效。可在主机高级设置中覆盖。保活不会自动重连，独立 SFTP 仍使用 30 秒。</small>
+          {keepaliveError && <div role="alert" className="field-error">无法保存设置，保活间隔未更改。</div>}
+        </SettingsGroup>}
         {section === '隐私' && <>
-          <label className="setting-line"><span>记录最近连接<small>只记录成功连接的已保存主机，最多 20 台。关闭后保留已有记录。</small></span>
-            <input type="checkbox" role="switch" aria-label="记录最近连接" checked={preferences.rememberRecent} onChange={(e) => preferences.setRememberRecent(e.target.checked)} />
-          </label>
-          <div className="setting-line"><span>最近连接 · {preferences.recent.length} 台<small>清空不影响主机、收藏、凭据或会话日志。</small></span>
-            <button type="button" className="button secondary small" disabled={!preferences.recent.length} onClick={preferences.clearRecent}>清空最近记录</button>
-          </div>
-          {preferences.unsaved && <div className="field-error" role="alert">未能写入本机存储。更改只在当前窗口生效，重启可能恢复原有记录和偏好。</div>}
-          <h3>会话日志</h3><small>默认不保存终端输出。仅在连接时主动勾选才记录本次输出；回显可能包含敏感信息。可在工作区的「会话日志」中查看和删除。</small>
+          <SettingsGroup title="最近连接">
+            <label className="setting-line"><span>记录最近连接<small>只记录成功连接的已保存主机，最多 20 台。关闭后保留已有记录。</small></span>
+              <input type="checkbox" role="switch" aria-label="记录最近连接" checked={preferences.rememberRecent} onChange={(e) => preferences.setRememberRecent(e.target.checked)} />
+            </label>
+            <div className="setting-line"><span>最近连接 · {preferences.recent.length} 台<small>清空不影响主机、收藏、凭据或会话日志。</small></span>
+              <button type="button" className="button secondary small" disabled={!preferences.recent.length} onClick={preferences.clearRecent}>清空最近记录</button>
+            </div>
+            {preferences.unsaved && <div className="field-error" role="alert">未能写入本机存储。更改只在当前窗口生效，重启可能恢复原有记录和偏好。</div>}
+          </SettingsGroup>
+          <SettingsGroup title="会话日志">
+            <small>默认不保存终端输出。仅在连接时主动勾选才记录本次输出；回显可能包含敏感信息。可在工作区的「会话日志」中查看和删除。</small>
+          </SettingsGroup>
         </>}
       </div>
     </section>

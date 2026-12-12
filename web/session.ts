@@ -1,6 +1,6 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { FitAddon } from '@xterm/addon-fit';
-import { readKeepalive } from './keepalive';
+import { hostKeepalive, readKeepalive, readSetupTimeout } from './keepalive';
 import { SearchAddon } from '@xterm/addon-search';
 import { terminalOptions, type Appearance } from './terminal-appearance';
 import { Terminal } from '@xterm/xterm';
@@ -12,11 +12,13 @@ export type Auth =
   | { type: 'password'; password: string }
   | { type: 'privateKey'; key: string; passphrase: string | null };
 export type SavedConnection = { type: 'saved'; address: Address; hostId: string; authMethod: Auth['type']; recordLog: boolean; passphrase?: string; loadAuth: () => Promise<Auth | null> };
-export type Connection =
+export type JumpSession = { sessionId: string; label: string };
+export type Connection = (
   | { type: 'manual'; address: Address; recordLog: boolean; loadAuth: () => Promise<Auth> }
-  | SavedConnection;
+  | SavedConnection
+) & { jump?: JumpSession };
 
-export type ConnectionStage = 'resolveAddress' | 'connectTcp' | 'handshake' | 'authenticate'
+export type ConnectionStage = 'resolveAddress' | 'connectTcp' | 'openJumpChannel' | 'handshake' | 'authenticate'
   | 'openChannel' | 'requestPty' | 'startShell';
 
 type SessionEvent =
@@ -237,9 +239,16 @@ export class SshWorkspace {
       session.phase = 'connecting';
       this.showStatus({ type: 'connecting', address });
       const onEvent = new Channel<SessionEvent>((event) => this.receive(session, event));
+      const hostId = connection.type === 'saved' ? connection.hostId : undefined;
+      const override = hostId ? hostKeepalive(hostId) : undefined;
+      const setupTimeout = (hostId ? readSetupTimeout(hostId) : undefined) ?? readSetupTimeout() ?? 'standard';
       session.registration = invoke<void>(connectionArgs.command, {
         id: session.id,
-        request: { ...connectionArgs.request, size, confirmedFingerprint, recordLog: connection.recordLog, keepalive: readKeepalive() },
+        request: {
+          ...connectionArgs.request, size, confirmedFingerprint, setupTimeout,
+          ...(connection.jump && { jumpSessionId: connection.jump.sessionId }),
+          recordLog: connection.recordLog, keepalive: override ?? readKeepalive(),
+        },
         onEvent,
       });
       await session.registration;

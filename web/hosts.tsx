@@ -1,8 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { DismissibleDrawer } from './drawer';
 import { HostTransfer } from './host-transfer-panel';
+import { hostKeepalive, keepaliveOptions, readKeepalive, saveHostKeepalive, type Keepalive, timeoutOptions, readSetupTimeout, saveSetupTimeout, type SetupTimeout } from './keepalive';
+import { clearDirectory, defaultDirectory, saveDirectory } from './sftp-directory';
 import { Icon } from './icons';
 import { BadgeDrawer, HostBadge, type useHostPreferences } from './host-preferences';
 import { KeychainView, type GeneratedKey } from './vault-tools';
@@ -43,10 +45,11 @@ export function AddressFields({ initial }: { initial?: Partial<Address> }) {
   </>;
 }
 
-type EditorState = { type: 'transfer'; profile?: never } | { type: 'edit'; profile?: HostProfile } | { type: 'delete'; profile: HostProfile } | { type: 'badge'; profile: HostProfile };
+type EditorState = { type: 'transfer'; profile?: never } | { type: 'edit'; profile?: HostProfile; copy?: HostProfile } | { type: 'delete'; profile: HostProfile } | { type: 'badge'; profile: HostProfile };
 type HostMenu = { id: string; x: number; y: number; trigger: HTMLElement };
 
-export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navigate, snippets, logs, forwarding, openHost, openFiles, openManual, openHostIds, selectedHostId, atCapacity, connecting, onEditorChange }: {
+export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, navigate, snippets, logs, forwarding, openHost, openFiles, openManual, openHostIds, selectedHostId, atCapacity, connecting, onEditorChange }: {
+  ref?: React.Ref<{ newHost: () => void } | null>;
   preferences: ReturnType<typeof useHostPreferences>;
   hosts: HostProfile[];
   setHosts: React.Dispatch<React.SetStateAction<HostProfile[]>>;
@@ -79,6 +82,18 @@ export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navig
   const menuPanel = useRef<HTMLDivElement>(null);
   const editorTrigger = useRef<HTMLElement | null>(null);
   const detailActions = useRef<HTMLDivElement>(null);
+  const pendingSelection = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    const cancel = () => window.clearTimeout(pendingSelection.current);
+    document.addEventListener('pointerdown', cancel, true);
+    document.addEventListener('keydown', cancel, true);
+    return () => {
+      cancel();
+      document.removeEventListener('pointerdown', cancel, true);
+      document.removeEventListener('keydown', cancel, true);
+    };
+  }, []);
 
   function openHostMenu(id: string, trigger: HTMLElement, x: number, y: number) {
     if (!desktop || loading || connecting || editor) return;
@@ -143,9 +158,13 @@ export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navig
   const groupColors = Array.from(groups.keys()).sort((a, b) => a.localeCompare(b));
   const activeId = selectedHostId ?? editor?.profile?.id ?? selection;
   const canManage = desktop && !loading && !connecting && !editor;
+  const canCreate = canManage && !loadError;
+  useImperativeHandle(canCreate ? ref : null, () => ({
+    newHost: () => openEditor({ type: 'edit' }, document.activeElement instanceof HTMLElement ? document.activeElement : null),
+  }), [canCreate, onEditorChange]);
   const canConnect = canManage && !atCapacity;
   const menuHost = hostMenu && visibleHosts.find(({ id }) => id === hostMenu.id);
-  const chosen = visibleHosts.find(({ id }) => id === activeId);
+  const chosen = canManage && visibleHosts.find(({ id }) => id === activeId);
 
   function connectHost(profile: HostProfile, options?: 'options') {
     if (!canConnect) return;
@@ -180,14 +199,14 @@ export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navig
 
   useEffect(() => { if (desktop) void load(); }, [desktop]);
 
-  function saved(result: SaveResult, connection?: SavedConnection) {
+  function saved(result: SaveResult, connection?: SavedConnection | 'options', warning = '') {
     setHosts((current) => current.some(({ id }) => id === result.profile.id)
       ? current.map((profile) => profile.id === result.profile.id ? result.profile : profile)
       : [...current, result.profile]);
     setSelection(result.profile.id);
     dismissEditor(!connection);
     if (connection) openHost(result.profile, connection);
-    setNotice(result.cleanupPending ? '主机已保存。旧凭据未能立即清理，应用将在以后重试。' : '主机已保存。');
+    setNotice('主机已保存。' + (result.cleanupPending ? '旧凭据未能立即清理，应用将在以后重试。' : '') + warning);
   }
 
   function deleted(id: string, cleanupPending: boolean) {
@@ -195,7 +214,9 @@ export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navig
     setHosts((current) => current.filter((profile) => profile.id !== id));
     dismissEditor();
     let message = cleanupPending ? '主机已删除。旧凭据未能立即清理，应用将在以后重试。' : '主机已删除。';
-    try { localStorage.removeItem(`openshell.sftp.home.${id}`); } catch { message += '无法清理本机 SFTP 目录偏好。'; }
+    try { clearDirectory(id); } catch { message += '无法清理本机 SFTP 目录偏好。'; }
+    try { saveSetupTimeout('inherit', id); } catch { message += '无法清理本机 SSH 超时偏好。'; }
+    try { saveHostKeepalive(id, 'inherit'); } catch { message += '无法清理本机 SSH 保活偏好。'; }
     setNotice(message);
   }
 
@@ -207,13 +228,13 @@ export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navig
       ] as const).map(([id, icon, label]) => <button className="nav-entry" type="button" key={id} title={label} disabled={connecting || !!editor}
         aria-current={view === id ? 'page' : undefined} onClick={() => { setHostMenu(null); navigate(id); }}><Icon name={icon} /><span>{label}</span></button>)}
     </nav>
-    {view === 'hosts' ? <section className="host-library vault-workspace" aria-labelledby="host-library-title" data-drawer={!!editor || connecting}>
+    {view === 'hosts' ? <section className="host-library vault-workspace" aria-labelledby="host-library-title" data-drawer={!!editor || connecting || !!chosen} data-details={!!chosen}>
       <form className="library-search" onSubmit={quickConnect}>
         <input type="search" aria-label="查找主机或输入 SSH 地址" placeholder="查找主机，或输入 user@hostname…" value={search} onChange={(event) => setSearch(event.target.value)} />
         <button type="submit" disabled={!canConnect || !query || ambiguous}>连接</button>
       </form>
       <div className="workspace-toolbar">
-        <button className="tool-button tool-primary" type="button" disabled={!desktop || loading || !!loadError || connecting || !!editor} onClick={(event) => openEditor({ type: 'edit' }, event.currentTarget)}><Icon name="plus" />新建主机</button>
+        <button className="tool-button tool-primary" type="button" disabled={!canCreate} onClick={(event) => openEditor({ type: 'edit' }, event.currentTarget)}><Icon name="plus" />新建主机</button>
         <button className="tool-button" type="button" disabled={!canConnect} onClick={() => openManual()}><Icon name="terminal" />临时连接</button>
         <div className="toolbar-end">
           {tagChoices.size > 0 && <label className="tag-filter"><Icon name="tag" /><select aria-label="按主机标签筛选" value={currentTag} onChange={(event) => setTag(event.target.value)}>
@@ -269,8 +290,13 @@ export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navig
               <button className="item-target" type="button" disabled={!canManage} title="选中查看操作，双击连接" aria-label={`主机 ${profile.name}`} aria-pressed={selected}
                 onClick={(event) => {
                   setHostMenu(null);
-                  setSelection(profile.id);
-                  if (event.detail === 0) window.requestAnimationFrame(() => detailActions.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus());
+                  if (event.detail === 0) {
+                    setSelection(profile.id);
+                    window.requestAnimationFrame(() => detailActions.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus());
+                  } else if (event.detail === 1) {
+                    // Keep the second click on the same card before the grid reflows.
+                    pendingSelection.current = window.setTimeout(() => setSelection(profile.id), 300);
+                  }
                 }} onDoubleClick={() => connectHost(profile)} onKeyDown={(event) => {
                   if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
                   event.preventDefault();
@@ -313,18 +339,42 @@ export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navig
           <button type="button" role="menuitem" onClick={() => { setHostMenu(null); openFiles(menuHost); }}><Icon name="folder" />打开 SFTP</button>
           <button type="button" role="menuitem" disabled={!canConnect} onClick={() => connectHost(menuHost, 'options')}><Icon name="info" />连接选项</button>
           <div role="separator" />
+          <button type="button" role="menuitem" onClick={() => openEditor({ type: 'edit', copy: menuHost }, hostMenu.trigger)}><Icon name="copy" />复制主机</button>
+          <button type="button" role="menuitem" onClick={async () => {
+            setHostMenu(null);
+            try {
+              await navigator.clipboard.writeText(`${menuHost.username}@${addressLabel(menuHost)}`);
+              setNotice('已复制连接地址。');
+            } catch { setNotice('无法写入剪贴板，请在主机详情中手动复制。'); }
+          }}><Icon name="copy" />复制连接地址</button>
           <button type="button" role="menuitem" onClick={() => openEditor({ type: 'badge', profile: menuHost }, hostMenu.trigger)}><Icon name="grid" />主机图标</button>
           <button type="button" role="menuitem" disabled={openHostIds.has(menuHost.id)} onClick={() => openEditor({ type: 'edit', profile: menuHost }, hostMenu.trigger)}><Icon name="pencil" />编辑主机</button>
           <button type="button" role="menuitem" disabled={openHostIds.has(menuHost.id)} onClick={() => openEditor({ type: 'delete', profile: menuHost }, hostMenu.trigger)}><Icon name="trash" />删除主机</button>
         </div>, document.body)}
       </div>
-      <div className="host-action-bar">
-        {chosen ? <div className="host-detail-actions" role="group" aria-label={`${chosen.name} 的连接操作`} ref={detailActions}>
-          <strong title={`${chosen.username}@${addressLabel(chosen)}`}>{chosen.name}</strong>
+      {chosen ? <aside className="side-drawer host-summary" aria-label="主机详情" onKeyDown={event => {
+        if (event.key === 'Escape') setSelection(undefined);
+      }}>
+        <div className="drawer-header">
+          <h2>主机详情</h2>
+          <button type="button" className="icon-button" aria-label="编辑主机" disabled={openHostIds.has(chosen.id)} onClick={event => openEditor({ type: 'edit', profile: chosen }, event.currentTarget)}><Icon name="pencil" /></button>
+          <button type="button" className="icon-button" aria-label="更多主机操作" aria-haspopup="menu" aria-expanded={hostMenu?.id === chosen.id} onClick={event => {
+            if (hostMenu) { setHostMenu(null); return; }
+            const { left, bottom } = event.currentTarget.getBoundingClientRect();
+            openHostMenu(chosen.id, event.currentTarget, left, bottom + 4);
+          }}><Icon name="ellipsis" /></button>
+          <button type="button" className="icon-button" aria-label="关闭主机详情" onClick={() => setSelection(undefined)}><Icon name="collapse" /></button>
+        </div>
+        <div className="drawer-body">
+          <div className="drawer-section"><h3>{chosen.name}</h3><span>连接地址</span><bdi>{chosen.username}@{addressLabel(chosen)}</bdi></div>
+          <div className="drawer-section"><h3>常规</h3><span>分组</span>{chosen.group || '未分组'}<span>标签</span>{chosen.tags?.join('、') || '无标签'}</div>
+          <div className="drawer-section"><h3>SSH 凭据</h3>{chosen.authMethod === 'password' ? '密码' : '私钥'}<span>{chosen.needsPassphrase ? '连接时输入口令' : chosen.hasStoredCredential ? '已保存到系统凭据库' : '连接时输入'}</span></div>
+        </div>
+        <div className="drawer-footer host-detail-actions" role="group" aria-label={`${chosen.name} 的连接操作`} ref={detailActions}>
           <button className="button primary small" type="button" disabled={!canConnect} onClick={() => connectHost(chosen)}><Icon name="terminal" />连接终端</button>
-          <button className="button secondary small" type="button" disabled={!canManage} onClick={() => openFiles(chosen)}><Icon name="folder" />打开 SFTP</button>
-        </div> : <><Icon name="terminal" />选中主机查看操作，双击直接连接</>}
-      </div>
+          <button className="button secondary small" type="button" onClick={() => openFiles(chosen)}><Icon name="folder" />打开 SFTP</button>
+        </div>
+      </aside> : <div className="host-action-bar"><Icon name="terminal" />选中主机查看操作，双击直接连接</div>}
     </section> : view === 'snippets' ? snippets : view === 'keychain' ? <KeychainView hosts={hosts} desktop={desktop} addressLabel={addressLabel} editHost={(profile) => {
       if (editor || loading || loadError) return;
       if (!openHostIds.has(profile.id)) openEditor({ type: 'edit', profile }, document.activeElement instanceof HTMLElement ? document.activeElement : null);
@@ -390,14 +440,33 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
   defaultGroup: string | null;
   atCapacity: boolean;
   dismiss: () => void;
-  saved: (result: SaveResult, connection?: SavedConnection) => void;
+  saved: (result: SaveResult, connection?: SavedConnection | 'options', warning?: string) => void;
   deleted: (id: string, cleanupPending: boolean) => void;
 }) {
   const profile = editor.profile;
   const creating = editor.type === 'edit' && !profile;
-  const [addressName, setAddressName] = useState('');
-  const [customName, setCustomName] = useState(profile?.name);
-  const [method, setMethod] = useState<AuthMethod>(profile?.authMethod ?? 'password');
+  const copy = editor.type === 'edit' ? editor.copy : undefined;
+  const initial = profile ?? copy;
+  const [addressName, setAddressName] = useState(copy?.host ?? '');
+  const originalName = copy ? `${copy.name.slice(0, 115)} 副本` : profile?.name;
+  const [customName, setCustomName] = useState(originalName);
+  const [method, setMethod] = useState<AuthMethod>(initial?.authMethod ?? 'password');
+  const [fieldsChanged, setFieldsChanged] = useState(false);
+  const [originalTimeout] = useState(() => profile ? readSetupTimeout(profile.id) : undefined);
+  const [setupTimeout, setSetupTimeout] = useState<SetupTimeout | 'inherit'>(originalTimeout ?? 'inherit');
+  const timeoutChanged = setupTimeout !== (originalTimeout ?? 'inherit');
+  const [originalInterval] = useState(() => profile ? hostKeepalive(profile.id) : undefined);
+  const [interval, setIntervalChoice] = useState<Keepalive | 'inherit'>(originalInterval ?? 'inherit');
+  const [originalDirectory, setOriginalDirectory] = useState('');
+  const [directoryInput, setDirectoryInput] = useState<string>();
+  const [directoryReady, setDirectoryReady] = useState(!profile);
+  useEffect(() => {
+    if (!profile || editor.type !== 'edit') return;
+    void defaultDirectory(profile).then(path => {
+      setOriginalDirectory(path ?? '');
+      setDirectoryReady(true);
+    });
+  }, [profile, editor.type]);
   const [credential, setCredential] = useState<CredentialAction['type']>(profile?.hasStoredCredential ? 'keep' : 'clear');
   const [sameEndpoint, setSameEndpoint] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -408,6 +477,9 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
   const dialog = useRef<HTMLDialogElement>(null);
   const editorForm = useRef<HTMLFormElement>(null);
   const canKeep = sameEndpoint && method === profile?.authMethod;
+  const directory = directoryInput ?? (sameEndpoint ? originalDirectory : '');
+  const directoryChanged = directory !== originalDirectory || (!!profile && !sameEndpoint && !!directory);
+  const intervalChanged = interval !== (originalInterval ?? 'inherit');
   const [keyId, setKeyId] = useState('');
   const selectedKey = keys.find((key) => key.id === keyId);
 
@@ -429,7 +501,8 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || (creating && atCapacity)) return;
+    const connect = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'connect';
+    if (busy || (connect && atCapacity)) return;
     const fields = new FormData(event.currentTarget);
     setBusy(true);
     setError('');
@@ -440,6 +513,9 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
         return;
       }
       const address = addressFrom(fields);
+      if (directoryChanged && directory && (!directory.startsWith('/') || directory.includes('\0'))) {
+        throw new Error('SFTP 默认目录请填写以 / 开头的绝对路径，或留空使用主目录。');
+      }
       const name = creating ? customName?.trim() || address.host : String(fields.get('name') ?? '').trim();
       if (!name) throw new Error('请输入便于辨识的主机名称。');
       if (profile && credential === 'keep' && (!canKeep || address.host !== profile.host || address.port !== profile.port || address.username !== profile.username)) {
@@ -448,7 +524,9 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
       if (credential === 'generated' && (method !== 'privateKey' || !selectedKey)) {
         throw new Error('请选择一把已生成的密钥。');
       }
-      const temporaryAuth = creating && credential === 'clear' ? await credentialLoader(fields, method)() : null;
+      const file = fields.get('privateKey');
+      const hasTemporaryInput = fields.get('password') || fields.get('passphrase') || (file instanceof File && file.name);
+      const temporaryAuth = connect && credential === 'clear' && hasTemporaryInput ? await credentialLoader(fields, method)() : null;
       const action: CredentialAction = credential === 'replace'
         ? { type: 'replace', secret: await credentialLoader(fields, method)() }
         : credential === 'generated' ? { type: 'generated', keyId } : { type: credential };
@@ -457,11 +535,30 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
           tags: String(fields.get('tags') ?? '').split(/[,，]/).map((label) => label.trim()).filter(Boolean), ...address, authMethod: method, credential: action },
       });
       const savedHost = result.profile;
+      const failed: string[] = [];
+      if (timeoutChanged) {
+        try { saveSetupTimeout(setupTimeout, savedHost.id); }
+        catch { failed.push('SSH 连接超时'); }
+      }
+      if (intervalChanged) {
+        try { saveHostKeepalive(savedHost.id, interval); }
+        catch { failed.push('SSH 保活间隔'); }
+      }
+      if (directoryChanged) {
+        try { await saveDirectory(savedHost, directory); }
+        catch { failed.push('SFTP 默认目录'); }
+      }
+      if (failed.length) {
+        saved(result, undefined, `本机未能保存${failed.join('、')}，请重新编辑。${connect ? '未发起连接。' : ''}`);
+        return;
+      }
       const passphrase = savedHost.needsPassphrase ? String(fields.get('storedKeyPassphrase') ?? '') || undefined : undefined;
-      saved(result, creating ? {
+      if (!connect) { saved(result); return; }
+      const prompt = savedHost.hasStoredCredential ? savedHost.needsPassphrase && !passphrase : !temporaryAuth;
+      saved(result, prompt ? 'options' : {
         type: 'saved', address: savedHost, hostId: savedHost.id, authMethod: savedHost.authMethod, recordLog: false,
         loadAuth: async () => savedHost.hasStoredCredential ? null : temporaryAuth, passphrase,
-      } : undefined);
+      });
     } catch (reason) {
       setError(errorMessage(reason, '无法更新主机资料，请重试。'));
       setBusy(false);
@@ -470,26 +567,39 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
 
   const title = editor.type === 'delete' ? '删除主机' : profile ? '编辑主机' : '新建主机';
   const heading = <h2 id="host-dialog-title">{title}</h2>;
-  const form = <form ref={editorForm} onSubmit={(event) => { void save(event); }} onChange={(event) => {
+  const discard = useRef<HTMLDialogElement>(null);
+  const dirty = timeoutChanged || intervalChanged || directoryChanged || fieldsChanged || method !== (initial?.authMethod ?? 'password') || credential !== (profile?.hasStoredCredential ? 'keep' : 'clear');
+  function requestClose() {
+    if (busy) return;
+    if (dirty) discard.current?.showModal();
+    else dismiss();
+  }
+  const pending = busy || !directoryReady || (credential === 'generated' && (keysLoading || !!keysError || !selectedKey));
+  const form = <form id="host-editor-form" ref={editorForm} onSubmit={(event) => { void save(event); }} onChange={(event) => {
       if (creating && event.target instanceof HTMLInputElement && event.target.name === 'host') {
         setAddressName(event.target.value.trim());
       }
-      if (!profile?.hasStoredCredential) return;
       const fields = new FormData(event.currentTarget);
-      setSameEndpoint(String(fields.get('host') ?? '').trim() === profile.host
-        && Number(fields.get('port')) === profile.port && String(fields.get('username') ?? '').trim() === profile.username);
+      const same = String(fields.get('host') ?? '').trim() === (initial?.host ?? '')
+        && Number(fields.get('port')) === (initial?.port ?? 22) && String(fields.get('username') ?? '').trim() === (initial?.username ?? '');
+      setSameEndpoint(same);
+      const key = fields.get('privateKey');
+      setFieldsChanged(!same || fields.get('name') !== (originalName ?? '')
+        || fields.get('group') !== ((initial ? initial.group : defaultGroup) ?? '')
+        || fields.get('tags') !== (initial?.tags ?? []).join('，')
+        || !!fields.get('password') || !!fields.get('passphrase') || (key instanceof File && !!key.name));
     }}>
       <div className={editor.type === 'delete' ? undefined : 'drawer-body'}>
         {editor.type === 'delete' ? <p>删除「{editor.profile.name}」的主机记录及其已保存的凭据？已信任的主机指纹不会随记录删除。</p> : <>
           <div className="drawer-vault"><Icon name="vault" />本地工作区</div>
           <fieldset className="form-fields" disabled={busy}>
-            <div className="drawer-section"><h3>地址</h3><AddressFields initial={profile} /></div>
+            <div className="drawer-section"><h3>地址</h3><AddressFields initial={initial} /></div>
             <div className="drawer-section"><h3>常规</h3>
               <label>名称<input name="name" maxLength={120} required={!creating} value={customName ?? addressName}
                 placeholder={creating ? '默认使用主机地址' : '例如：开发服务器'} onChange={(event) => setCustomName(event.target.value)}
                 onBlur={() => { if (creating && !customName?.trim()) setCustomName(undefined); }} /></label>
-              <label>分组<input name="group" maxLength={80} defaultValue={profile?.group ?? (profile ? undefined : defaultGroup ?? undefined)} placeholder="输入分组名称（可选）" /></label>
-              <label>标签<input name="tags" maxLength={512} defaultValue={profile?.tags?.join('，')} placeholder="例如：生产，数据库" aria-describedby="host-tags-hint" /></label>
+              <label>分组<input name="group" maxLength={80} defaultValue={initial ? initial.group : defaultGroup ?? undefined} placeholder="输入分组名称（可选）" /></label>
+              <label>标签<input name="tags" maxLength={512} defaultValue={initial?.tags?.join('，')} placeholder="例如：生产，数据库" aria-describedby="host-tags-hint" /></label>
               <p className="hint" id="host-tags-hint">用逗号分隔，最多 12 个标签，每个最多 32 个字符。</p>
             </div>
             <div className="drawer-section"><h3>SSH 凭据</h3>
@@ -502,28 +612,45 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
                 {method === 'privateKey' && <label><input type="radio" name="credential" checked={credential === 'generated'} onChange={() => setCredential('generated')} />使用已生成的密钥</label>}
                 {profile?.hasStoredCredential && !canKeep && <p className="hint">连接身份已变更，请明确选择移除或替换旧凭据。</p>}
               </fieldset>
-              {(credential === 'replace' || (creating && credential === 'clear')) && <CredentialFields key={method} method={method} />}
+              {(credential === 'replace' || (creating && credential === 'clear')) && <CredentialFields key={method} method={method} required={credential === 'replace'} />}
               {credential === 'generated' && <>
                 <label>独立密钥<select required disabled={keysLoading || !!keysError} value={keyId} onChange={(event) => setKeyId(event.target.value)}>
                   <option value="" disabled>{keysLoading ? '正在读取…' : '选择一把密钥'}</option>
                   {keys.map((key) => <option key={key.id} value={key.id}>{key.label} · {key.fingerprint}</option>)}
                 </select></label>
-                {creating && selectedKey?.encrypted && !selectedKey.hasSavedPassphrase && <label>私钥口令<input name="storedKeyPassphrase" type="password" required maxLength={256} autoComplete="off" placeholder="仅用于本次连接" /></label>}
+                {creating && selectedKey?.encrypted && !selectedKey.hasSavedPassphrase && <label>私钥口令<input name="storedKeyPassphrase" type="password" maxLength={256} autoComplete="off" placeholder="仅用于本次连接" /></label>}
                 {keysError ? <><p className="field-error" role="alert">{keysError}</p><button type="button" className="tool-button" onClick={() => { void loadKeys(); }}>重新读取密钥</button></>
                   : <p className="hint">{!keysLoading && !keys.length ? '请先在密钥库中生成密钥。' : '保存后，本主机在系统凭据库中持有独立副本。'}</p>}
               </>}
             </div>
+            <details className="drawer-section host-advanced">
+              <summary>高级设置</summary>
+              <label>SSH 连接超时<select value={setupTimeout} onChange={event => setSetupTimeout(event.target.value as SetupTimeout | 'inherit')}>
+                <option value="inherit">继承全局 · {timeoutOptions[readSetupTimeout() ?? 'standard']}</option>
+                {Object.entries(timeoutOptions).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+              </select></label>
+              <p className="hint">限制单次 SSH 建连总时间，不影响已连接会话或 SFTP。</p>
+              <label>SSH 保活间隔<select value={interval} onChange={event => setIntervalChoice(event.target.value as Keepalive | 'inherit')}>
+                <option value="inherit">继承全局 · {keepaliveOptions[readKeepalive()]}</option>
+                {Object.entries(keepaliveOptions).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+              </select></label>
+              <p className="hint">仅影响此主机的新 SSH 终端，不改变 SFTP 保活。</p>
+              <label>SFTP 默认目录<input value={directory} disabled={!directoryReady} placeholder="留空使用远端主目录" spellCheck={false} onChange={event => setDirectoryInput(event.target.value)} /></label>
+              <p className="hint">填写绝对路径，例如 /var/log。下次连接 SFTP 时打开，无法访问则返回主目录。</p>
+              {profile && !sameEndpoint && originalDirectory && <p className="hint">连接身份已更改，原默认目录不会自动沿用。</p>}
+              <p className="hint">以上偏好仅保存在本机，不随主机导出或复制。</p>
+            </details>
           </fieldset>
         </>}
-        {creating && <p className="hint">{atCapacity ? '已打开 16 个标签，请先关闭一个标签。' : '连接时会将此主机保存到本地工作区。'}</p>}
-        {error && <p className="field-error" role="alert">{error}</p>}
       </div>
-      <div className={editor.type === 'delete' ? 'dialog-actions' : 'drawer-footer'}>
-        {!creating && <button className="button secondary" type="button" onClick={dismiss} disabled={busy}>取消</button>}
-        <button className={`button ${editor.type === 'delete' ? 'destructive' : 'primary'}`} type="submit" disabled={busy || (creating && atCapacity) || (credential === 'generated' && (keysLoading || !!keysError || !selectedKey))}>
-          {editor.type === 'delete' ? busy ? '正在删除…' : '删除主机' : busy ? '正在保存…' : creating ? '连接' : '保存主机'}
-        </button>
-      </div>
+      {error && <p className="field-error" role="alert">{error}</p>}
+      {editor.type === 'delete' ? <div className="dialog-actions">
+        <button className="button secondary" type="button" onClick={dismiss} disabled={busy}>取消</button>
+        <button className="button destructive" type="submit" disabled={busy}>{busy ? '正在删除…' : '删除主机'}</button>
+      </div> : <div className="drawer-footer">
+        <p className="hint">{atCapacity ? '标签已满，仍可保存主机。' : '连接前将保存主机，临时凭据不会保存。'}</p>
+        <button className="button primary" type="submit" value="connect" disabled={pending || atCapacity}>连接</button>
+      </div>}
     </form>;
 
   if (editor.type === 'delete') return <dialog className="host-dialog" ref={dialog} aria-labelledby="host-dialog-title" onCancel={(event) => {
@@ -531,11 +658,20 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
     if (!busy) dismiss();
   }}>{heading}{form}</dialog>;
 
-  return <DismissibleDrawer className="side-drawer host-editor" aria-labelledby="host-dialog-title" dismiss={dismiss} lockOutside={busy}>
+  return <DismissibleDrawer className="side-drawer host-editor" aria-labelledby="host-dialog-title" dismiss={requestClose} lockOutside={busy}>
     <div className="drawer-header">
       {heading}
-      <button type="button" className="icon-button drawer-close" aria-label="关闭主机面板" disabled={busy} onClick={dismiss}><Icon name="collapse" size={19} /></button>
+      <button className="button primary small" type="submit" form="host-editor-form" disabled={(!creating && !dirty) || pending}>{busy ? '正在保存…' : '保存'}</button>
+      <button type="button" className="icon-button drawer-close" aria-label="关闭主机面板" disabled={busy} onClick={requestClose}><Icon name="collapse" size={19} /></button>
     </div>
     {form}
+    <dialog className="host-dialog" ref={discard} aria-labelledby="discard-host-title" onKeyDown={event => event.stopPropagation()}>
+      <h2 id="discard-host-title">放弃未保存的更改？</h2>
+      <p>放弃后，本次输入的主机信息和凭据将丢失。</p>
+      <div className="dialog-actions">
+        <button type="button" className="button secondary" onClick={() => discard.current?.close()}>继续编辑</button>
+        <button type="button" className="button destructive" onClick={dismiss}>放弃更改</button>
+      </div>
+    </dialog>
   </DismissibleDrawer>;
 }

@@ -111,14 +111,17 @@ impl DeleteError {
 
 pub async fn open(endpoint: Endpoint, auth: Auth, trust: HostTrust) -> Result<Sftp, Error> {
     timeout(OPEN_TIMEOUT, async {
-        let (transport, _, socket) = authenticate(
+        let (transport, _, guard) = authenticate(
             endpoint,
             auth,
             trust,
-            crate::Keepalive::default(),
+            crate::SessionOptions::default(),
             &mut |_| {},
         )
         .await?;
+        let crate::TransportGuard::Direct { _socket: socket } = guard else {
+            unreachable!("SFTP always connects directly");
+        };
         let mut channel = transport
             .channel_open_session()
             .await

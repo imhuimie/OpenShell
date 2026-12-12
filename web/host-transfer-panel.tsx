@@ -16,7 +16,8 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss }: {
 }) {
   const [mode, setMode] = useState('导入');
   const [source, setSource] = useState('');
-  const [selected, setSelected] = useState<string[]>([]);
+  const [selected, setSelected] = useState(new Set<string>());
+  const [filter, setFilter] = useState('');
   const [group, setGroup] = useState('');
   const [tags, setTags] = useState('');
   const [busy, setBusy] = useState(false);
@@ -28,8 +29,20 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss }: {
     const result = previewConfig(source, hosts);
     return result.entries.length > 500 ? { entries: [], issues: ['单批最多 500 台，请拆分后导入。'] } : result;
   }, [source, hosts]);
-  const editable = hosts.filter(({ id }) => !openHostIds.has(id));
-  const chosen = editable.filter(({ id }) => selected.includes(id));
+  const query = filter.trim().toLowerCase();
+  const visible = query ? hosts.filter(profile => [profile.name, profile.host, profile.username, profile.group, ...profile.tags ?? []]
+    .some(value => value?.toLowerCase().includes(query))) : hosts;
+  const editable = visible.filter(({ id }) => !openHostIds.has(id));
+  const checked = editable.filter(({ id }) => selected.has(id)).length;
+  const chosen = hosts.filter(({ id }) => !openHostIds.has(id) && selected.has(id));
+  function select(ids: string[], enabled: boolean) {
+    const next = new Set(selected);
+    for (const id of ids) {
+      if (enabled) next.add(id);
+      else next.delete(id);
+    }
+    setSelected(next);
+  }
   const additions = tags.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean);
   const json = exporting ? exportProfiles(hosts) : '';
 
@@ -75,7 +88,10 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss }: {
       dismiss(`已${importing ? '导入' : '更新'} ${saved.length} 台主机。`);
     } catch (reason) {
       update(saved);
-      setSelected(selected.filter((id) => !saved.some((profile) => profile.id === id)));
+      if (!importing) {
+        select(saved.map(profile => profile.id), false);
+        setFilter('');
+      }
       setStatus('');
       setError(`已保存 ${saved.length} 台，在「${requests[saved.length]?.name}」处停止。${typeof reason === 'string' ? reason : '保存失败。'}请核对剩余项后重试。`);
       setBusy(false);
@@ -123,15 +139,23 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss }: {
             <p className="hint">每台最多 12 个标签，每个最多 32 个字符。保留原凭据；已打开的主机不可选。</p>
           </div>
           <div className="drawer-section">
-            <label><input type="checkbox" disabled={!editable.length} checked={!!editable.length && chosen.length === editable.length} onChange={(event) => setSelected(event.target.checked ? editable.map(({ id }) => id) : [])} />全选可编辑主机（已选 {chosen.length} 台）</label>
-            {hosts.map(({ id, name, host, username, group, port, tags }) => <label key={id}>
-              <input type="checkbox" disabled={openHostIds.has(id)} checked={selected.includes(id)} onChange={(event) => setSelected(event.target.checked ? [...selected, id] : selected.filter((value) => value !== id))} />{name}
+            <input type="search" aria-label="筛选批量编辑主机" placeholder="搜索名称、地址、用户名、分组或标签" value={filter} onChange={event => setFilter(event.target.value)} />
+            <label><input type="checkbox" disabled={!editable.length} checked={!!editable.length && checked === editable.length}
+              ref={node => { if (node) node.indeterminate = checked > 0 && checked < editable.length; }}
+              onChange={event => select(editable.map(({ id }) => id), event.target.checked)} />全选可编辑主机（当前 {editable.length} 台）</label>
+            {!visible.length && <p className="hint">未找到匹配的主机。</p>}
+            {visible.map(({ id, name, host, username, group, port, tags }) => <label key={id}>
+              <input type="checkbox" disabled={openHostIds.has(id)} checked={selected.has(id)} onChange={event => select([id], event.target.checked)} />{name}
               <span className="hint">{username}@{host} · {port} · {group || '未分组'} {tags?.join('、')}</span>
             </label>)}
           </div>
         </>}
       </fieldset>
     </div>
+    {mode === '批量编辑' && chosen.length > 0 && <div className="batch-summary">
+      <span role="status">已选 {chosen.length} 台{chosen.length > checked && `，其中 ${chosen.length - checked} 台不在当前筛选中`}</span>
+      <button className="tool-button" type="button" disabled={busy} onClick={() => setSelected(new Set())}>清空选择</button>
+    </div>}
     {error && <p className="field-error" role="alert">{error}</p>}
     {status && <p className="hint" role="status">{status}</p>}
     <div className="drawer-footer">

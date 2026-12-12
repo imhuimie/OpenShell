@@ -1,0 +1,23 @@
+.app-menu { position: relative; flex: none; -webkit-app-region: no-drag; }
+.app-menu .chrome-button[aria-expanded=true] { background: #ffffff20; color: var(--chrome-text); }
+.app-menu .menu-popover {
+  z-index: 10;
+  top: calc(100% + 5px);
+  left: 2px;
+  right: auto;
+  width: min(248px, calc(100vw - 12px));
+  max-height: calc(100vh - 50px);
+  overflow: auto;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 10px 32px #101d3433, 0 2px 5px #101d3412;
+  -webkit-app-region: no-drag;
+}
+.app-menu [role=separator] { margin: 5px 6px; border-top: 1px solid var(--border); }
+.app-menu .menu-popover button { gap: 10px; min-height: 34px; padding: 6px 10px; border-radius: 7px; font-size: 13px; }
+.app-menu .menu-popover button:focus-visible { background: var(--selected-bg); color: var(--selected-ink); outline-color: var(--focus); }
+.app-menu .menu-popover button:disabled { opacity: .5; background: transparent; cursor: not-allowed; }
+.app-menu kbd { margin-left: auto; color: var(--muted); font-family: inherit; font-size: 12px; }
