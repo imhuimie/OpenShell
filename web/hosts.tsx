@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type Reac
 import { createPortal } from 'react-dom';
 import { DismissibleDrawer } from './drawer';
 import { Icon } from './icons';
+import { BadgeDrawer, HostBadge, type useHostPreferences } from './host-preferences';
 import { KeychainView, type GeneratedKey } from './vault-tools';
 import { AuthMethods, CredentialFields, credentialLoader, type AuthMethod } from './credentials';
 import type { Address, Auth, SavedConnection } from './session';
@@ -41,10 +42,11 @@ export function AddressFields({ initial }: { initial?: Partial<Address> }) {
   </>;
 }
 
-type EditorState = { type: 'edit'; profile?: HostProfile } | { type: 'delete'; profile: HostProfile };
+type EditorState = { type: 'edit'; profile?: HostProfile } | { type: 'delete'; profile: HostProfile } | { type: 'badge'; profile: HostProfile };
 type HostMenu = { id: string; x: number; y: number; trigger: HTMLElement };
 
-export function HostLibrary({ hosts, setHosts, desktop, view, navigate, snippets, logs, openHost, openFiles, openManual, openHostIds, selectedHostId, atCapacity, connecting, onEditorChange }: {
+export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navigate, snippets, logs, openHost, openFiles, openManual, openHostIds, selectedHostId, atCapacity, connecting, onEditorChange }: {
+  preferences: ReturnType<typeof useHostPreferences>;
   hosts: HostProfile[];
   setHosts: React.Dispatch<React.SetStateAction<HostProfile[]>>;
   onEditorChange: (open: boolean) => void;
@@ -69,6 +71,7 @@ export function HostLibrary({ hosts, setHosts, desktop, view, navigate, snippets
   const [group, setGroup] = useState<string | null>(null);
   const [tag, setTag] = useState('');
   const [list, setList] = useState(false);
+  const [scope, setScope] = useState<'all' | 'favorite' | 'recent'>('all');
   const [selection, setSelection] = useState<string>();
   const [hostMenu, setHostMenu] = useState<HostMenu | null>(null);
   const menuPanel = useRef<HTMLDivElement>(null);
@@ -124,9 +127,14 @@ export function HostLibrary({ hosts, setHosts, desktop, view, navigate, snippets
     if (!tagChoices.has(label.toLowerCase())) tagChoices.set(label.toLowerCase(), label);
   }
   const currentTag = tagChoices.has(tag) ? tag : '';
-  const visibleHosts = hosts.filter((host) => (!currentGroup || host.group === currentGroup)
+  const favorites = new Set(preferences.favorites);
+  const recent = new Map(preferences.recent.map((id, index) => [id, index]));
+  const matching = hosts.filter((host) => (!currentGroup || host.group === currentGroup)
     && (!currentTag || host.tags?.some((label) => label.toLowerCase() === currentTag))
     && [host.name, host.username, addressLabel(host), host.group ?? '', ...(host.tags ?? [])].join(' ').toLowerCase().includes(query));
+  const pinned = matching.filter((host) => favorites.has(host.id));
+  const latest = matching.filter((host) => recent.has(host.id)).sort((a, b) => recent.get(a.id)! - recent.get(b.id)!);
+  const visibleHosts = scope === 'recent' ? latest : scope === 'favorite' ? pinned : [...pinned, ...matching.filter((host) => !favorites.has(host.id))];
   const exactHosts = visibleHosts.filter((host) => [host.name, host.host, addressLabel(host), `${host.username}@${addressLabel(host)}`, `${host.username}@${host.host}`].some((value) => value.toLowerCase() === query));
   const matchedHost = exactHosts.length === 1 ? exactHosts[0] : visibleHosts.length === 1 ? visibleHosts[0] : undefined;
   const ambiguous = exactHosts.length > 1 || (!matchedHost && visibleHosts.length > 1 && !query.includes('@'));
@@ -135,6 +143,7 @@ export function HostLibrary({ hosts, setHosts, desktop, view, navigate, snippets
   const canManage = desktop && !loading && !connecting && !editor;
   const canConnect = canManage && !atCapacity;
   const menuHost = hostMenu && visibleHosts.find(({ id }) => id === hostMenu.id);
+  const chosen = visibleHosts.find(({ id }) => id === activeId);
 
   function connectHost(profile: HostProfile, options?: 'options') {
     if (!canConnect) return;
@@ -181,6 +190,7 @@ export function HostLibrary({ hosts, setHosts, desktop, view, navigate, snippets
   }
 
   function deleted(id: string, cleanupPending: boolean) {
+    preferences.forget(id);
     setHosts((current) => current.filter((profile) => profile.id !== id));
     dismissEditor();
     setNotice(cleanupPending ? '主机已删除。旧凭据未能立即清理，应用将在以后重试。' : '主机已删除。');
@@ -214,7 +224,15 @@ export function HostLibrary({ hosts, setHosts, desktop, view, navigate, snippets
       </div>
       <div className="library-content">
         {currentGroup && <div className="breadcrumb"><button type="button" onClick={() => setGroup(null)}>全部主机</button><Icon name="chevronRight" size={12} /><span>{currentGroup}</span></div>}
-        {!currentGroup && !query && groups.size > 0 && <section className="item-section" aria-labelledby="host-groups-title">
+        <div className="host-scopes" role="group" aria-label="主机范围">
+          {([['all', '全部', matching.length], ['favorite', '收藏', pinned.length], ['recent', '最近连接', latest.length]] as const).map(([key, label, count]) =>
+            <button type="button" key={key} aria-label={label} aria-pressed={scope === key} onClick={() => { setScope(key); setSelection(undefined); }}>
+              {key !== 'all' && <Icon name={key === 'favorite' ? 'star' : 'clock'} size={14} />}{label}<small>{count}</small>
+            </button>)}
+          {scope === 'recent' && preferences.recent.length > 0 && <button type="button" className="clear-recent" onClick={preferences.clearRecent}>清空最近记录</button>}
+        </div>
+        {preferences.unsaved && <p className="field-error" role="alert">本机无法保存主机偏好，本次更改仅在当前窗口有效。</p>}
+        {scope === 'all' && !currentGroup && !query && !currentTag && groups.size > 0 && <section className="item-section" aria-labelledby="host-groups-title">
           <h2 className="section-title" id="host-groups-title">分组</h2>
           <ul className={`item-grid ${list ? 'item-list' : ''}`}>
             {groupColors.map((name) => <li className="item-card" key={name}>
@@ -231,8 +249,8 @@ export function HostLibrary({ hosts, setHosts, desktop, view, navigate, snippets
         {notice && <p className="library-notice" role="status">{notice}</p>}
         {!loading && !loadError && !visibleHosts.length && <div className="workspace-empty">
           <span className="item-icon"><Icon name={query ? 'search' : 'server'} size={22} /></span>
-          <h2>{query || currentTag ? '没有匹配的主机' : '还没有主机'}</h2>
-          <p>{!desktop ? '请打开 OpenShell 桌面应用连接 SSH。' : currentTag ? '换一个标签或清除标签筛选。' : query ? '换一个关键词，或直接连接输入的 SSH 地址。' : '新建主机后，选中即可连接终端或打开 SFTP。'}</p>
+          <h2>{query || currentTag || currentGroup ? '没有匹配的主机' : scope === 'favorite' ? '还没有收藏主机' : scope === 'recent' ? '暂无最近连接' : '还没有主机'}</h2>
+          <p>{!desktop ? '请打开 OpenShell 桌面应用连接 SSH。' : currentTag || query || currentGroup ? '请调整搜索条件或切换主机范围。' : scope === 'favorite' ? '点击主机卡片上的星标，即可收藏并置顶。' : scope === 'recent' ? (preferences.rememberRecent ? '已保存主机成功连接 SSH 后会显示在这里。' : '最近连接记录已暂停，可在应用设置的「隐私」中开启。') : '新建主机后，选中即可连接终端或打开 SFTP。'}</p>
         </div>}
         <ul className={`item-grid ${list ? 'item-list' : ''}`}>
           {visibleHosts.map((profile) => {
@@ -255,16 +273,14 @@ export function HostLibrary({ hosts, setHosts, desktop, view, navigate, snippets
                   const { left, bottom } = event.currentTarget.getBoundingClientRect();
                   openHostMenu(profile.id, event.currentTarget, left, bottom + 4);
                 }}>
-                <span className="item-icon" data-color={profile.group ? groupColors.indexOf(profile.group) % 5 : undefined}><Icon name="server" size={21} /></span>
-                <span className="item-copy"><strong>{profile.name}</strong><small>SSH · {profile.username}@{profile.port === 22 ? profile.host : addressLabel(profile)}</small>
+                <HostBadge badge={preferences.badges[profile.id]} groupColor={profile.group ? groupColors.indexOf(profile.group) % 5 : undefined} />
+                <span className="item-copy"><strong title={profile.name}>{profile.name}</strong><small title={`${profile.username}@${addressLabel(profile)}`}>SSH · {profile.username}@{profile.port === 22 ? profile.host : addressLabel(profile)}</small>
                   {!!profile.tags?.length && <span className="host-tags" title={profile.tags.join('、')}>{profile.tags.map((label) => <span key={label}>{label}</span>)}</span>}
                 </span>
               </button>
-              {selected && <div className="host-detail-actions" role="group" aria-label={`${profile.name} 的连接操作`} ref={detailActions}>
-                <button className="button primary small" type="button" disabled={!canConnect} onClick={() => connectHost(profile)}><Icon name="terminal" />连接终端</button>
-                <button className="button secondary small" type="button" disabled={!canManage} onClick={() => openFiles(profile)}><Icon name="folder" />打开 SFTP</button>
-              </div>}
               <div className="card-menu">
+                <button className="icon-button host-star" type="button" aria-label={`收藏 ${profile.name}`} aria-pressed={favorites.has(profile.id)}
+                  title={favorites.has(profile.id) ? '取消收藏' : '收藏并置顶'} disabled={!canManage} onClick={() => preferences.toggle(profile.id)}><Icon name="star" /></button>
                 <button className="icon-button" type="button" title="主机操作" aria-label={`${profile.name} 的操作`} aria-haspopup="menu" aria-expanded={menuOpen}
                   disabled={!canManage} onClick={(event) => {
                     if (menuOpen) { setHostMenu(null); return; }
@@ -293,9 +309,17 @@ export function HostLibrary({ hosts, setHosts, desktop, view, navigate, snippets
           <button type="button" role="menuitem" onClick={() => { setHostMenu(null); openFiles(menuHost); }}><Icon name="folder" />打开 SFTP</button>
           <button type="button" role="menuitem" disabled={!canConnect} onClick={() => connectHost(menuHost, 'options')}><Icon name="info" />连接选项</button>
           <div role="separator" />
+          <button type="button" role="menuitem" onClick={() => openEditor({ type: 'badge', profile: menuHost }, hostMenu.trigger)}><Icon name="grid" />主机图标</button>
           <button type="button" role="menuitem" disabled={openHostIds.has(menuHost.id)} onClick={() => openEditor({ type: 'edit', profile: menuHost }, hostMenu.trigger)}><Icon name="pencil" />编辑主机</button>
           <button type="button" role="menuitem" disabled={openHostIds.has(menuHost.id)} onClick={() => openEditor({ type: 'delete', profile: menuHost }, hostMenu.trigger)}><Icon name="trash" />删除主机</button>
         </div>, document.body)}
+      </div>
+      <div className="host-action-bar">
+        {chosen ? <div className="host-detail-actions" role="group" aria-label={`${chosen.name} 的连接操作`} ref={detailActions}>
+          <strong title={`${chosen.username}@${addressLabel(chosen)}`}>{chosen.name}</strong>
+          <button className="button primary small" type="button" disabled={!canConnect} onClick={() => connectHost(chosen)}><Icon name="terminal" />连接终端</button>
+          <button className="button secondary small" type="button" disabled={!canManage} onClick={() => openFiles(chosen)}><Icon name="folder" />打开 SFTP</button>
+        </div> : <><Icon name="terminal" />选中主机查看操作，双击直接连接</>}
       </div>
     </section> : view === 'snippets' ? snippets : view === 'keychain' ? <KeychainView hosts={hosts} desktop={desktop} addressLabel={addressLabel} editHost={(profile) => {
       if (editor || loading || loadError) return;
@@ -311,7 +335,10 @@ export function HostLibrary({ hosts, setHosts, desktop, view, navigate, snippets
       </div></div>
     </section>}
     {notice && view === 'keychain' && <p className="vault-feedback" role="status">{notice}</p>}
-    {editor && <HostEditor editor={editor} defaultGroup={currentGroup} atCapacity={atCapacity} dismiss={() => dismissEditor()} saved={saved} deleted={deleted} />}
+    {editor?.type === 'badge' ? <BadgeDrawer name={editor.profile.name} value={preferences.badges[editor.profile.id]}
+      groupColor={editor.profile.group ? groupColors.indexOf(editor.profile.group) % 5 : undefined} close={() => dismissEditor()}
+      save={(badge) => { preferences.setBadge(editor.profile.id, badge); dismissEditor(); }} />
+      : editor && <HostEditor editor={editor} defaultGroup={currentGroup} atCapacity={atCapacity} dismiss={() => dismissEditor()} saved={saved} deleted={deleted} />}
   </div>;
 }
 
@@ -356,7 +383,7 @@ function KnownHosts({ desktop }: { desktop: boolean }) {
 }
 
 function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted }: {
-  editor: EditorState;
+  editor: Exclude<EditorState, { type: 'badge' }>;
   defaultGroup: string | null;
   atCapacity: boolean;
   dismiss: () => void;
@@ -365,6 +392,8 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
 }) {
   const profile = editor.profile;
   const creating = editor.type === 'edit' && !profile;
+  const [addressName, setAddressName] = useState('');
+  const [customName, setCustomName] = useState(profile?.name);
   const [method, setMethod] = useState<AuthMethod>(profile?.authMethod ?? 'password');
   const [credential, setCredential] = useState<CredentialAction['type']>(profile?.hasStoredCredential ? 'keep' : 'clear');
   const [sameEndpoint, setSameEndpoint] = useState(true);
@@ -407,9 +436,9 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
         deleted(editor.profile.id, cleanupPending);
         return;
       }
-      const name = String(fields.get('name') ?? '').trim();
-      if (!name) throw new Error('请输入便于辨识的主机名称。');
       const address = addressFrom(fields);
+      const name = creating ? customName?.trim() || address.host : String(fields.get('name') ?? '').trim();
+      if (!name) throw new Error('请输入便于辨识的主机名称。');
       if (profile && credential === 'keep' && (!canKeep || address.host !== profile.host || address.port !== profile.port || address.username !== profile.username)) {
         throw new Error('连接身份已变更，请明确选择移除或替换旧凭据。');
       }
@@ -439,6 +468,9 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
   const title = editor.type === 'delete' ? '删除主机' : profile ? '编辑主机' : '新建主机';
   const heading = <h2 id="host-dialog-title">{title}</h2>;
   const form = <form ref={editorForm} onSubmit={(event) => { void save(event); }} onChange={(event) => {
+      if (creating && event.target instanceof HTMLInputElement && event.target.name === 'host') {
+        setAddressName(event.target.value.trim());
+      }
       if (!profile?.hasStoredCredential) return;
       const fields = new FormData(event.currentTarget);
       setSameEndpoint(String(fields.get('host') ?? '').trim() === profile.host
@@ -450,7 +482,9 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
           <fieldset className="form-fields" disabled={busy}>
             <div className="drawer-section"><h3>地址</h3><AddressFields initial={profile} /></div>
             <div className="drawer-section"><h3>常规</h3>
-              <label>名称<input name="name" maxLength={120} required defaultValue={profile?.name} placeholder="例如：开发服务器" /></label>
+              <label>名称<input name="name" maxLength={120} required={!creating} value={customName ?? addressName}
+                placeholder={creating ? '默认使用主机地址' : '例如：开发服务器'} onChange={(event) => setCustomName(event.target.value)}
+                onBlur={() => { if (creating && !customName?.trim()) setCustomName(undefined); }} /></label>
               <label>分组<input name="group" maxLength={80} defaultValue={profile?.group ?? (profile ? undefined : defaultGroup ?? undefined)} placeholder="输入分组名称（可选）" /></label>
               <label>标签<input name="tags" maxLength={512} defaultValue={profile?.tags?.join('，')} placeholder="例如：生产，数据库" aria-describedby="host-tags-hint" /></label>
               <p className="hint" id="host-tags-hint">用逗号分隔，最多 12 个标签，每个最多 32 个字符。</p>

@@ -6,11 +6,12 @@ import { Icon } from './icons';
 type TabProps = {
   id: string; title: string; target: string; state: string; tone: string; selected: boolean;
   buttons: Map<string, HTMLButtonElement>; closing: boolean; canCopy: boolean;
+  split?: (axis: 'row' | 'column') => void;
   left?: string; right?: string; move: (to: string) => void; rename: (title: string) => void;
   select: () => void; copy: () => void; close: () => void; navigate: (event: KeyboardEvent<HTMLButtonElement>) => void;
 };
 
-export function SessionTab({ id, title, target, state, tone, selected, buttons, closing, canCopy, left, right, move, rename, select, copy, close, navigate }: TabProps) {
+export function SessionTab({ id, title, target, state, tone, selected, buttons, closing, canCopy, split, left, right, move, rename, select, copy, close, navigate }: TabProps) {
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [editing, setEditing] = useState(false);
   const popup = useRef<HTMLDivElement>(null);
@@ -112,6 +113,11 @@ export function SessionTab({ id, title, target, state, tone, selected, buttons, 
       <button type="button" role="menuitem" onClick={() => finish(() => setEditing(true))}><Icon name="pencil" />重命名标签<kbd>F2</kbd></button>
       <button type="button" role="menuitem" disabled={!canCopy} onClick={() => finish(copy)}><Icon name="copy" />复制会话</button>
       <div role="separator" />
+      {split && <>
+        <button type="button" role="menuitem" onClick={() => finish(() => split('row'))}><Icon name="panel" />与当前终端左右分屏</button>
+        <button type="button" role="menuitem" onClick={() => finish(() => split('column'))}><Icon name="panel" />与当前终端上下分屏</button>
+        <div role="separator" />
+      </>}
       <button type="button" role="menuitem" disabled={!left} onClick={() => finish(() => move(left!))}><Icon name="arrowLeft" />向左移动</button>
       <button type="button" role="menuitem" disabled={!right} onClick={() => finish(() => move(right!))}><Icon name="arrowRight" />向右移动</button>
       <div role="separator" />

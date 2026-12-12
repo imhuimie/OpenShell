@@ -1,9 +1,9 @@
 .mon-panel {
-  --mon-control: #121b26;
-  --mon-raised: #202d3d;
-  --mon-rule: #253243;
-  --mon-blue: #8cbcff;
-  --mon-selected: #20383c;
+  --mon-control: var(--panel);
+  --mon-raised: var(--hover);
+  --mon-rule: var(--border);
+  --mon-blue: var(--selected-ink);
+  --mon-selected: var(--selected-bg);
   display: flex;
   flex: 1 1 0;
   flex-direction: column;
@@ -13,7 +13,7 @@
   overflow: hidden;
   color: var(--text);
   background: var(--surface);
-  color-scheme: dark;
+  color-scheme: inherit;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
@@ -99,7 +99,9 @@
 .mon-panel .button.secondary { color: var(--text); border-color: var(--border); background: var(--panel); }
 .mon-panel .button.secondary:hover:not(:disabled) { border-color: #466079; background: var(--mon-raised); }
 .mon-panel .button.primary { color: var(--accent-ink); background: var(--accent); }
-.mon-panel .button.primary:hover:not(:disabled) { background: #89ecce; }
+.mon-panel .button.primary:hover:not(:disabled) { background: #0769b0; color: #fff; }
+.session-monitor { --accent: #086d61; --accent-ink: #fff; background: var(--surface); color: var(--text); }
+:root[data-theme=dark] .session-monitor { --accent: #72dfbe; --accent-ink: #0c2f25; }
 .mon-panel :focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .mon-panel p { line-height: 1.45; }
 .mon-heading p, .mon-muted, .mon-observation, .mon-trend-legend { color: var(--muted); font-size: 12px; }

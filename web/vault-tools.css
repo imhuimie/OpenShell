@@ -132,7 +132,13 @@
 .vault-note svg { flex: none; align-self: start; }
 .vault-workspace.vault-tools .vault-feedback, .terminal-snippets .vault-feedback { margin: 0 0 10px; color: #176748; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
 .vault-workspace.vault-tools .vault-feedback:empty, .terminal-snippets .vault-feedback:empty { margin: 0; }
-.vault-workspace.vault-tools .vault-error { color: #a12339; }
+.vault-workspace.vault-tools .vault-error { color: var(--negative); }
+:root[data-theme=dark] .vault-workspace.vault-tools :is(.workspace-toolbar .vault-primary,.tool-button:not(.vault-primary):hover:not(:disabled),.icon-button:hover:not(:disabled)) { background: var(--hover); }
+:root[data-theme=dark] .vault-workspace.vault-tools :is(.item-card:hover,.item-card[aria-pressed=true],.vault-code-bar button[aria-pressed=true]) { background: var(--selected-bg); color: var(--selected-ink); }
+:root[data-theme=dark] .vault-breadcrumb button { color: var(--selected-ink); }
+:root[data-theme=dark] .vault-workspace.vault-tools :is(.vault-danger,.vault-error) { color: var(--negative); }
+:root[data-theme=dark] .vault-workspace.vault-tools :is(.vault-confirm,.vault-danger:hover:not(:disabled)) { background: #422534; border-color: #754251; }
+:root[data-theme=dark] .vault-workspace.vault-tools .vault-feedback:not(.vault-error) { color: var(--positive); }
 
 .vault-workspace.vault-tools .vault-drawer {
   position: relative;

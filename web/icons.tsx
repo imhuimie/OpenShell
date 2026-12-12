@@ -1,6 +1,10 @@
 import type { ReactNode } from 'react';
 
 const shapes = {
+  settings: <><path d="m10 3 .6-1h2.8l.6 2 2.3 1.3 2.2-.5 1.9 2.8-1.5 1.8.3 2.6 1.8 1.6-1.1 3.1-2.5.2-1.8 1.8-.4 2.4-3.2.7-1.4-1.9-2.6-.7-2.1.9-2.2-2.5 1-2.3-.7-2.5L2 11.6l.6-3.3L5 7.8l1.5-2.1-.1-2.1L9 2.5Z" /><circle cx="11.6" cy="11.8" r="3.3" /></>,
+  star: <path d="m12 3 2.8 5.7 6.3.9-4.55 4.45 1.08 6.28L12 17.36l-5.63 2.97 1.08-6.28L2.9 9.6l6.3-.9Z" />,
+  database: <><ellipse cx="12" cy="5.5" rx="8" ry="3" /><path d="M4 5.5v13c0 4 16 4 16 0v-13M4 12c0 4 16 4 16 0" /></>,
+  cloud: <path d="M6 18a4.5 4.5 0 0 1-.6-9A6.4 6.4 0 0 1 18 10a4 4 0 1 1 0 8Z" />,
   menu: <path d="M4 6h16M4 12h16M4 18h16" />,
   vault: <><rect x="3" y="4" width="18" height="16" rx="4" /><circle cx="11" cy="12" r="3.5" /><path d="M16 16h2m-2-8h2" /></>,
   server: <><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /><path d="M7 7.5h.01m3 0h.01m4 0h3M7 16.5h.01m3 0h.01m4 0h3" /></>,

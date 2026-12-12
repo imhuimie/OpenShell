@@ -6,11 +6,14 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AuthMethods, CredentialFields, credentialLoader, type AuthMethod } from './credentials';
 import { AddressFields, HostLibrary, addressFrom, addressLabel, errorMessage, type HostProfile, type LibraryView } from './hosts';
 import { DismissibleDrawer } from './drawer';
+import { useHostPreferences } from './host-preferences';
 import { CommandPalette } from './command-palette';
 import { AppearanceDialog, loadAppearance, terminalOptions, type Appearance } from './terminal-appearance';
 import { Icon } from './icons';
 import { SessionLogs } from './session-logs';
 import { SessionTab } from './session-tab';
+import { SplitDivider } from './split-divider';
+import { SettingsDialog, useDisplay } from './settings';
 import { SftpWorkspace, type SftpWorkspaceHandle } from './sftp';
 import { useSnippets, SnippetsView, TerminalSnippets, type Snippet } from './vault-tools';
 import type { Address, SshWorkspace, Connection, ConnectionStage, SavedConnection, Status } from './session';
@@ -69,6 +72,8 @@ function App() {
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string[]>([]);
+  const [pair, setPair] = useState<{ first: string; second: string; axis: 'row' | 'column' } | null>(null);
+  const split = pair && (selected === pair.first || selected === pair.second) ? pair : null;
   const panes = useRef(new Map<string, Pick<SshWorkspace, 'close'>>());
   const draft = tabs.find((tab) => tab.draft);
   const showLibrary = selected === null || tabs.some((tab) => tab.id === selected && tab.draft);
@@ -84,6 +89,7 @@ function App() {
     ...tab, title: tab.alias ?? tab.title,
     target: tab.host ? `${tab.host.username}@${addressLabel(tab.host)}` : `${tab.initial?.username}@${tab.title}`,
   }));
+  const currentSession = visibleTabs.find((tab) => tab.id === selected && tab.status === 'ready' && !removing.includes(tab.id));
   const workspaceTabs = ['hosts', 'sftp', ...visibleTabs.map((tab) => tab.id)];
   const draftTrigger = useRef<HTMLElement | null>(null);
   const preparedConnections = useRef(new Map<string, SavedConnection>());
@@ -145,15 +151,20 @@ function App() {
       : tab?.returnTo === null ? null
       : remaining.find((item) => item.id === tab?.returnTo)?.id ?? remaining.find((item) => !item.draft)?.id;
     setTabs((current) => current.filter((item) => item.id !== id));
-    setSelected((current) => current === id ? fallback ?? null : current);
-    if (selected === id) window.requestAnimationFrame(() => {
+    const partner = pair?.first === id ? pair.second : pair?.second === id ? pair.first : null;
+    setSelected((current) => current === id ? partner ?? fallback ?? null : current);
+    if (selected === id && !partner) window.requestAnimationFrame(() => {
       const trigger = tab?.draft ? draftTrigger.current : null;
       if (trigger?.isConnected && !trigger.closest('[hidden]')) trigger.focus();
       else if (!fallback || fallback === 'sftp') tabButtons.current.get(fallback ?? 'hosts')?.focus();
     });
   }
 
-  const updateTab = useCallback((id: string, status: Status) => {
+  const preferences = useHostPreferences();
+  const { connected } = preferences;
+  const updateTab = useCallback((id: string, status: Status, hostId?: string) => {
+    if (status.type === 'ready' && hostId) connected(hostId);
+    if (status.type !== 'ready') setPair((current) => current && (current.first === id || current.second === id) ? null : current);
     setTabs((current) => current.map((tab) => {
       if (tab.id !== id) return tab;
       const title = tab.host?.name ?? ('address' in status ? addressLabel(status.address) : tab.title);
@@ -162,7 +173,7 @@ function App() {
       const initial = !tab.host && 'address' in status ? status.address : tab.initial;
       return { ...tab, status: status.type, title, draft, initial };
     }));
-  }, []);
+  }, [connected]);
 
   function moveTab(id: string, to: string) {
     setTabs((current) => {
@@ -205,7 +216,8 @@ function App() {
 
   const [hosts, setHosts] = useState<HostProfile[]>([]);
   const [appearance, setAppearance] = useState(loadAppearance);
-  const [panel, setPanel] = useState<'commands' | 'appearance' | null>(null);
+  const display = useDisplay(!showLibrary && !showSftp);
+  const [panel, setPanel] = useState<'commands' | 'appearance' | 'settings' | null>(null);
   const blocked = !!draft || editingHost;
   const openCommands = useEffectEvent(() => {
     if (!blocked && !panel && !document.querySelector('dialog[open], .side-drawer:not([hidden]):not([hidden] *)')) setPanel('commands');
@@ -239,6 +251,8 @@ function App() {
         </div>)}
         {visibleTabs.map((tab, index) => <SessionTab key={tab.id} id={tab.id} title={tab.title} selected={selected === tab.id}
           target={tab.target}
+          split={currentSession && currentSession.id !== tab.id && tab.status === 'ready' && !removing.includes(tab.id) && !blocked
+            ? (axis) => { setPair({ first: currentSession.id, second: tab.id, axis }); setSelected(tab.id); } : undefined}
           state={labels[tab.status]} tone={tone(tab.status)} buttons={tabButtons.current} closing={removing.includes(tab.id)}
           left={visibleTabs[index - 1]?.id} right={visibleTabs[index + 1]?.id} move={(to) => moveTab(tab.id, to)}
           rename={(alias) => setTabs((current) => current.map((entry) => entry.id === tab.id ? { ...entry, alias: alias || undefined } : entry))}
@@ -250,15 +264,17 @@ function App() {
       <button type="button" className="chrome-button" aria-label="命令面板" disabled={blocked} aria-haspopup="dialog"
         aria-keyshortcuts={mac ? 'Meta+Shift+P' : 'Control+Shift+P'} title={`命令面板（${mac ? '⌘⇧P' : 'Ctrl+Shift+P'}）`} onClick={() => setPanel('commands')}><Icon name="search" /></button>
       <button type="button" className="chrome-button" aria-label="终端外观" disabled={blocked} aria-haspopup="dialog" title="终端外观" onClick={() => setPanel('appearance')}><Icon name="computer" /></button>
+      <button type="button" className="chrome-button" aria-label="应用设置" disabled={blocked} aria-haspopup="dialog" title="应用设置" onClick={() => setPanel('settings')}><Icon name="settings" size={18} /></button>
       <WindowControls />
     </header>
     {panel === 'commands' && <CommandPalette hosts={hosts} tabs={visibleTabs.filter((tab) => !removing.includes(tab.id)).map((tab) => ({ id: tab.id, title: tab.title, state: labels[tab.status] }))}
       navigate={(next) => { navigate(next); tabButtons.current.get(next === 'sftp' ? 'sftp' : 'hosts')?.focus(); }} select={setSelected}
-      connect={desktop && tabs.length < MAX_TABS ? openTab : undefined} appearance={() => setPanel('appearance')} close={() => setPanel(null)} />}
+      connect={desktop && tabs.length < MAX_TABS ? openTab : undefined} settings={() => setPanel('settings')} appearance={() => setPanel('appearance')} close={() => setPanel(null)} />}
+    {panel === 'settings' && <SettingsDialog display={display} preferences={preferences} mac={mac} appearance={() => setPanel('appearance')} close={() => setPanel(null)} />}
     {panel === 'appearance' && <AppearanceDialog value={appearance} apply={setAppearance} close={() => setPanel(null)} />}
-    <section className="session-area" aria-label="会话工作区">
+    <section className="session-area" aria-label="会话工作区" data-split={split?.axis}>
       <div className="library-workspace" role="tabpanel" id="panel-library" aria-labelledby="tab-hosts" hidden={!showLibrary}>
-        <HostLibrary hosts={hosts} setHosts={setHosts} onEditorChange={setEditingHost} desktop={desktop} view={view} navigate={navigate} snippets={<SnippetsView {...snippetStore} />} logs={<SessionLogs desktop={desktop} />}
+        <HostLibrary hosts={hosts} setHosts={setHosts} preferences={preferences} onEditorChange={setEditingHost} desktop={desktop} view={view} navigate={navigate} snippets={<SnippetsView {...snippetStore} />} logs={<SessionLogs desktop={desktop} />}
           openManual={(initial) => openTab(undefined, initial)} openHost={(host, intent) => openTab(host, undefined, intent)} openFiles={openFiles} selectedHostId={draft?.host?.id} connecting={!!draft}
           openHostIds={new Set(tabs.flatMap((tab) => tab.host ? [tab.host.id] : []))} atCapacity={tabs.length >= MAX_TABS} />
         <div ref={setDraftMount} className="draft-slot" />
@@ -267,16 +283,20 @@ function App() {
         navigate('hosts');
         tabButtons.current.get('hosts')?.focus();
       }} />
+      {pair && <SplitDivider axis={pair.axis} visible={!!split} />}
       {tabs.map((tab) => <SessionPane key={tab.id} appearance={appearance} tab={tab} active={selected === tab.id} panes={panes.current} updateTab={updateTab}
+        tabNumber={workspaceTabs.indexOf(tab.id) - 1} position={split?.first === tab.id ? 'first' : split?.second === tab.id ? 'second' : undefined}
+        activate={() => setSelected(tab.id)} exitSplit={() => { setPair(null); setSelected(tab.id); }}
         draftMount={draftMount} takePreparedConnection={takePreparedConnection} snippets={snippetStore.snippets} onManageSnippets={() => navigate('snippets')}
         openFiles={openFiles} filesAvailable={!draft && !editingHost} closeTab={() => { void removeTab(tab.id); }} removing={removing.includes(tab.id)} />)}
     </section>
   </main>;
 }
 
-function SessionPane({ appearance, tab, active, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable }: {
+function SessionPane({ appearance, tab, tabNumber, active, position, activate, exitSplit, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable }: {
   appearance: Appearance;
-  tab: Tab; active: boolean; panes: Map<string, Pick<SshWorkspace, 'close'>>; updateTab: (id: string, status: Status) => void;
+  tabNumber: number; position?: 'first' | 'second'; activate: () => void; exitSplit: () => void;
+  tab: Tab; active: boolean; panes: Map<string, Pick<SshWorkspace, 'close'>>; updateTab: (id: string, status: Status, hostId?: string) => void;
   takePreparedConnection: (id: string) => SavedConnection | undefined;
   draftMount: HTMLElement | null; snippets: Snippet[]; onManageSnippets: () => void; closeTab: () => void; removing: boolean;
   openFiles: (host: HostProfile) => void; filesAvailable: boolean;
@@ -351,8 +371,8 @@ function SessionPane({ appearance, tab, active, panes, updateTab, closeTab, remo
     if (next.type !== 'preparing' && next.type !== 'connecting' && next.type !== 'unknownHost') connection.current = null;
     if (next.type === 'ready' || next.type === 'hostKeyChanged' || next.type === 'cancelled') setSecretVersion((value) => value + 1);
     setStatus(next);
-    updateTab(id, next);
-  }, [id, updateTab]);
+    updateTab(id, next, host?.id);
+  }, [id, updateTab, host?.id]);
 
   const closeSession = useCallback(async () => {
     if (workspace.current) return workspace.current.close();
@@ -421,10 +441,10 @@ function SessionPane({ appearance, tab, active, panes, updateTab, closeTab, remo
     (field ?? document.querySelector<HTMLElement>(`button[form="connection-form-${id}"]`))?.focus();
   }, [drawerVisible, checkingFingerprint, busy, draftMount, id]);
   useEffect(() => {
-    if (!active) return;
+    if (!active || (position && terminalHost.current?.closest('.session-pane')?.contains(document.activeElement))) return;
     if (searchInput.current) searchInput.current.focus();
     else if (status.type === 'ready') workspace.current?.focus();
-  }, [active, status.type]);
+  }, [active, status.type, position]);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -495,9 +515,16 @@ function SessionPane({ appearance, tab, active, panes, updateTab, closeTab, remo
   </DismissibleDrawer>;
 
   const showTransition = !hasHistory && (connecting || checkingFingerprint || connectionError || status.type === 'cancelled');
-  const showTools = !tab.draft && toolsOpen && !monitorExpanded && !showTransition;
-  return <section className={`session-pane${tab.draft ? ' session-draft' : ''}`} role={tab.draft ? undefined : 'tabpanel'} aria-labelledby={tab.draft ? undefined : `tab-${id}`} id={`panel-${id}`} hidden={!active}>
-    <div className={`session-grid${monitorSession ? ' monitor-open' : ''}${monitorSession && monitorExpanded ? ' monitor-expanded' : ''}${showTools ? ' terminal-tools-open' : ''}`}>
+  const showTools = !position && !tab.draft && toolsOpen && !monitorExpanded && !showTransition;
+  const showMonitor = monitorSession && !position;
+  return <section className={`session-pane${tab.draft ? ' session-draft' : ''}`} role={tab.draft ? undefined : 'tabpanel'} aria-labelledby={tab.draft ? undefined : `tab-${id}`} id={`panel-${id}`} hidden={!active && !position}
+    data-position={position} onFocusCapture={() => { if (position && !active) activate(); }} onPointerDownCapture={() => { if (position && !active) activate(); }}>
+    {position && <div className="split-heading" data-active={active}>
+      <small>标签 {tabNumber}</small>
+      <strong title={activeAddress && `${activeAddress.username}@${addressLabel(activeAddress)}`}>{tab.alias ?? tab.title}</strong>
+      <button type="button" onClick={exitSplit} title="退出分屏，保留两个连接"><Icon name="maximize" size={13} />退出分屏</button>
+    </div>}
+    <div className={`session-grid${showMonitor ? ' monitor-open' : ''}${showMonitor && monitorExpanded ? ' monitor-expanded' : ''}${showTools ? ' terminal-tools-open' : ''}`}>
       {tab.draft ? draftMount && createPortal(connectionDrawer, draftMount) : connectionDrawer}
       <section className="terminal-panel" aria-label="SSH 终端" aria-hidden={tab.draft ? true : undefined} onKeyDownCapture={(event) => {
         if (event.nativeEvent.isComposing) return;
@@ -540,7 +567,7 @@ function SessionPane({ appearance, tab, active, panes, updateTab, closeTab, remo
               aria-keyshortcuts="Control+Shift+F6" title="打开 SFTP（Ctrl+Shift+F6 聚焦）" onClick={() => openFiles(host)}><Icon name="folder" size={15} />打开 SFTP</button>}
             {!busy && !checkingFingerprint && <button className="terminal-button" type="button" onClick={() => setReconnect(true)}>重新连接</button>}
             {status.type === 'closeFailed' && <button className="terminal-button" type="button" onClick={() => { void closeSession(); }}>重试关闭</button>}
-            {!toolsOpen && <button className="terminal-button" type="button" aria-label="终端侧栏" title="打开终端侧栏" onClick={() => setToolsOpen(true)}><Icon name="panel" /></button>}
+            {!position && !toolsOpen && <button className="terminal-button" type="button" aria-label="终端侧栏" title="打开终端侧栏" onClick={() => setToolsOpen(true)}><Icon name="panel" /></button>}
           </div>
           </>}
         </div>}
@@ -576,7 +603,7 @@ function SessionPane({ appearance, tab, active, panes, updateTab, closeTab, remo
           {status.type === 'ready' && <button className="terminal-button" type="button" onClick={() => { void closeSession(); }}><Icon name="unlink" />断开连接</button>}
         </div>}
       </aside>}
-      {monitorSession && <section className="session-monitor" aria-labelledby={`monitor-title-${id}`}>
+      {monitorSession && !position && <section className="session-monitor" aria-labelledby={`monitor-title-${id}`}>
         <div className="session-monitor-bar">
           <h2 id={`monitor-title-${id}`}>主机监控</h2>
           <div className="dock-actions">

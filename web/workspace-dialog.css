@@ -8,7 +8,7 @@
 #palette-options { max-height: min(48vh, 360px); overflow: auto; padding: 6px; }
 #palette-options [role=option] { display: flex; align-items: center; gap: 10px; padding: 10px; border-radius: 8px; cursor: pointer; }
 #palette-options [role=option]:hover { background: var(--hover); }
-#palette-options [aria-selected=true] { background: #e0efff; color: #10589f; box-shadow: inset 3px 0 #147ec6; }
+#palette-options [aria-selected=true] { background: var(--selected-bg); color: var(--selected-ink); box-shadow: inset 3px 0 var(--focus); }
 #palette-options svg { flex: none; }
 #palette-options :is(span, small) { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 #palette-options small { margin-left: auto; max-width: 48%; color: var(--muted); }
@@ -21,6 +21,6 @@
 .appearance-fields :is(select,input) { width: 100%; min-width: 0; height: 32px; margin: 0; accent-color: var(--focus); }
 .appearance-fields select { border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); padding: 0 6px; font-weight: 400; }
 .appearance-fields small { color: var(--muted); }
-.appearance-fields [role=alert] { color: #ac2539; }
+.appearance-fields [role=alert] { color: var(--negative); }
 .workspace-dialog footer button:first-child { margin-right: auto; }
 .workspace-dialog footer { border-top: 1px solid var(--border); background: var(--surface); color: var(--muted); font-size: 12px; }

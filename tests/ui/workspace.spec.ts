@@ -6,12 +6,12 @@ const files = ['01-completed.txt', '02-check-target.txt', '03-retry.txt'];
 
 type Call = { command: string; args: { id?: string; request?: { hostId: string; confirmedFingerprint: string | null }; name?: string; conflict?: string } };
 
-async function start(page: Page, scenario: 'trust' | 'switch' | 'queue') {
+async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'library') {
   const errors: Error[] = [];
   page.on('pageerror', (error) => errors.push(error));
   await page.addInitScript(({ host, fingerprint, files, scenario }) => {
     type Channel = { id: number };
-    type Args = { id: string; name: string; conflict: string; path: string; request: { confirmedFingerprint: string | null }; onEvent: Channel };
+    type Args = { id: string; name: string; conflict: string; path: string; request: { hostId?: string; confirmedFingerprint: string | null }; onEvent: Channel };
     const calls: Call[] = [];
     const callbacks = new Map<number, (data: unknown) => void>();
     let nextCallback = 0;
@@ -27,10 +27,23 @@ async function start(page: Page, scenario: 'trust' | 'switch' | 'queue') {
       async invoke(command: string, args: Args) {
         calls.push({ command, args });
         switch (command) {
-          case 'hosts_list': return [host];
+          case 'hosts_list': return scenario === 'library' ? [
+            { ...host, group: '生产环境', tags: ['服务'] },
+            { ...host, name: '数据仓库', host: 'db.example.test', id: 'database', group: '生产环境', tags: ['数据'] },
+            { ...host, name: '测试节点', host: 'test.example.test', id: 'test', group: '开发环境', tags: ['服务'] },
+          ] : [host];
+          case 'keys_list': case 'known_hosts_list': return [];
+          case 'monitor_collect': throw '测试环境未提供采样数据';
+          case 'monitor_cancel': return;
+          case 'hosts_delete': return { cleanupPending: false };
+          case 'hosts_save': return { profile: { ...args.request, id: 'created', hasStoredCredential: false }, cleanupPending: false };
           case 'ssh_connect':
           case 'ssh_connect_saved': {
             const emit = callbacks.get(args.onEvent.id)!;
+            if (scenario === 'library' && args.request.hostId === 'test') {
+              emit({ index: 0, message: { type: 'error', message: '测试连接被拒绝' } });
+              return;
+            }
             emit({ index: 0, message: { type: 'ready' } });
             const bytes = Array.from(new TextEncoder().encode('首行 [日志]\r\n普通输出\r\n末行 [日志]\r\n'));
             emit({ index: 1, message: { type: 'output', sequence: 1, bytes } });
@@ -74,6 +87,351 @@ async function chooseLocal(page: Page, side: '左' | '右') {
   await page.getByRole('button', { name: '选择本地文件夹' }).click();
   await expect(page.getByRole('grid').filter({ hasText: files[0] })).toBeVisible();
 }
+
+test('主应用脚本尚未加载时启动页已使用本机深色偏好', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.addInitScript(() => localStorage.setItem('openshell.interface', JSON.stringify({ theme: 'dark', compact: true })));
+  await page.route('**/assets/*.js', (route) => route.abort());
+  await page.goto('/');
+  await expect(page.locator('.startup')).toHaveCSS('background-color', 'rgb(16, 22, 34)');
+  await expect(page.locator('.startup-nav')).toHaveCSS('background-color', 'rgb(22, 30, 45)');
+});
+
+test('偏好损坏或不可写时应用仍可使用并提示当前窗口生效', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' });
+  const errors = await start(page, 'switch');
+  await page.evaluate(() => localStorage.setItem('openshell.interface', '{'));
+  await page.reload();
+  await page.getByRole('button', { name: '应用设置', exact: true }).click();
+  await expect(page.getByRole('button', { name: /混合/ })).toHaveAttribute('aria-pressed', 'true');
+  await page.evaluate(() => { Storage.prototype.setItem = () => { throw new DOMException('full', 'QuotaExceededError'); }; });
+  await page.getByRole('button', { name: '深色', exact: true }).click();
+  await expect(page.locator('html')).toHaveCSS('color-scheme', 'dark');
+  await expect(page.getByRole('alert')).toContainText('当前窗口有效');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('button', { name: '新建主机' })).toBeEnabled();
+  expect(errors).toEqual([]);
+});
+
+test('混合主题默认主机浅色、终端深色，保留明确选择且切换不重连', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'dark' });
+  const errors = await start(page, 'switch');
+  const root = page.locator('html');
+  const settings = page.getByRole('button', { name: '应用设置', exact: true });
+  await expect(root).toHaveAttribute('data-mode', 'mixed');
+  await expect(root).toHaveCSS('color-scheme', 'light');
+  await settings.click();
+  await expect(page.getByRole('button', { name: /混合/ })).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('Escape');
+  await page.emulateMedia({ colorScheme: 'light' });
+  await (await selectHost(page)).getByRole('button', { name: '连接终端' }).click();
+  const tab = page.getByRole('tab', { name: `${host.name}，已连接` });
+  await expect(tab).toBeVisible();
+  await expect(root).toHaveCSS('color-scheme', 'dark');
+  await expect(page.locator('.terminal-body')).toHaveCSS('background-color', 'rgb(21, 24, 39)');
+  await page.getByRole('tab', { name: 'SFTP' }).click();
+  await expect(root).toHaveCSS('color-scheme', 'light');
+  await tab.click();
+  await expect(root).toHaveCSS('color-scheme', 'dark');
+  await page.getByRole('tab', { name: '工作区' }).click();
+  await expect(root).toHaveCSS('color-scheme', 'light');
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(1);
+  expect(await calls(page, 'ssh_close')).toHaveLength(0);
+  await settings.click();
+  await page.getByRole('button', { name: '跟随系统' }).click();
+  await page.reload();
+  await expect(root).toHaveAttribute('data-mode', 'system');
+  await settings.click();
+  await page.getByRole('button', { name: /混合/ }).click();
+  await page.reload();
+  await expect(root).toHaveAttribute('data-mode', 'mixed');
+  expect(errors).toEqual([]);
+});
+
+test('应用设置跟随系统、固定主题与紧凑布局在刷新后生效', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' });
+  const errors = await start(page, 'library');
+  const root = page.locator('html');
+  const settings = page.getByRole('button', { name: '应用设置', exact: true });
+  const dialog = page.getByRole('dialog', { name: '应用设置' });
+  await expect(root).toHaveCSS('color-scheme', 'light');
+  await settings.click();
+  await dialog.getByRole('button', { name: '跟随系统' }).click();
+  await page.keyboard.press('Escape');
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(root).toHaveCSS('color-scheme', 'dark');
+  const card = page.getByRole('button', { name: '主机 数据仓库' });
+  await expect(card).toBeVisible();
+  const height = (await card.boundingBox())!.height;
+  await settings.click();
+  await expect(dialog).toBeInViewport({ ratio: 1 });
+  await dialog.getByRole('button', { name: '深色' }).click();
+  await dialog.getByRole('switch', { name: '紧凑布局' }).check();
+  await page.emulateMedia({ colorScheme: 'light' });
+  await expect(root).toHaveCSS('color-scheme', 'dark');
+  await expect(dialog.getByRole('button', { name: /终端外观/ })).toBeInViewport({ ratio: 1 });
+  await dialog.getByRole('button', { name: '快捷键' }).click();
+  await expect(dialog.getByText('Ctrl + Shift + P')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(settings).toBeFocused();
+  await page.reload();
+  await expect(root).toHaveCSS('color-scheme', 'dark');
+  await expect(root).toHaveAttribute('data-density', 'compact');
+  await expect(card).toBeVisible();
+  expect((await card.boundingBox())!.height).toBeLessThan(height);
+  await expect(page.locator('.host-card').first()).toHaveCSS('background-color', 'rgb(31, 41, 58)');
+  await page.getByRole('tab', { name: 'SFTP' }).click();
+  await chooseLocal(page, '左');
+  await expect(page.locator('.sftp-pane').first()).toHaveCSS('background-color', 'rgb(16, 22, 34)');
+  await page.keyboard.press('Control+Shift+p');
+  const query = page.getByRole('combobox', { name: '搜索命令、标签和主机' });
+  await query.fill('深色');
+  await query.press('Enter');
+  await dialog.getByRole('button', { name: '浅色' }).click();
+  await expect(root).toHaveCSS('color-scheme', 'light');
+  await dialog.getByRole('button', { name: '跟随系统' }).click();
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(root).toHaveCSS('color-scheme', 'dark');
+  await dialog.getByRole('button', { name: /终端外观/ }).click();
+  await expect(page.getByRole('dialog', { name: '终端外观' })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('暂停记录保留已有条目，清空后不记录新连接，恢复后重新记录', async ({ page }) => {
+  const errors = await start(page, 'library');
+  const settings = page.getByRole('button', { name: '应用设置', exact: true });
+  const dialog = page.getByRole('dialog', { name: '应用设置' });
+  const privacy = dialog.getByRole('button', { name: '隐私' });
+  const remember = dialog.getByRole('switch', { name: '记录最近连接' });
+  const saved = () => page.evaluate(() => JSON.parse(localStorage.getItem('openshell.hosts.preferences')!).recent);
+  const connect = async (name: string) => {
+    await page.getByRole('button', { name: `主机 ${name}`, exact: true }).dblclick();
+    await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName(`${name}，已连接`);
+  };
+  await connect(host.name);
+  await settings.click();
+  await privacy.click();
+  await remember.uncheck();
+  await expect(dialog.getByText(/最近连接 · 1 台/)).toBeVisible();
+  await page.reload();
+  await connect('数据仓库');
+  await settings.click();
+  await privacy.click();
+  await expect(remember).not.toBeChecked();
+  expect(await saved()).toEqual([host.id]);
+  await dialog.getByRole('button', { name: '清空最近记录' }).click();
+  await expect.poll(saved).toEqual([]);
+  await page.keyboard.press('Escape');
+  await page.getByRole('tab', { name: '工作区' }).click();
+  await connect(host.name);
+  await settings.click();
+  await privacy.click();
+  await expect(dialog.getByRole('button', { name: '清空最近记录' })).toBeDisabled();
+  await remember.check();
+  await page.keyboard.press('Escape');
+  await page.getByRole('tab', { name: '工作区' }).click();
+  await connect('数据仓库');
+  await expect.poll(saved).toEqual(['database']);
+  expect(await calls(page, 'ssh_close')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
+test('切换应用主题保留连接和终端内容，监控跟随应用配色', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  const actions = await selectHost(page);
+  await actions.getByRole('button', { name: '连接终端' }).click();
+  await expect(page.locator('.xterm-rows')).toContainText('普通输出');
+  const terminal = page.locator('.terminal-body');
+  const background = await terminal.evaluate((node) => getComputedStyle(node).backgroundColor);
+  await page.getByRole('button', { name: '主机监控' }).click();
+  const monitor = page.locator('.mon-panel');
+  for (const [name, scheme] of [['深色', 'dark'], ['浅色', 'light']]) {
+    await page.getByRole('button', { name: '应用设置', exact: true }).click();
+    await page.getByRole('button', { name, exact: true }).click();
+    await page.keyboard.press('Escape');
+    await expect(monitor).toHaveCSS('color-scheme', scheme);
+    await expect(terminal).toHaveCSS('background-color', background);
+    await expect(page.locator('.xterm-rows')).toContainText('普通输出');
+  }
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(1);
+  expect(await calls(page, 'ssh_close')).toHaveLength(0);
+  expect(await calls(page, 'ssh_input')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
+test('主机收藏置顶与图标在刷新后保留，筛选和删除不影响其他主机', async ({ page }) => {
+  const errors = await start(page, 'library');
+  const cards = page.getByRole('button', { name: /^主机 / });
+  const star = page.getByRole('button', { name: '收藏 数据仓库' });
+  await expect(cards).toHaveCount(3);
+  await star.click();
+  await expect(cards.first()).toHaveAccessibleName('主机 数据仓库');
+  await page.getByRole('button', { name: '数据仓库 的操作' }).click();
+  await page.getByRole('menuitem', { name: '主机图标' }).click();
+  const drawer = page.getByRole('complementary', { name: '主机图标' });
+  await drawer.getByRole('button', { name: '数据库' }).click();
+  await drawer.getByRole('button', { name: '松绿' }).click();
+  await expect(drawer.getByText(/仅更改本机主机库/)).toBeInViewport({ ratio: 1 });
+  await drawer.getByRole('button', { name: '应用' }).click();
+  await page.reload();
+  await expect(star).toHaveAttribute('aria-pressed', 'true');
+  await expect(cards.first().getByTitle('数据库')).toHaveAttribute('data-color', '4');
+  await expect(page.getByRole('button', { name: '列表视图' })).toBeInViewport({ ratio: 1 });
+  await page.getByRole('button', { name: '列表视图' }).click();
+  await page.getByRole('button', { name: '收藏', exact: true }).click();
+  await expect(cards).toHaveCount(1);
+  const tags = page.getByLabel('按主机标签筛选');
+  await tags.selectOption('服务');
+  await expect(cards).toHaveCount(0);
+  await tags.selectOption('数据');
+  await expect(cards).toHaveCount(1);
+  await tags.selectOption('');
+  await expect(star).toBeInViewport({ ratio: 1 });
+  await cards.first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '删除主机' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: '删除主机' }).click();
+  await expect(page.getByText('还没有收藏主机')).toBeVisible();
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('openshell.hosts.preferences'))).not.toContain('database');
+  await page.getByRole('button', { name: '全部', exact: true }).click();
+  await expect(cards).toHaveCount(2);
+  expect(await calls(page, 'hosts_save')).toHaveLength(0);
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
+test('主机偏好损坏或无法写入时主机仍可连接并明确提示', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await page.evaluate(() => localStorage.setItem('openshell.hosts.preferences', '{'));
+  await page.reload();
+  const star = page.getByRole('button', { name: '收藏 数据仓库' });
+  await expect(star).toHaveAttribute('aria-pressed', 'false');
+  await page.evaluate(() => { Storage.prototype.setItem = () => { throw new DOMException('full', 'QuotaExceededError'); }; });
+  await star.click();
+  await expect(page.getByRole('alert')).toContainText('仅在当前窗口有效');
+  await expect(star).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: '主机 数据仓库' }).dblclick();
+  await expect(page.getByRole('tab', { name: '数据仓库，已连接' })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('最近连接只记录已就绪的主机并去重，清空不改收藏和连接', async ({ page }) => {
+  const errors = await start(page, 'library');
+  const cards = page.getByRole('button', { name: /^主机 / });
+  await page.getByRole('button', { name: '收藏 数据仓库' }).click();
+  for (const name of [host.name, '数据仓库', host.name, '测试节点']) {
+    await page.getByRole('button', { name: `主机 ${name}`, exact: true }).dblclick();
+    await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName(`${name}，${name === '测试节点' ? '连接出错' : '已连接'}`);
+    await page.getByRole('tab', { name: '工作区' }).click();
+  }
+  await page.reload();
+  await page.getByRole('button', { name: '最近连接', exact: true }).click();
+  await expect(cards).toHaveCount(2);
+  await expect(cards.first()).toHaveAccessibleName(`主机 ${host.name}`);
+  await expect(cards.last()).toHaveAccessibleName('主机 数据仓库');
+  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('openshell.hosts.preferences')!));
+  expect(stored).toEqual({ favorites: ['database'], recent: [host.id, 'database'], badges: {}, rememberRecent: true });
+  await page.getByRole('button', { name: '清空最近记录' }).click();
+  await expect(page.getByText('暂无最近连接')).toBeVisible();
+  await page.reload();
+  await page.getByRole('button', { name: '最近连接', exact: true }).click();
+  await expect(page.getByText('暂无最近连接')).toBeVisible();
+  await page.getByRole('button', { name: '收藏', exact: true }).click();
+  await expect(cards).toHaveCount(1);
+  expect(await calls(page, 'hosts_delete')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
+for (const custom of [false, true]) test(`新建主机${custom ? '保留自定义名称' : '自动使用主机地址'}并保存连接`, async ({ page }) => {
+  const errors = await start(page, 'switch');
+  await page.getByRole('button', { name: '新建主机' }).click();
+  const drawer = page.getByRole('complementary', { name: '新建主机' });
+  const address = drawer.getByPlaceholder('主机名或 IP');
+  const name = drawer.getByRole('textbox', { name: '名称', exact: true });
+  await address.fill('192.0.2.8');
+  await expect(name).toHaveValue('192.0.2.8');
+  await address.fill('server.example.test');
+  await expect(name).toHaveValue('server.example.test');
+  await name.fill('开发机');
+  await address.fill('2001:db8::5');
+  await expect(name).toHaveValue('开发机');
+  if (!custom) {
+    await name.fill('');
+    await address.fill(' 192.0.2.9 ');
+    await expect(name).toHaveValue('192.0.2.9');
+  }
+  await drawer.getByPlaceholder('SSH 用户名').fill('tester');
+  await drawer.getByPlaceholder('输入 SSH 密码').fill('fixture-only');
+  await drawer.getByRole('button', { name: '连接', exact: true }).click();
+  const expected = custom ? '开发机' : '192.0.2.9';
+  await expect(page.getByRole('tab', { name: `${expected}，已连接` })).toBeVisible();
+  expect((await calls(page, 'hosts_save'))[0].args.request).toMatchObject({ name: expected, host: custom ? '2001:db8::5' : '192.0.2.9', credential: { type: 'clear' } });
+  expect(errors).toEqual([]);
+});
+
+test('两个已连接终端分屏时输入、缩放和关闭相互隔离', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  const actions = await selectHost(page);
+  await actions.getByRole('button', { name: '连接终端' }).click();
+  const tabs = page.getByRole('tab', { name: `${host.name}，已连接` });
+  await tabs.first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '复制会话' }).click();
+  await expect(tabs).toHaveCount(2);
+  const sessions = await calls(page, 'ssh_connect_saved');
+  const first = page.locator('.session-pane[data-position=first]');
+  const second = page.locator('.session-pane[data-position=second]');
+  const divider = page.getByRole('separator', { name: '调整分屏比例' });
+  await tabs.first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '与当前终端左右分屏' }).click();
+  await expect(page.getByRole('textbox', { name: 'SSH 终端输入' })).toHaveCount(2);
+  await expect(divider).toHaveAttribute('aria-orientation', 'vertical');
+  await expect(second.getByRole('textbox', { name: 'SSH 终端输入' })).toBeFocused();
+  await page.keyboard.press('a');
+  await first.locator('.xterm-screen').click();
+  await expect(tabs.last()).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('b');
+  await expect.poll(async () => (await calls(page, 'ssh_input')).length).toBe(2);
+  expect((await calls(page, 'ssh_input')).map(({ args }) => args)).toMatchObject([
+    { id: sessions[0].args.id, bytes: [97] }, { id: sessions[1].args.id, bytes: [98] },
+  ]);
+  const before = await first.boundingBox();
+  await divider.press('ArrowRight');
+  await expect.poll(async () => (await first.boundingBox())?.width).toBeGreaterThan(before!.width);
+  const box = await divider.boundingBox();
+  await page.mouse.move(box!.x + 4, box!.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(box!.x - 100, box!.y + 20, { steps: 6 });
+  await page.mouse.up();
+  await expect.poll(async () => (await first.boundingBox())?.width).toBeLessThan(before!.width);
+  await divider.dblclick();
+  await expect(divider).toHaveAttribute('aria-valuenow', '50');
+  await expect.poll(async () => new Set((await calls(page, 'ssh_resize')).map(({ args }) => args.id)).size).toBe(2);
+  await expect(first.getByText('标签 2', { exact: true })).toBeVisible();
+  await expect(second.getByText('标签 1', { exact: true })).toBeVisible();
+  await first.getByRole('button', { name: '退出分屏' }).click();
+  await expect(divider).toHaveCount(0);
+  await expect(tabs.last()).toHaveAttribute('aria-selected', 'true');
+  await tabs.first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '与当前终端上下分屏' }).click();
+  await expect(divider).toHaveAttribute('aria-orientation', 'horizontal');
+  expect((await first.boundingBox())!.y).toBeLessThan((await second.boundingBox())!.y);
+  await divider.press('ArrowDown');
+  await expect(divider).toHaveAttribute('aria-valuenow', '55');
+  await page.getByRole('tab', { name: '工作区' }).click();
+  await expect(divider).toHaveCount(0);
+  await tabs.first().click();
+  await expect(divider).toBeVisible();
+  await expect(divider).toHaveAttribute('aria-valuenow', '55');
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(2);
+  expect(await calls(page, 'ssh_close')).toHaveLength(0);
+  await tabs.first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '关闭标签' }).click();
+  await expect(tabs).toHaveCount(1);
+  await expect(divider).toHaveCount(0);
+  await expect(tabs).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('textbox', { name: 'SSH 终端输入' })).toBeFocused();
+  expect((await calls(page, 'ssh_close')).map(({ args }) => args.id)).toEqual([sessions[0].args.id]);
+  expect(errors).toEqual([]);
+});
 
 test('重命名、复制和移动标签保留会话身份及查找状态', async ({ page }) => {
   const errors = await start(page, 'switch');
