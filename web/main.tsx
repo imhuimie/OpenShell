@@ -221,17 +221,19 @@ function App() {
       }} />
       {tabs.map((tab) => <SessionPane key={tab.id} tab={tab} active={selected === tab.id} panes={panes.current} updateTab={updateTab}
         draftMount={draftMount} takePreparedConnection={takePreparedConnection} snippets={snippetStore.snippets} onManageSnippets={() => navigate('snippets')}
-        closeTab={() => { void removeTab(tab.id); }} removing={removing.includes(tab.id)} />)}
+        openFiles={openFiles} filesAvailable={!draft && !editingHost} closeTab={() => { void removeTab(tab.id); }} removing={removing.includes(tab.id)} />)}
     </section>
   </main>;
 }
 
-function SessionPane({ tab, active, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets }: {
+function SessionPane({ tab, active, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable }: {
   tab: Tab; active: boolean; panes: Map<string, Pick<SshWorkspace, 'close'>>; updateTab: (id: string, status: Status) => void;
   takePreparedConnection: (id: string) => SavedConnection | undefined;
   draftMount: HTMLElement | null; snippets: Snippet[]; onManageSnippets: () => void; closeTab: () => void; removing: boolean;
+  openFiles: (host: HostProfile) => void; filesAvailable: boolean;
 }) {
   const { id, host } = tab;
+  const sftpButton = useRef<HTMLButtonElement>(null);
   const [status, setStatus] = useState<Status>(() => tab.status === 'preparing' && host ? { type: 'preparing', address: host } : { type: 'idle' });
   const [stages, setStages] = useState<ConnectionStage[]>([]);
   const [overflow, setOverflow] = useState(false);
@@ -413,10 +415,17 @@ function SessionPane({ tab, active, panes, updateTab, closeTab, removing, draftM
   return <section className={`session-pane${tab.draft ? ' session-draft' : ''}`} role={tab.draft ? undefined : 'tabpanel'} aria-labelledby={tab.draft ? undefined : `tab-${id}`} id={`panel-${id}`} hidden={!active}>
     <div className={`session-grid${monitorSession ? ' monitor-open' : ''}${monitorSession && monitorExpanded ? ' monitor-expanded' : ''}${showTools ? ' terminal-tools-open' : ''}`}>
       {tab.draft ? draftMount && createPortal(connectionDrawer, draftMount) : connectionDrawer}
-      <section className="terminal-panel" aria-label="SSH 终端" aria-hidden={tab.draft ? true : undefined}>
-        {!tab.draft && !showTransition && (status.type !== 'ready' || !toolsOpen) && <div className="terminal-toolbar">
+      <section className="terminal-panel" aria-label="SSH 终端" aria-hidden={tab.draft ? true : undefined} onKeyDownCapture={(event) => {
+        if (event.key !== 'F6' || !event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey || !sftpButton.current || sftpButton.current.disabled) return;
+        event.preventDefault();
+        event.stopPropagation();
+        sftpButton.current.focus();
+      }}>
+        {!tab.draft && !showTransition && (status.type !== 'ready' || !toolsOpen || host) && <div className="terminal-toolbar">
           <span className={`status ${tone(status.type)}`} role="status"><span className="status-dot" />{labels[status.type]}</span>
           <div className="terminal-actions">
+            {host && status.type === 'ready' && <button ref={sftpButton} className="terminal-button" type="button" disabled={!filesAvailable}
+              aria-keyshortcuts="Control+Shift+F6" title="打开 SFTP（Ctrl+Shift+F6 聚焦）" onClick={() => openFiles(host)}><Icon name="folder" size={15} />打开 SFTP</button>}
             {!busy && !checkingFingerprint && <button className="terminal-button" type="button" onClick={() => setReconnect(true)}>重新连接</button>}
             {status.type === 'closeFailed' && <button className="terminal-button" type="button" onClick={() => { void closeSession(); }}>重试关闭</button>}
             {!toolsOpen && <button className="terminal-button" type="button" aria-label="终端侧栏" title="打开终端侧栏" onClick={() => setToolsOpen(true)}><Icon name="panel" /></button>}

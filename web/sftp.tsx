@@ -168,6 +168,7 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
   const [queue, setQueue] = useState<Job[]>([]);
   const [activity, setActivity] = useState(0);
   const [queueOpen, setQueueOpen] = useState(false);
+  const queueHeading = useRef<HTMLHeadingElement>(null);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editSessions, setEditSessions] = useState<EditSession[]>([]);
   const [drag, setDrag] = useState<CopySource>();
@@ -342,6 +343,7 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
       const transferId = crypto.randomUUID();
       replaceQueue([...liveQueue.current.filter((row) => row.id !== id),
         { id: transferId, batchId: transferId, request, name: job.name, state: 'queued', retrying: true }]);
+      queueHeading.current?.focus();
     }
   }
 
@@ -432,8 +434,13 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
     setQueueOpen(false);
   }
 
-  const pending = queue.filter(waiting).length;
-  const failed = queue.filter((job) => job.state === 'error').length;
+  const conflicts = queue.filter((job) => job.state === 'conflict');
+  const failures = queue.filter((job) => job.state === 'error');
+  const pending = queue.filter((job) => waiting(job) && job.state !== 'conflict').length;
+  const completed = queue.filter((job) => job.state === 'saved').length;
+  const queueSummary = [pending && `${pending} 项待处理`, conflicts.length && `${conflicts.length} 项冲突`,
+    failures.length && `${failures.length} 项失败`, completed && `${completed} 项已完成`].filter(Boolean).join(' · ');
+  const displayedQueue = [...conflicts, ...failures, ...queue.filter((job) => job.state !== 'conflict' && job.state !== 'error')];
   return <section className="vault-workspace sftp-workspace" role="tabpanel" id="panel-sftp" aria-labelledby="tab-sftp" hidden={!active}>
     <h1 className={desktop ? 'sftp-sr-only' : 'section-title'}>SFTP 文件</h1>
 
@@ -482,17 +489,17 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
         })}
       </div>
       <div className="sftp-workspace-tools" aria-label="SFTP 工作区操作">
+        <p className="sftp-queue-summary" data-attention={conflicts.length > 0 || failures.length > 0} role="status" id="sftp-queue-summary">{queueSummary || (queue.length ? '没有待处理的传输' : '暂无传输')}</p>
         {editSessions.length > 0 && <button className="tool-button" type="button" aria-expanded={editorOpen} aria-controls="sftp-edit-sessions"
           onClick={() => { setEditorOpen(!editorOpen); setQueueOpen(false); }}><Icon name="pencil" />编辑文件<span className="sftp-count">{editSessions.length}</span></button>}
-        <button className="tool-button" type="button" aria-expanded={queueOpen} aria-controls="sftp-queue" onClick={() => { setQueueOpen(!queueOpen); setEditorOpen(false); }}>
-          <Icon name="list" />传输队列{pending + failed > 0 && <span className="sftp-count" aria-label={`${pending} 项待处理，${failed} 项失败`}>{pending + failed}</span>}
-        </button>
+        <button className="tool-button" type="button" aria-expanded={queueOpen} aria-controls="sftp-queue" aria-describedby="sftp-queue-summary"
+          onClick={() => { setQueueOpen(!queueOpen); setEditorOpen(false); }}><Icon name="list" />传输队列<Icon name="chevronDown" size={14} /></button>
       </div>
-      <section id="sftp-queue" className="sftp-queue" aria-labelledby="sftp-queue-title" hidden={!queueOpen}>
-        <header><h2 id="sftp-queue-title">传输队列 <small role="status">{pending ? `${pending} 项待处理` : '没有待处理的传输'}</small></h2>
+      <section id="sftp-queue" className="sftp-queue transfer-queue" aria-labelledby="sftp-queue-title" hidden={!queueOpen}>
+        <header><h2 id="sftp-queue-title" ref={queueHeading} tabIndex={-1}>传输详情</h2>
           {queue.some((job) => !waiting(job)) && <button className="tool-button" type="button" onClick={() => replaceQueue(liveQueue.current.filter(waiting))}>清除已结束</button>}
         </header>
-        {queue.length ? <ul>{queue.map((job) => <TransferRow key={job.id} job={job} canRetry={!!retryCopy(job, endpoints)} retry={() => retry(job.id)}
+        {queue.length ? <ul>{displayedQueue.map((job) => <TransferRow key={job.id} job={job} canRetry={!!retryCopy(job, endpoints)} retry={() => retry(job.id)}
           cancel={() => { void cancel(job); }} resolve={(mode) => resolveConflict(job, mode)} />)}</ul>
           : <p className="hint">把文件或文件夹拖到另一栏，也可以从右键菜单选择「复制到另一栏」。</p>}
       </section>
@@ -602,6 +609,7 @@ function TransferRow({ job, canRetry, retry, cancel, resolve }: {
 }) {
   const [replacing, setReplacing] = useState(false);
   const replaceCancel = useRef<HTMLButtonElement>(null);
+  const replaceTrigger = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (replacing) replaceCancel.current?.focus(); }, [replacing]);
   const { request, state, progress } = job;
   const source = from(request);
@@ -611,7 +619,9 @@ function TransferRow({ job, canRetry, retry, cancel, resolve }: {
   const targetLabel = target ? `${sides[target.side]} · ${target.label}` : '本地保存位置';
   const route = `${sourceLabel} → ${targetLabel}`;
   const paths = `${sourceLabel}${source ? ` · ${source.endpoint.path}` : ''} → ${targetLabel}${target ? ` · ${target.endpoint.path}` : ''}`;
-  return <li className="sftp-transfer" data-state={state}>
+  const copyFailed = state === 'error' && request.type === 'copy';
+  const statusLabel = !copyFailed ? jobLabels[state] : canRetry ? '可安全重试' : job.retryable ? '等待恢复原位置' : '不可从队列重试';
+  return <li className="sftp-transfer" data-state={state} data-retryable={copyFailed && !!job.retryable}>
     <Icon name={request.type === 'dropped' ? 'upload' : request.type} />
     <div className="sftp-transfer-info">
       <strong title={name}><bdi>{name}</bdi></strong><small title={paths}>{route}</small>
@@ -623,18 +633,21 @@ function TransferRow({ job, canRetry, retry, cancel, resolve }: {
         {progress && <small>{fileSize(progress.received)}{progress.total !== null && ` / ${fileSize(progress.total)}`}</small>}
       </div>}
       {job.error && <p className="field-error" role="alert">{job.error}</p>}
-      {state === 'error' && request.type === 'copy' && (job.retryable
-        ? <p>{canRetry ? '重试会重新检查名称冲突，不会自动覆盖。' : <>请让两栏回到原位置后重试：<bdi>{paths}</bdi>。原本机文件夹授权若已失效，请重新发起复制。</>}</p>
-        : <p>请检查目标目录和传输结果，再决定是否重新复制。</p>)}
+      {copyFailed && (job.retryable
+        ? <p>{canRetry ? '可以手动重试，系统会重新检查名称冲突，不会自动覆盖。' : <>请让两栏回到原位置后重试：<bdi>{paths}</bdi>。原本机文件夹授权若已失效，请重新发起复制。</>}</p>
+        : <p>如果无法确认写入结果，请先核对目标位置 <bdi>{target?.endpoint.path}</bdi> 的文件，再决定是否重新复制。</p>)}
     </div>
     <div className="sftp-transfer-actions">
-      <span className="sftp-badge" role="status">{jobLabels[state]}</span>
+      <span className="sftp-badge" role="status">{statusLabel}</span>
       {canRetry && <button className="button secondary small" type="button" aria-label={`重试 ${name}`} onClick={retry}>重试</button>}
-      {state === 'conflict' && (replacing ? <><button ref={replaceCancel} className="button secondary small" type="button" onClick={() => setReplacing(false)}>取消</button>
+      {state === 'conflict' && (replacing ? <><button ref={replaceCancel} className="button secondary small" type="button" onClick={() => {
+        setReplacing(false);
+        window.requestAnimationFrame(() => replaceTrigger.current?.focus());
+      }}>取消</button>
         <button className="button destructive small" type="button" onClick={() => resolve('replace')}>确认替换</button></>
         : <><button className="button secondary small" type="button" onClick={() => resolve('skip')}>跳过</button>
           <button className="button primary small" type="button" onClick={() => resolve('keepBoth')}>保留两者</button>
-          {job.canReplace && <button className="button secondary small" type="button" onClick={() => setReplacing(true)}>替换…</button>}</>)}
+          {job.canReplace && <button ref={replaceTrigger} className="button secondary small" type="button" onClick={() => setReplacing(true)}>替换…</button>}</>)}
       {(state === 'queued' || state === 'running' || state === 'cancelling') && <button className="icon-button" type="button" disabled={state === 'cancelling' || (!isCopy(request) && state === 'running' && !progress)}
         title={`取消 ${name}`} aria-label={`取消 ${name}`} onClick={cancel}><Icon name="close" /></button>}
     </div>
@@ -681,6 +694,7 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
   const mounted = useRef(true);
   const connection = useRef<Connection | undefined>(undefined);
   const heading = useRef<HTMLHeadingElement>(null);
+  const switchHeading = useRef<HTMLHeadingElement>(null);
   const fingerprintHeading = useRef<HTMLHeadingElement>(null);
   const connectForm = useRef<HTMLFormElement>(null);
   const pathInput = useRef<HTMLInputElement>(null);
@@ -768,6 +782,10 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
     acceptsDrop: () => active && location?.endpoint.type === 'remote' && status.type === 'ready' && !edit && !editing && !listing && !chooser && !nextHost && !menu,
     acceptsPointerDrop: () => active && canCopy && !browseBusy && !menu,
   }));
+
+  useEffect(() => {
+    if (active && nextHost) switchHeading.current?.focus();
+  }, [active, nextHost]);
 
   useEffect(() => {
     if (active && status.type === 'unknownHost' && !nextHost) fingerprintHeading.current?.focus();
@@ -1252,7 +1270,7 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
         </div>
       </div>}
       {nextHost && <section className="notice warning sftp-pane-notice" aria-labelledby={`${prefix}-switch`}>
-        <h3 id={`${prefix}-switch`}>切换到 <bdi>{nextHost.name}</bdi></h3>
+        <h3 id={`${prefix}-switch`} ref={switchHeading} tabIndex={-1}>切换到 <bdi>{nextHost.name}</bdi></h3>
         <p>{reserved ? '请先完成或取消与此栏相关的传输。' : editing || edit ? '请先完成或取消当前文件操作。' : '切换将关闭此栏的当前位置或连接请求。'}</p>
         <div className="notice-actions">
           <button className="button primary small" type="button" disabled={reserved || listing || editing || !!edit || pickingLocal || status.type === 'closing'} onClick={() => { void disconnect(nextHost); }}>确认切换</button>

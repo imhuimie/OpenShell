@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "test:ui": "npm run build && playwright test",
     "tauri": "tauri"
   },
   "dependencies": {
@@ -16,6 +17,7 @@
     "react-dom": "^19.2.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.0",
     "@tauri-apps/cli": "2.13.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",

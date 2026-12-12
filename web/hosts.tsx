@@ -72,6 +72,7 @@ export function HostLibrary({ desktop, view, navigate, snippets, logs, openHost,
   const [hostMenu, setHostMenu] = useState<HostMenu | null>(null);
   const menuPanel = useRef<HTMLDivElement>(null);
   const editorTrigger = useRef<HTMLElement | null>(null);
+  const detailActions = useRef<HTMLDivElement>(null);
 
   function openHostMenu(id: string, trigger: HTMLElement, x: number, y: number) {
     if (!desktop || loading || connecting || editor) return;
@@ -230,7 +231,7 @@ export function HostLibrary({ desktop, view, navigate, snippets, logs, openHost,
         {!loading && !loadError && !visibleHosts.length && <div className="workspace-empty">
           <span className="item-icon"><Icon name={query ? 'search' : 'server'} size={22} /></span>
           <h2>{query || currentTag ? '没有匹配的主机' : '还没有主机'}</h2>
-          <p>{!desktop ? '请打开 OpenShell 桌面应用连接 SSH。' : currentTag ? '换一个标签或清除标签筛选。' : query ? '换一个关键词，或直接连接输入的 SSH 地址。' : '新建主机后，即可双击连接。'}</p>
+          <p>{!desktop ? '请打开 OpenShell 桌面应用连接 SSH。' : currentTag ? '换一个标签或清除标签筛选。' : query ? '换一个关键词，或直接连接输入的 SSH 地址。' : '新建主机后，选中即可连接终端或打开 SFTP。'}</p>
         </div>}
         <ul className={`item-grid ${list ? 'item-list' : ''}`}>
           {visibleHosts.map((profile) => {
@@ -242,10 +243,11 @@ export function HostLibrary({ desktop, view, navigate, snippets, logs, openHost,
               const trigger = event.currentTarget.querySelector<HTMLButtonElement>('.item-target');
               if (trigger) openHostMenu(profile.id, trigger, event.clientX, event.clientY);
             }}>
-              <button className="item-target" type="button" disabled={!canManage} title="双击连接，右键查看更多操作" aria-label={`主机 ${profile.name}`} aria-pressed={selected}
+              <button className="item-target" type="button" disabled={!canManage} title="选中查看操作，双击连接" aria-label={`主机 ${profile.name}`} aria-pressed={selected}
                 onClick={(event) => {
-                  if (event.detail === 0) connectHost(profile);
-                  else { setHostMenu(null); setSelection(profile.id); }
+                  setHostMenu(null);
+                  setSelection(profile.id);
+                  if (event.detail === 0) window.requestAnimationFrame(() => detailActions.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus());
                 }} onDoubleClick={() => connectHost(profile)} onKeyDown={(event) => {
                   if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
                   event.preventDefault();
@@ -257,6 +259,10 @@ export function HostLibrary({ desktop, view, navigate, snippets, logs, openHost,
                   {!!profile.tags?.length && <span className="host-tags" title={profile.tags.join('、')}>{profile.tags.map((label) => <span key={label}>{label}</span>)}</span>}
                 </span>
               </button>
+              {selected && <div className="host-detail-actions" role="group" aria-label={`${profile.name} 的连接操作`} ref={detailActions}>
+                <button className="button primary small" type="button" disabled={!canConnect} onClick={() => connectHost(profile)}><Icon name="terminal" />连接终端</button>
+                <button className="button secondary small" type="button" disabled={!canManage} onClick={() => openFiles(profile)}><Icon name="folder" />打开 SFTP</button>
+              </div>}
               <div className="card-menu">
                 <button className="icon-button" type="button" title="主机操作" aria-label={`${profile.name} 的操作`} aria-haspopup="menu" aria-expanded={menuOpen}
                   disabled={!canManage} onClick={(event) => {
