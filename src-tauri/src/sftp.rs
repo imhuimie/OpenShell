@@ -1132,21 +1132,27 @@ where
     let temporary = format!(".openshell-copy-{}.part", Uuid::new_v4());
     *may_have_written = true;
     match to {
-        CopyEndpoint::Remote { client, path, .. } => {
-            client
-                .upload_chunks(
-                    path,
-                    name,
-                    &temporary,
-                    size,
-                    cancel.cancelled(),
-                    read,
-                    update,
-                    replace,
-                    std::future::ready(Ok(())),
-                )
-                .await
-        }
+        CopyEndpoint::Remote { client, path, .. } => client
+            .upload_chunks(
+                path,
+                name,
+                &temporary,
+                size,
+                cancel.cancelled(),
+                read,
+                update,
+                replace,
+                std::future::ready(Ok(())),
+            )
+            .await
+            .map_err(|error| {
+                *may_have_written = !error.cleaned_before_publish;
+                if error.cleaned_before_publish {
+                    format!("{} 远程文件未发布，临时文件已清理。", error.message)
+                } else {
+                    error.message
+                }
+            }),
         CopyEndpoint::Local { dir, .. } => {
             let (parent, staging) = (dir.clone(), temporary.clone());
             let file = local_io(move || parent.create_file(&staging)).await?;

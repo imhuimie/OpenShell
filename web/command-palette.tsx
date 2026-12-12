@@ -21,7 +21,8 @@ export function WorkspaceDialog({ title, close, children }: { title: string; clo
 
 type Command = { icon: ComponentProps<typeof Icon>['name']; label: string; detail: string; keywords?: string; run: () => void };
 
-export function CommandPalette({ hosts, tabs, navigate, select, connect, appearance, settings, close }: {
+export function CommandPalette({ hosts, tabs, navigate, select, connect, appearance, settings, templates, close }: {
+  templates: () => void;
   settings: () => void;
   hosts: HostProfile[]; tabs: { id: string; title: string; state: string }[];
   navigate: (view: LibraryView | 'sftp') => void; select: (id: string) => void;
@@ -31,8 +32,9 @@ export function CommandPalette({ hosts, tabs, navigate, select, connect, appeara
   const [index, setIndex] = useState(0);
   const commands: Command[] = [
     { icon: 'vault', label: '主机库', detail: '工作区', run: () => navigate('hosts') },
+    { icon: 'grid', label: '工作区模板', detail: '分屏', keywords: '保存 恢复 布局', run: templates },
     { icon: 'folder', label: 'SFTP 文件管理', detail: '工作区', run: () => navigate('sftp') },
-    { icon: 'settings', label: '应用设置', detail: '偏好', keywords: '主题 混合 深色 浅色 跟随系统 紧凑 布局 密度 快捷键 隐私', run: settings },
+    { icon: 'settings', label: '应用设置', detail: '偏好', keywords: '主题 混合 深色 浅色 跟随系统 紧凑 布局 密度 快捷键 隐私 保活', run: settings },
     { icon: 'computer', label: '终端外观', detail: '设置', keywords: '字体 字号 行距 主题 配色', run: appearance },
     { icon: 'snippet', label: '命令片段', detail: '工作区', run: () => navigate('snippets') },
     { icon: 'clock', label: '会话日志', detail: '工作区', run: () => navigate('logs') },

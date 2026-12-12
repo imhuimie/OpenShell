@@ -346,13 +346,45 @@ pub enum ConnectionStage {
     StartShell,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Keepalive {
+    Off,
+    Short,
+    #[default]
+    Standard,
+    Long,
+}
+
+impl Keepalive {
+    fn interval(self) -> Option<Duration> {
+        match self {
+            Self::Off => None,
+            Self::Short => Some(Duration::from_secs(15)),
+            Self::Standard => Some(Duration::from_secs(30)),
+            Self::Long => Some(Duration::from_secs(60)),
+        }
+    }
+}
+
+#[test]
+fn keepalive_presets_preserve_default_and_disable_explicitly() {
+    assert_eq!(
+        Keepalive::default().interval(),
+        Some(Duration::from_secs(30))
+    );
+    assert_eq!(Keepalive::Off.interval(), None);
+    assert_eq!(Keepalive::Short.interval(), Some(Duration::from_secs(15)));
+    assert_eq!(Keepalive::Long.interval(), Some(Duration::from_secs(60)));
+}
+
 pub async fn open(
     endpoint: Endpoint,
     auth: Auth,
     size: TerminalSize,
     trust: HostTrust,
 ) -> Result<Session, Error> {
-    open_with_progress(endpoint, auth, size, trust, |_| {}).await
+    open_with_progress(endpoint, auth, size, trust, Keepalive::default(), |_| {}).await
 }
 
 pub async fn open_with_progress(
@@ -360,12 +392,13 @@ pub async fn open_with_progress(
     auth: Auth,
     size: TerminalSize,
     trust: HostTrust,
+    keepalive: Keepalive,
     mut progress: impl FnMut(ConnectionStage),
 ) -> Result<Session, Error> {
     validate_size(size)?;
     timeout(
         OPEN_TIMEOUT,
-        open_session(endpoint, auth, size, trust, &mut progress),
+        open_session(endpoint, auth, size, trust, keepalive, &mut progress),
     )
     .await
     .map_err(|_| Error::SetupTimeout)?
@@ -375,6 +408,7 @@ async fn authenticate(
     endpoint: Endpoint,
     auth: Auth,
     trust: HostTrust,
+    keepalive: Keepalive,
     progress: &mut impl FnMut(ConnectionStage),
 ) -> Result<(client::Handle<HostVerifier>, String, SocketGuard), Error> {
     let credentials = match auth {
@@ -424,7 +458,7 @@ async fn authenticate(
         channel_buffer_size: CHANNEL_BUFFER,
         window_size: (PACKET_SIZE * CHANNEL_BUFFER) as u32,
         maximum_packet_size: PACKET_SIZE as u32,
-        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_interval: keepalive.interval(),
         ..client::Config::default()
     });
     progress(ConnectionStage::Handshake);
@@ -473,9 +507,11 @@ async fn open_session(
     auth: Auth,
     size: TerminalSize,
     trust: HostTrust,
+    keepalive: Keepalive,
     progress: &mut impl FnMut(ConnectionStage),
 ) -> Result<Session, Error> {
-    let (client, fingerprint, socket) = authenticate(endpoint, auth, trust, progress).await?;
+    let (client, fingerprint, socket) =
+        authenticate(endpoint, auth, trust, keepalive, progress).await?;
     progress(ConnectionStage::OpenChannel);
     let channel = client
         .channel_open_session()

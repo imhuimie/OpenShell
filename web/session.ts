@@ -1,5 +1,6 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { FitAddon } from '@xterm/addon-fit';
+import { readKeepalive } from './keepalive';
 import { SearchAddon } from '@xterm/addon-search';
 import { terminalOptions, type Appearance } from './terminal-appearance';
 import { Terminal } from '@xterm/xterm';
@@ -132,6 +133,12 @@ export class SshWorkspace {
     return backward ? this.search.findPrevious(term) : this.search.findNext(term);
   }
 
+  clearBuffer() {
+    this.terminal.clearSelection();
+    this.terminal.clear();
+    this.focus();
+  }
+
   setAppearance(appearance: Appearance) {
     this.appearance = appearance;
     this.terminal.options = terminalOptions(appearance);
@@ -232,7 +239,7 @@ export class SshWorkspace {
       const onEvent = new Channel<SessionEvent>((event) => this.receive(session, event));
       session.registration = invoke<void>(connectionArgs.command, {
         id: session.id,
-        request: { ...connectionArgs.request, size, confirmedFingerprint, recordLog: connection.recordLog },
+        request: { ...connectionArgs.request, size, confirmedFingerprint, recordLog: connection.recordLog, keepalive: readKeepalive() },
         onEvent,
       });
       await session.registration;

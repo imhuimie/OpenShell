@@ -8,7 +8,8 @@ const MAX_INTERFACES: usize = 4096;
 pub(super) const OVERVIEW_COMMAND: &str = r#"date +%s &&
 cat /proc/uptime /proc/loadavg &&
 awk '$1 ~ /^(MemTotal|MemAvailable|SwapTotal|SwapFree):$/' /proc/meminfo &&
-awk '$1 ~ /^cpu[0-9]*$/' /proc/stat"#;
+awk '$1 ~ /^cpu[0-9]*$/' /proc/stat &&
+{ df -Pk / 2>/dev/null | awk 'NR == 2 && $NF == "/" && $(NF-4) ~ /^[0-9]+$/ && $(NF-2) ~ /^[0-9]+$/ { print "RootKiB:", $(NF-4), $(NF-2) }'; }"#;
 
 pub(super) const INTERFACES_COMMAND: &str = r#"date +%s && cat /proc/uptime /proc/net/dev"#;
 
@@ -78,6 +79,24 @@ pub struct Overview {
     pub cpu_cores: Vec<Core>,
     pub load: Load,
     pub memory: Memory,
+    pub root_filesystem: Option<RootFilesystem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootFilesystem {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+fn root_capacity(mut fields: std::str::SplitAsciiWhitespace<'_>) -> Option<RootFilesystem> {
+    let total_bytes = fields.next()?.parse::<u64>().ok()?.checked_mul(1024)?;
+    let available_bytes = fields.next()?.parse::<u64>().ok()?.checked_mul(1024)?;
+    (total_bytes > 0 && available_bytes <= total_bytes && fields.next().is_none()).then_some(
+        RootFilesystem {
+            total_bytes,
+            available_bytes,
+        },
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,6 +289,7 @@ pub(super) fn parse_overview(stdout: &str) -> Result<Overview, MonitorError> {
         fifteen: next_load()?,
     };
     let mut memory_bytes = [None; 4];
+    let mut root_filesystem = None;
     let mut cpu_total = None;
     let mut cpu_cores = Vec::new();
     let mut core_ids = HashSet::new();
@@ -278,6 +298,10 @@ pub(super) fn parse_overview(stdout: &str) -> Result<Overview, MonitorError> {
         let key = fields
             .next()
             .ok_or_else(|| MonitorError::invalid_output("Empty overview row"))?;
+        if key == "RootKiB:" {
+            root_filesystem = root_capacity(fields);
+            continue;
+        }
         let memory_index = match key {
             "MemTotal:" => Some(0),
             "MemAvailable:" => Some(1),
@@ -348,6 +372,7 @@ pub(super) fn parse_overview(stdout: &str) -> Result<Overview, MonitorError> {
         uptime_millis,
         cpu_total,
         cpu_cores,
+        root_filesystem,
         load,
         memory: Memory {
             total_bytes,

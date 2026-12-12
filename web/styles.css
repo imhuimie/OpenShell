@@ -381,7 +381,7 @@ button:disabled { cursor: not-allowed; }
 .sftp-transfer-info small { color: var(--muted); }
 .sftp-transfer-info p { margin: 3px 0 0; overflow-wrap: anywhere; }
 .sftp-transfer-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: end; gap: 5px; }
-.sftp-progress { display: flex; align-items: center; gap: 6px; margin-top: 3px; }
+.sftp-progress { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 3px; }
 .sftp-progress progress { width: min(220px, 100%); height: 11px; accent-color: var(--focus); }
 .sftp-badge, .sftp-count { flex: none; padding: 2px 7px; border-radius: 999px; color: #344f60; background: #e3edf3; font-size: 11px; font-weight: 650; white-space: nowrap; }
 .sftp-count { color: #075985; background: #daebf7; }
@@ -449,7 +449,9 @@ label .address-entry { margin-top: 4px; }
 .hint { margin-top: 8px; }
 .form-fields .check-control { display: flex; align-items: center; gap: 7px; }
 .check-control input { accent-color: var(--accent); }
-.log-reader h3 { overflow-wrap: anywhere; }
+.log-reader h3, .settings .drawer-section { overflow-wrap: anywhere; }
+.settings .drawer-section { margin-top: 12px; border: 1px solid var(--border); }
+.settings .drawer-section > div:last-child { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
 .log-reader pre, .public-key { padding: 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.55 Consolas, "Liberation Mono", monospace; }
 .log-reader pre { max-height: 42vh; overflow: auto; }
 .field-error { margin: 9px 0; color: #a12339; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }

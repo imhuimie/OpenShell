@@ -31,7 +31,21 @@ type DeletePreview = { planId: string; files: number; directories: number };
 type DeleteResult = { deleted: number; total: number; failure: { path: string; message: string; outcomeUnknown: boolean } | null };
 type EditSession = { id: string; location: Location; name: string };
 type EditStatus = { changed: boolean; connected: boolean };
-type Progress = { received: number; total: number | null; name?: string };
+type Progress = { received: number; total: number | null; name?: string; bytesPerSecond?: number };
+
+async function directoryKey(profile: HostProfile) {
+  const identity = JSON.stringify([profile.host, profile.port, profile.username]);
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(identity));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function defaultDirectory(profile: HostProfile) {
+  try {
+    const value = JSON.parse(localStorage.getItem(`openshell.sftp.home.${profile.id}`) ?? 'null');
+    if (typeof value?.path === 'string' && value.path.startsWith('/') && !value.path.includes('\0') &&
+        value.identity === await directoryKey(profile)) return value.path as string;
+  } catch { return; }
+}
 type Conflict = 'ask' | 'keepBoth' | 'replace';
 type JobRequest =
   | { type: 'copy'; source: Location; target: Location; name: string; conflict: Conflict }
@@ -353,8 +367,14 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
     updateJob(job.id, { state: 'running' });
     let outcome: Partial<Job>;
     try {
+      let first: { time: number; bytes: number } | undefined;
       const onProgress = new Channel<Progress>((progress) => {
-        if (running.current === job) updateJob(job.id, { progress, name: job.request.type === 'upload' ? progress.name ?? job.name : job.name });
+        if (running.current !== job) return;
+        const now = performance.now();
+        if (!first || progress.received < first.bytes) first = { time: now, bytes: progress.received };
+        const elapsed = now - first.time;
+        const bytesPerSecond = elapsed >= 500 ? (progress.received - first.bytes) * 1000 / elapsed : undefined;
+        updateJob(job.id, { progress: { ...progress, bytesPerSecond }, name: job.request.type === 'upload' ? progress.name ?? job.name : job.name });
       });
       const args = { transferId: job.id, onProgress };
       const reply = request.type === 'copy'
@@ -630,7 +650,10 @@ function TransferRow({ job, canRetry, retry, cancel, resolve }: {
       {(state === 'running' || state === 'cancelling') && <div className="sftp-progress">
         <progress aria-label={`传输 ${name}`} max={progress?.total || 1}
           value={!progress || progress.total === null ? undefined : progress.total === 0 ? 1 : Math.min(progress.received, progress.total)} />
-        {progress && <small>{fileSize(progress.received)}{progress.total !== null && ` / ${fileSize(progress.total)}`}</small>}
+        {progress && <small>{fileSize(progress.received)}{progress.total !== null && ` / ${fileSize(progress.total)}`}
+          {state === 'running' && !!progress.bytesPerSecond && <> · 平均 {fileSize(progress.bytesPerSecond)}/秒
+            {progress.total !== null && progress.total > progress.received && ` · 约剩 ${Math.ceil((progress.total - progress.received) / progress.bytesPerSecond)} 秒`}</>}
+        </small>}
       </div>}
       {job.error && <p className="field-error" role="alert">{job.error}</p>}
       {copyFailed && (job.retryable
@@ -866,7 +889,19 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
       }
       if (reply.type === 'ready') {
         setSecretVersion((value) => value + 1);
-        attach(current, reply.directory, profile.name);
+        const path = await defaultDirectory(profile);
+        if (!isCurrent()) return;
+        let initial = reply.directory;
+        if (path && path !== initial.path) {
+          try { initial = await invoke<Directory>('sftp_list', { id: current.id, path }); }
+          catch (error) {
+            if (!isCurrent() || connectionLost(current, error)) return;
+            setListError(`无法打开默认目录 ${path}，已返回主目录。${errorMessage(error, '请检查路径与权限。')}`);
+          }
+          if (!isCurrent()) return;
+        }
+        attach(current, initial, profile.name);
+        setRoot(reply.directory.path);
       } else {
         connection.current = undefined;
         if (reply.type === 'unknownHost') setStatus({ ...reply, credentials });
@@ -1453,6 +1488,18 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
       {!local && location && <button role="menuitem" type="button" disabled={browseBusy} onClick={() => {
         addJobs([{ type: 'upload', target: location }]); dismissMenu(); focus(menu.trigger);
       }}><Icon name="upload" />从本地选择文件上传</button>}
+      {!local && host && directory && <button role="menuitem" type="button" disabled={browseBusy} onClick={async () => {
+        dismissMenu(); focus(menu.trigger);
+        const current = connection.current;
+        try {
+          const key = `openshell.sftp.home.${host.id}`;
+          const identity = await directoryKey(host);
+          if (!current || current !== connection.current) return;
+          if (directory.path === root) localStorage.removeItem(key);
+          else localStorage.setItem(key, JSON.stringify({ identity, path: directory.path }));
+          setEditNotice(directory.path === root ? '已恢复默认主目录。' : `已在本机保存默认目录：${directory.path}`);
+        } catch { setListError('无法在本机保存默认目录。'); }
+      }}><Icon name="star" />{directory.path === root ? '恢复默认主目录' : '设为默认目录'}</button>}
       <button role="menuitem" type="button" disabled={browseBusy || directory?.path === root} onClick={() => { dismissMenu(); focus(menu.trigger); void list(root); }}>
         <Icon name="home" />{local ? '返回所选根目录' : '主目录'}
       </button>

@@ -214,10 +214,10 @@ function Metrics({ values }: { values: [string, ReactNode][] }) {
   return <dl className="mon-metrics">{values.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>;
 }
 
-type OverviewPoint = { time: number; cpu: number | null; memory: number | null };
+type OverviewPoint = { time: number; cpu: number | null; memory: number | null; swap: number | null };
 type OverviewSample = Overview & { cpu: number | null; cores: { id: number; use: number | null }[]; points: OverviewPoint[] };
 
-function Trend({ title, value, points, field }: { title: string; value: string; points: OverviewPoint[]; field: 'cpu' | 'memory' }) {
+function Trend({ title, value, points, field }: { title: string; value: string; points: OverviewPoint[]; field: 'cpu' | 'memory' | 'swap' }) {
   const dots = points.filter((point) => point[field] !== null);
   const min = points[0]?.time ?? 0;
   const max = points.at(-1)?.time ?? min;
@@ -268,9 +268,11 @@ function OverviewSection({ sample, save, collect, busy, connected }: {
     const oldCores = new Map(previous?.cpu_cores.map((core) => [core.id, core.times]));
     const cores = value.cpu_cores.map(({ id, times }) => ({ id, use: oldCores.has(id) ? cpuUsage(oldCores.get(id)!, times) : null }));
     const memory = value.memory.total_bytes > 0 ? (value.memory.total_bytes - value.memory.available_bytes) / value.memory.total_bytes * 100 : null;
+    const { swap_total_bytes, swap_free_bytes } = value.memory;
+    const swap = swap_total_bytes > 0 && swap_free_bytes <= swap_total_bytes ? (1 - swap_free_bytes / swap_total_bytes) * 100 : null;
     baseline.current = value;
     const receivedAt = performance.now();
-    save((last) => ({ receivedAt, value: { ...value, cpu, cores, points: [...(last.value?.points ?? []), { time: value.sampled_at_unix_seconds, cpu, memory }].slice(-chartSamples) } }));
+    save((last) => ({ receivedAt, value: { ...value, cpu, cores, points: [...(last.value?.points ?? []), { time: value.sampled_at_unix_seconds, cpu, memory, swap }].slice(-chartSamples) } }));
     return true;
   }, [collect, save]);
   usePolling(connected, cycle, poll);
@@ -285,11 +287,13 @@ function OverviewSection({ sample, save, collect, busy, connected }: {
       <div className="mon-trends">
         <Trend title="CPU 总利用率" value={percent(data.cpu)} points={data.points} field="cpu" />
         <Trend title="内存占用率" value={memoryRate === null ? '不可用' : percent(memoryRate)} points={data.points} field="memory" />
+        {data.memory.swap_total_bytes > 0 && <Trend title="Swap 占用率" value={percent(data.points.at(-1)?.swap ?? null)} points={data.points} field="swap" />}
       </div>
       <Metrics values={[
         ['系统负载（1 / 5 / 15 分钟）', [data.load.one, data.load.five, data.load.fifteen].map((load) => load.toFixed(2)).join(' / ')],
         ['内存（可用 / 总量）', `${bytes(data.memory.available_bytes)} / ${bytes(data.memory.total_bytes)}`],
         ['Swap（空闲 / 总量）', data.memory.swap_total_bytes ? `${bytes(data.memory.swap_free_bytes)} / ${bytes(data.memory.swap_total_bytes)}` : '未配置'],
+        ['根文件系统 /（可用 / 总量）', data.root_filesystem ? `${bytes(data.root_filesystem.available_bytes)} / ${bytes(data.root_filesystem.total_bytes)}` : '不可用（df）'],
         ['运行时间', uptime(data.uptime_millis)],
       ]} />
       <section className="mon-card"><h4>各核 CPU 利用率</h4>

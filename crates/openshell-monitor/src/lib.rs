@@ -5,7 +5,7 @@ mod sockets;
 pub use journal::{Journal, JournalEntry};
 pub use procfs::{
     Core, CpuTimes, Interface, InterfaceCounters, Interfaces, Load, Memory, Overview, Process,
-    Processes,
+    Processes, RootFilesystem,
 };
 use serde::{Deserialize, Serialize};
 pub use sockets::*;

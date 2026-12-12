@@ -74,6 +74,27 @@ pub struct DeleteSnapshot {
 }
 
 #[derive(Debug)]
+pub struct UploadError {
+    pub message: String,
+    pub cleaned_before_publish: bool,
+}
+
+impl From<&str> for UploadError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<String> for UploadError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            cleaned_before_publish: false,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct DeleteError {
     pub message: String,
     pub outcome_unknown: bool,
@@ -90,7 +111,14 @@ impl DeleteError {
 
 pub async fn open(endpoint: Endpoint, auth: Auth, trust: HostTrust) -> Result<Sftp, Error> {
     timeout(OPEN_TIMEOUT, async {
-        let (transport, _, socket) = authenticate(endpoint, auth, trust, &mut |_| {}).await?;
+        let (transport, _, socket) = authenticate(
+            endpoint,
+            auth,
+            trust,
+            crate::Keepalive::default(),
+            &mut |_| {},
+        )
+        .await?;
         let mut channel = transport
             .channel_open_session()
             .await
@@ -533,6 +561,7 @@ impl Sftp {
             verify,
         )
         .await
+        .map_err(|error| error.message)
     }
 
     pub async fn upload_chunks<F>(
@@ -546,7 +575,7 @@ impl Sftp {
         mut report: impl FnMut(u64) -> Result<(), String> + Send,
         replace: bool,
         verify: impl std::future::Future<Output = Result<(), String>> + Send,
-    ) -> Result<bool, String>
+    ) -> Result<bool, UploadError>
     where
         F: std::future::Future<Output = Result<Option<Vec<u8>>, String>> + Send,
     {
@@ -589,13 +618,14 @@ impl Sftp {
         let handle = match timeout(REQUEST_TIMEOUT, open).await {
             Ok(Ok(file)) => file.handle,
             Ok(Err(ProtocolError::Status(status))) => {
-                return Err(protocol_error(ProtocolError::Status(status)));
+                return Err(protocol_error(ProtocolError::Status(status)).into());
             }
             _ => {
                 self.abandon();
                 return Err(format!(
                     "无法确认远程临时文件是否已创建，重新连接后请检查 {temporary}。"
-                ));
+                )
+                .into());
             }
         };
         let mut pending: VecDeque<(u64, Instant, PendingWrite)> =
@@ -683,8 +713,10 @@ impl Sftp {
             let reason = copied.err().unwrap_or_else(|| "上传已取消。".into());
             return Err(format!(
                 "{reason} 无法确认远程临时文件的写入已结束，重新连接后请检查 {temporary}。"
-            ));
+            )
+            .into());
         }
+        let mut publish_attempted = false;
         let closed = self.request(self.protocol.close(&handle)).await;
         let close_failed = closed.is_err();
         let result = match copied.and_then(|completed| closed.map(|_| completed)) {
@@ -717,6 +749,8 @@ impl Sftp {
                     if cancelled(&mut cancel).await {
                         return Ok(false);
                     }
+                    // A missing staging path after RENAME does not prove the target was untouched.
+                    publish_attempted = true;
                     if replace {
                         self.request(
                             self.protocol
@@ -734,21 +768,23 @@ impl Sftp {
             Ok(_) => Ok(false),
             Err(error) => Err(error),
         };
-        if !matches!(result, Ok(true)) {
-            let removed = self
-                .file_lookup(self.protocol.remove(temporary.as_str()))
-                .await;
-            if close_failed {
-                self.abandon();
-            }
-            if let Err(error) = removed {
-                let reason = result.err().unwrap_or_else(|| "上传已取消。".into());
-                return Err(format!(
-                    "{reason} 无法清理远程临时文件 {temporary}：{error}"
-                ));
-            }
+        if matches!(result, Ok(true)) {
+            return Ok(true);
         }
-        result
+        let removed = self.request(self.protocol.remove(temporary.as_str())).await;
+        if close_failed {
+            self.abandon();
+        }
+        if let Err(error) = removed {
+            let reason = result.err().unwrap_or_else(|| "上传已取消。".into());
+            return Err(
+                format!("{reason} 无法确认远程临时文件 {temporary} 已清理：{error}").into(),
+            );
+        }
+        result.map_err(|message| UploadError {
+            message,
+            cleaned_before_publish: !publish_attempted && !close_failed,
+        })
     }
 
     async fn rename_no_replace(&self, source: &str, target: &str) -> Result<(), String> {

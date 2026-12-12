@@ -40,6 +40,8 @@ pub(crate) struct ConnectRequest {
     confirmed_fingerprint: Option<String>,
     #[serde(default)]
     record_log: bool,
+    #[serde(default)]
+    keepalive: ssh::Keepalive,
 }
 
 #[derive(Deserialize)]
@@ -51,6 +53,8 @@ pub(crate) struct SavedConnectRequest {
     confirmed_fingerprint: Option<String>,
     #[serde(default)]
     record_log: bool,
+    #[serde(default)]
+    keepalive: ssh::Keepalive,
 }
 
 #[derive(Deserialize)]
@@ -238,7 +242,7 @@ pub(crate) async fn ssh_connect(
         id,
         size,
         request.confirmed_fingerprint,
-        request.record_log,
+        (request.record_log, request.keepalive),
         on_event,
         async move { Ok((endpoint, auth)) },
     )
@@ -259,7 +263,7 @@ pub(crate) async fn ssh_connect_saved(
         id,
         size,
         request.confirmed_fingerprint,
-        request.record_log,
+        (request.record_log, request.keepalive),
         on_event,
         request.host.resolve(hosts.inner().clone(), expected),
     )
@@ -270,7 +274,7 @@ fn start_session(
     id: Uuid,
     size: Size,
     confirmed_fingerprint: Option<String>,
-    record_log: bool,
+    options: (bool, ssh::Keepalive),
     on_event: Channel<Event>,
     resolve: impl std::future::Future<Output = Result<(Endpoint, Auth), String>> + Send + 'static,
 ) -> Result<(), String> {
@@ -327,7 +331,7 @@ fn start_session(
                 ack,
             };
             run(
-                &shared, id, endpoint, auth, trust, receivers, record_log, &on_event,
+                &shared, id, endpoint, auth, trust, receivers, options, &on_event,
             )
             .await
         };
@@ -483,26 +487,27 @@ async fn run(
     auth: Auth,
     trust: ssh::HostTrust,
     mut rx: Receivers,
-    record_log: bool,
+    (record_log, keepalive): (bool, ssh::Keepalive),
     events: &Channel<Event>,
 ) -> Option<Event> {
     let size = (*rx.size.borrow_and_update()).into();
-    let mut session = match ssh::open_with_progress(endpoint.clone(), auth, size, trust, |stage| {
-        let _ = events.send(Event::Progress { stage });
-    })
-    .await
-    {
-        Ok(session) => session,
-        Err(ssh::Error::UnknownHost { fingerprint }) => {
-            shared
-                .trust
-                .lock()
-                .unwrap()
-                .challenge(&endpoint, fingerprint.clone());
-            return Some(Event::UnknownHost { fingerprint });
-        }
-        Err(error) => return Some(ssh_error(error)),
-    };
+    let mut session =
+        match ssh::open_with_progress(endpoint.clone(), auth, size, trust, keepalive, |stage| {
+            let _ = events.send(Event::Progress { stage });
+        })
+        .await
+        {
+            Ok(session) => session,
+            Err(ssh::Error::UnknownHost { fingerprint }) => {
+                shared
+                    .trust
+                    .lock()
+                    .unwrap()
+                    .challenge(&endpoint, fingerprint.clone());
+                return Some(Event::UnknownHost { fingerprint });
+            }
+            Err(error) => return Some(ssh_error(error)),
+        };
     let live = {
         let mut entries = shared.entries.lock().unwrap();
         let entry = entries.get_mut(&id)?;
@@ -668,6 +673,22 @@ mod tests {
                 .unwrap()
                 .record_log
         );
+        assert_eq!(
+            serde_json::from_value::<SavedConnectRequest>(saved.clone())
+                .unwrap()
+                .keepalive,
+            ssh::Keepalive::Standard
+        );
+        manual["keepalive"] = serde_json::json!("long");
+        assert_eq!(
+            serde_json::from_value::<ConnectRequest>(manual.clone())
+                .unwrap()
+                .keepalive,
+            ssh::Keepalive::Long
+        );
+        saved["keepalive"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<SavedConnectRequest>(saved.clone()).is_err());
+        saved["keepalive"] = serde_json::json!("short");
         manual["recordLog"] = serde_json::json!(true);
         saved["recordLog"] = serde_json::json!(true);
         assert!(

@@ -1,0 +1,7 @@
+.host-transfer .transfer-options { display: flex; gap: 6px; flex-wrap: wrap; }
+.host-transfer .transfer-options [aria-pressed=true] { color: var(--selected-ink); background: var(--selected-bg); }
+.host-transfer .drawer-section { min-width: 0; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+.host-transfer textarea { display: block; width: 100%; margin-top: 6px; padding: 8px; resize: vertical; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font: 13px/1.5 monospace; }
+.host-transfer input[type=file] { display: block; max-width: 100%; margin-top: 6px; }
+.host-transfer label .hint { display: block; margin-left: 22px; font-weight: normal; }
+.host-transfer > :is(.field-error, .hint) { margin: 6px 16px; max-height: 20vh; overflow: auto; overflow-wrap: anywhere; }

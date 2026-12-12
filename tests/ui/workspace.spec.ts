@@ -33,8 +33,15 @@ async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'libra
             { ...host, name: '数据仓库', host: 'db.example.test', id: 'database', group: '生产环境', tags: ['数据'] },
             { ...host, name: '测试节点', host: 'test.example.test', id: 'test', group: '开发环境', tags: ['服务'] },
           ] : [host];
+          case 'session_logs_list': return [{ id: 'log1', username: 'ops', host: 'log.test', port: 22, startedAt: 1234, sizeBytes: 100, active: false }];
+          case 'session_logs_read': return '测试日志内容';
+          case 'session_logs_delete': return;
           case 'keys_list': case 'known_hosts_list': return [];
-          case 'monitor_collect': throw '测试环境未提供采样数据';
+          case 'monitor_collect':
+            if (scenario !== 'library') throw '测试环境未提供采样数据';
+            return { type: 'overview', sampled_at_unix_seconds: 100, uptime_millis: 12000, cpu_cores: [], cpu_total: {},
+              memory: { total_bytes: 1024, available_bytes: 256, swap_total_bytes: 1024, swap_free_bytes: 512 },
+              root_filesystem: { total_bytes: 1073741824, available_bytes: 0 }, load: { one: 1, five: 2, fifteen: 3 } };
           case 'monitor_cancel': return;
           case 'hosts_delete': return { cleanupPending: false };
           case 'hosts_save': return { profile: { ...args.request, id: 'created', hasStoredCredential: false }, cleanupPending: false };
@@ -68,7 +75,7 @@ async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'libra
           case 'sftp_copy':
             if (args.name === files[0]) return { type: 'saved', name: args.name };
             if (args.name === files[1]) throw '远端发布应答未收到。';
-            if (retries++ === 0) return { type: 'disconnected', sourceClosed: false, targetClosed: true, retryable: true, message: '写入前连接已断开。' };
+            if (retries++ === 0) return { type: 'disconnected', sourceClosed: false, targetClosed: true, retryable: true, message: '远程文件未发布，临时文件已清理。' };
             return { type: 'conflict', name: args.name, canReplace: true };
           default: throw new Error(`Unhandled IPC: ${command}`);
         }
@@ -96,6 +103,81 @@ async function chooseLocal(page: Page, side: '左' | '右') {
   await page.getByRole('button', { name: '选择本地文件夹' }).click();
   await expect(page.getByRole('grid').filter({ hasText: files[0] })).toBeVisible();
 }
+
+test('本机日志书签与备注可搜索，删除日志时一并清除', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  const open = () => page.getByRole('button', { name: '会话日志', exact: true }).click();
+  await open();
+  await page.getByText('ops@log.test').click();
+  await page.getByLabel('日志书签').check();
+  await page.getByLabel('日志备注').fill('升级复核');
+  await page.reload();
+  await open();
+  await page.getByLabel('搜索会话日志').fill('升级复核');
+  await page.getByText('ops@log.test', { exact: false }).click();
+  await expect(page.getByLabel('日志书签')).toBeChecked();
+  await expect(page.getByLabel('日志备注')).toHaveValue('升级复核');
+  await page.getByText('删除日志', { exact: true }).click();
+  await page.getByText('确认删除日志').click();
+  await expect(page.getByText('没有匹配的日志')).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem('openshell.logNotes'))).toBe('[]');
+  expect(errors).toEqual([]);
+});
+
+test('远端默认目录按主机恢复，保留原主目录入口', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  const open = async () => {
+    await (await selectHost(page)).getByRole('button', { name: '打开 SFTP' }).click();
+    await page.getByRole('button', { name: '连接 SFTP' }).click();
+    await page.getByRole('button', { name: '输入路径' }).click();
+  };
+  await open();
+  const input = page.getByRole('textbox', { name: /侧路径/ });
+  await input.fill('/var/log');
+  await input.press('Enter');
+  await page.getByLabel('更多文件操作').click();
+  await page.getByText('设为默认目录').click();
+  await expect(page.getByText(/已在本机保存默认目录/)).toBeVisible();
+  await page.reload();
+  await open();
+  await expect(input).toHaveValue('/var/log');
+  await page.getByLabel('更多文件操作').click();
+  await page.getByRole('menuitem', { name: '主目录', exact: true }).click();
+  await expect(input).toHaveValue('/remote/workspace');
+  await page.getByLabel('更多文件操作').click();
+  await page.getByText('恢复默认主目录').click();
+  await expect(page.getByText('已恢复默认主目录。')).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('自定义命令面板快捷键，清屏和已存凭据重连不重放输入', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  await page.getByLabel('应用设置', { exact: true }).click();
+  await page.getByText('快捷键', { exact: true }).click();
+  await page.getByLabel('命令面板快捷键').selectOption('K');
+  await page.getByRole('dialog').getByRole('button', { name: '连接', exact: true }).click();
+  await page.getByLabel('SSH 保活间隔').selectOption('long');
+  await page.reload();
+  await expect(page.getByRole('button', { name: `主机 ${host.name}`, exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '命令面板', exact: true })).toHaveAttribute('aria-keyshortcuts', 'Control+Shift+K');
+  await page.keyboard.press('Control+Shift+K');
+  await expect(page.getByRole('dialog', { name: '命令面板' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await (await selectHost(page)).getByText('连接终端').click();
+  await expect(page.locator('.xterm-rows')).toContainText('普通输出');
+  await page.getByRole('button', { name: '会话详情' }).click();
+  await page.getByText('清空滚动缓冲').click();
+  await expect(page.locator('.xterm-rows')).not.toContainText('普通输出');
+  await page.getByText('断开连接').click();
+  await page.getByText('用已存凭据重连').click();
+  await expect(page.locator('.xterm-rows')).toContainText('普通输出');
+  const sessions = await calls(page, 'ssh_connect_saved');
+  expect(sessions).toHaveLength(2);
+  expect(sessions[0].args.id).not.toBe(sessions[1].args.id);
+  expect(sessions[1].args.request).toMatchObject({ keepalive: 'long', recordLog: false, confirmedFingerprint: null });
+  expect(await calls(page, 'ssh_input')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
 
 test('端口转发限定就绪会话，处理端口冲突并独立启停', async ({ page }) => {
   const errors = await start(page, 'switch');
@@ -297,6 +379,15 @@ test('暂停记录保留已有条目，清空后不记录新连接，恢复后�
   expect(errors).toEqual([]);
 });
 
+test('概览展示根文件系统可用容量和 Swap 趋势，不将零容量当成缺失', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await (await selectHost(page)).getByText('连接终端').click();
+  await page.getByRole('button', { name: '主机监控' }).click();
+  await expect(page.getByText('0 B / 1 GiB', { exact: true })).toBeVisible();
+  await expect(page.locator('.mon-trend-swap strong')).toHaveText('50%');
+  expect(errors).toEqual([]);
+});
+
 test('切换应用主题保留连接和终端内容，监控跟随应用配色', async ({ page }) => {
   const errors = await start(page, 'switch');
   const actions = await selectHost(page);
@@ -426,6 +517,35 @@ for (const custom of [false, true]) test(`新建主机${custom ? '保留自定�
   const expected = custom ? '开发机' : '192.0.2.9';
   await expect(page.getByRole('tab', { name: `${expected}，已连接` })).toBeVisible();
   expect((await calls(page, 'hosts_save'))[0].args.request).toMatchObject({ name: expected, host: custom ? '2001:db8::5' : '192.0.2.9', credential: { type: 'clear' } });
+  expect(errors).toEqual([]);
+});
+
+test('工作区模板恢复双分屏比例不新建连接', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const tabs = page.getByRole('tab', { name: `${host.name}，已连接` });
+  await tabs.first().click({ button: 'right' });
+  await page.getByText('复制会话').click();
+  await expect(tabs).toHaveCount(2);
+  await tabs.first().click({ button: 'right' });
+  await page.getByText('与当前终端左右分屏').click();
+  const divider = page.getByRole('separator');
+  await divider.press('ArrowRight');
+  async function templates() {
+    await page.keyboard.press('Control+Shift+P');
+    await page.getByRole('combobox', { name: '搜索命令、标签和主机' }).fill('工作区模板');
+    await page.keyboard.press('Enter');
+  }
+  await templates();
+  await page.getByLabel('模板名称').fill('运维');
+  await page.getByText('保存当前分屏').click();
+  await page.keyboard.press('Escape');
+  await page.getByText('退出分屏').first().click();
+  await templates();
+  await page.getByText('应用布局和别名').click();
+  await expect(divider).toHaveAttribute('aria-valuenow', '55');
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(2);
+  expect(await calls(page, 'ssh_input')).toHaveLength(0);
   expect(errors).toEqual([]);
 });
 
@@ -821,6 +941,7 @@ test('队列摘要和异常排序区分可重试与须核对目标，重试重�
   await expect(rows.nth(0)).toContainText('/remote/workspace');
   await expect(rows.nth(0).getByRole('button', { name: /重试/ })).toHaveCount(0);
   await expect(rows.nth(1)).toContainText('等待恢复原位置');
+  await expect(rows.nth(1)).toContainText('远程文件未发布，临时文件已清理。');
   await expect(rows.nth(2)).toContainText(files[0]);
   const queueToggle = page.getByRole('button', { name: '传输队列' });
   await queueToggle.click();

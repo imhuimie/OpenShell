@@ -1,7 +1,8 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 
-export function SplitDivider({ axis, visible }: { axis: 'row' | 'column'; visible: boolean }) {
-  const [ratio, setRatio] = useState(50);
+export function SplitDivider({ axis, visible, ratio, setRatio }: {
+  axis: 'row' | 'column'; visible: boolean; ratio: number; setRatio: (ratio: number) => void;
+}) {
   const divider = useRef<HTMLDivElement>(null);
   const sideBySide = axis === 'row';
   const resize = (next: number) => setRatio(Math.max(35, Math.min(65, Math.round(next))));

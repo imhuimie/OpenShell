@@ -1,10 +1,9 @@
-import { invoke } from '@tauri-apps/api/core';
+import { forwarding, type ForwardInfo } from './forward-contract';
 import { useEffect, useRef, useState } from 'react';
 import { Icon } from './icons';
 import './forwarding.css';
 
 type Connection = { id: string; label: string };
-type Rule = { localPort: number; remotePort: number; failures: number };
 
 export function Forwarding({ sessions, hosts }: { sessions: Connection[]; hosts: () => void }) {
   const [choice, setChoice] = useState('');
@@ -28,7 +27,7 @@ export function Forwarding({ sessions, hosts }: { sessions: Connection[]; hosts:
 }
 
 function SessionRules({ id }: { id: string }) {
-  const [rules, setRules] = useState<Rule[] | null>(null);
+  const [rules, setRules] = useState<ForwardInfo[] | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -39,7 +38,7 @@ function SessionRules({ id }: { id: string }) {
     const request = ++version.current;
     setNotice('');
     try {
-      const snapshot = await invoke<Rule[]>('forward_list', { id });
+      const snapshot = await forwarding.list({ id });
       if (request === version.current) {
         setRules(snapshot);
         setError('');
@@ -58,8 +57,8 @@ function SessionRules({ id }: { id: string }) {
     setNotice('');
     ++version.current;
     try {
-      if (remotePort === undefined) await invoke('forward_stop', { id, localPort });
-      else await invoke('forward_start', { id, localPort, remotePort });
+      if (remotePort === undefined) await forwarding.stop({ id, localPort });
+      else await forwarding.start({ id, localPort, remotePort });
       const snapshot = await refresh();
       if (!snapshot) return;
       const rule = snapshot.find((item) => item.localPort === localPort);

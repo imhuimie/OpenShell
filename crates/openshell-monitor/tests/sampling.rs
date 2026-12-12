@@ -34,6 +34,29 @@ fn wire_format_and_rejects_out_of_scope_requests() {
 }
 
 #[test]
+fn root_capacity_is_optional_and_checked() {
+    for (row, expected) in [
+        ("", None),
+        ("RootKiB: 1000 200\n", Some((1_024_000, 204_800))),
+        ("RootKiB: 1000 0\n", Some((1_024_000, 0))),
+        ("RootKiB: 1 2\n", None),
+        ("RootKiB: 18446744073709551615 0\n", None),
+        ("RootKiB: 0 0\n", None),
+    ] {
+        let bytes = [OVERVIEW, row.as_bytes()].concat();
+        let Response::Overview(sample) = Request::Overview.parse(&bytes, b"", 0).unwrap() else {
+            panic!("expected overview");
+        };
+        assert_eq!(
+            sample
+                .root_filesystem
+                .map(|fs| (fs.total_bytes, fs.available_bytes)),
+            expected
+        );
+    }
+}
+
+#[test]
 fn overview_fields_and_cpu_difference_ignore_guest_double_count() {
     let Response::Overview(sample) = Request::Overview.parse(OVERVIEW, b"", 0).unwrap() else {
         panic!("expected overview");

@@ -843,8 +843,62 @@ async fn real_openssh_sftp_waits_for_acknowledgements_while_the_source_stalls() 
         std::future::ready(Ok(())),
     ))
     .await;
-    assert_eq!(result.unwrap_err(), "上游已中断");
+    let error = result.unwrap_err();
+    assert_eq!(error.message, "上游已中断");
+    assert!(error.cleaned_before_publish);
     assert!(within(client.list(path)).await.unwrap().entries.is_empty());
+
+    let target = folder.path().join("changed.bin");
+    std::fs::write(&target, b"old").unwrap();
+    let replacement = within(client.upload_chunks(
+        path,
+        "changed.bin",
+        ".changed.part",
+        Some(1),
+        std::future::pending(),
+        |offset| std::future::ready(Ok((offset == 0).then(|| vec![42]))),
+        |_| Ok(()),
+        true,
+        async {
+            std::fs::rename(&target, folder.path().join("original.bin")).unwrap();
+            std::fs::create_dir(&target).unwrap();
+            Ok(())
+        },
+    ))
+    .await;
+    assert!(!replacement.unwrap_err().cleaned_before_publish);
+    assert!(!folder.path().join(".changed.part").exists());
+    assert!(target.is_dir());
+    assert_eq!(
+        std::fs::read(folder.path().join("original.bin")).unwrap(),
+        b"old"
+    );
+
+    for publish in [false, true] {
+        let staging = folder.path().join(".missing.part");
+        let result = within(client.upload_chunks(
+            path,
+            "output.bin",
+            ".missing.part",
+            Some(1),
+            std::future::pending(),
+            |offset| std::future::ready(Ok((offset == 0).then(|| vec![42]))),
+            |_| {
+                std::fs::remove_file(&staging).unwrap();
+                if publish {
+                    Ok(())
+                } else {
+                    Err("源端断开".into())
+                }
+            },
+            false,
+            std::future::ready(Ok(())),
+        ))
+        .await;
+        assert!(!result.unwrap_err().cleaned_before_publish);
+        assert!(!folder.path().join("output.bin").exists());
+        assert!(!staging.exists());
+    }
 }
 
 #[tokio::test]
@@ -1233,9 +1287,16 @@ async fn reports_real_connection_stages_and_stops_at_the_failed_operation() {
             HostTrust::Known(server.fingerprint.clone())
         };
         let mut stages = Vec::new();
-        let result = within(open_with_progress(endpoint, auth, SIZE, trust, |stage| {
-            stages.push(stage);
-        }))
+        let result = within(open_with_progress(
+            endpoint,
+            auth,
+            SIZE,
+            trust,
+            openshell_ssh::Keepalive::Short,
+            |stage| {
+                stages.push(stage);
+            },
+        ))
         .await;
         let ordered = [
             ResolveAddress,
@@ -1279,6 +1340,7 @@ async fn reports_real_connection_stages_and_stops_at_the_failed_operation() {
         password(),
         SIZE,
         HostTrust::Unknown,
+        openshell_ssh::Keepalive::Off,
         |stage| stages.push(stage),
     ))
     .await;

@@ -13,6 +13,7 @@ import { Icon } from './icons';
 import { SessionLogs } from './session-logs';
 import { SessionTab } from './session-tab';
 import { SplitDivider } from './split-divider';
+import { WorkspaceTemplates } from './workspace-templates';
 import { Forwarding } from './forwarding';
 import { SettingsDialog, useDisplay } from './settings';
 import { SftpWorkspace, type SftpWorkspaceHandle } from './sftp';
@@ -74,6 +75,7 @@ function App() {
   const [selected, setSelected] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string[]>([]);
   const [pair, setPair] = useState<{ first: string; second: string; axis: 'row' | 'column' } | null>(null);
+  const [ratio, setRatio] = useState(50);
   const split = pair && (selected === pair.first || selected === pair.second) ? pair : null;
   const panes = useRef(new Map<string, Pick<SshWorkspace, 'close'>>());
   const draft = tabs.find((tab) => tab.draft);
@@ -218,14 +220,14 @@ function App() {
   const [hosts, setHosts] = useState<HostProfile[]>([]);
   const [appearance, setAppearance] = useState(loadAppearance);
   const display = useDisplay(!showLibrary && !showSftp);
-  const [panel, setPanel] = useState<'commands' | 'appearance' | 'settings' | null>(null);
+  const [panel, setPanel] = useState<'commands' | 'appearance' | 'settings' | 'templates' | null>(null);
   const blocked = !!draft || editingHost;
   const openCommands = useEffectEvent(() => {
     if (!blocked && !panel && !document.querySelector('dialog[open], .side-drawer:not([hidden]):not([hidden] *)')) setPanel('commands');
   });
   useEffect(() => {
     function shortcut(event: globalThis.KeyboardEvent) {
-      if (event.isComposing || event.altKey || !event.shiftKey || event.key.toLowerCase() !== 'p' ||
+      if (event.isComposing || event.altKey || !event.shiftKey || display.commandKey === 'off' || event.key.toUpperCase() !== display.commandKey ||
         (mac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey)) return;
       event.preventDefault();
       event.stopPropagation();
@@ -233,7 +235,7 @@ function App() {
     }
     window.addEventListener('keydown', shortcut, true);
     return () => window.removeEventListener('keydown', shortcut, true);
-  }, []);
+  }, [display.commandKey]);
 
   const homeTab = showSftp ? 'sftp' : 'hosts';
   return <main className={`application${showLibrary || showSftp ? '' : ' terminal-mode'}${navCollapsed ? ' nav-collapsed' : ''}`}>
@@ -253,7 +255,7 @@ function App() {
         {visibleTabs.map((tab, index) => <SessionTab key={tab.id} id={tab.id} title={tab.title} selected={selected === tab.id}
           target={tab.target}
           split={currentSession && currentSession.id !== tab.id && tab.status === 'ready' && !removing.includes(tab.id) && !blocked
-            ? (axis) => { setPair({ first: currentSession.id, second: tab.id, axis }); setSelected(tab.id); } : undefined}
+            ? (axis) => { if (!pair) setRatio(50); setPair({ first: currentSession.id, second: tab.id, axis }); setSelected(tab.id); } : undefined}
           state={labels[tab.status]} tone={tone(tab.status)} buttons={tabButtons.current} closing={removing.includes(tab.id)}
           left={visibleTabs[index - 1]?.id} right={visibleTabs[index + 1]?.id} move={(to) => moveTab(tab.id, to)}
           rename={(alias) => setTabs((current) => current.map((entry) => entry.id === tab.id ? { ...entry, alias: alias || undefined } : entry))}
@@ -263,14 +265,23 @@ function App() {
       <button className="chrome-button new-session" type="button" disabled={!desktop || editingHost || tabs.length >= MAX_TABS} onClick={() => openTab()} aria-label="新建临时连接" title="新建临时连接"><Icon name="plus" size={18} /></button>
       <div className="titlebar-space" data-tauri-drag-region={windows && desktop ? true : undefined} />
       <button type="button" className="chrome-button" aria-label="命令面板" disabled={blocked} aria-haspopup="dialog"
-        aria-keyshortcuts={mac ? 'Meta+Shift+P' : 'Control+Shift+P'} title={`命令面板（${mac ? '⌘⇧P' : 'Ctrl+Shift+P'}）`} onClick={() => setPanel('commands')}><Icon name="search" /></button>
+        aria-keyshortcuts={display.commandKey === 'off' ? undefined : `${mac ? 'Meta' : 'Control'}+Shift+${display.commandKey}`} title={display.commandKey === 'off' ? '命令面板' : `命令面板（${mac ? '⌘⇧' : 'Ctrl+Shift+'}${display.commandKey}）`} onClick={() => setPanel('commands')}><Icon name="search" /></button>
       <button type="button" className="chrome-button" aria-label="终端外观" disabled={blocked} aria-haspopup="dialog" title="终端外观" onClick={() => setPanel('appearance')}><Icon name="computer" /></button>
       <button type="button" className="chrome-button" aria-label="应用设置" disabled={blocked} aria-haspopup="dialog" title="应用设置" onClick={() => setPanel('settings')}><Icon name="settings" size={18} /></button>
       <WindowControls />
     </header>
     {panel === 'commands' && <CommandPalette hosts={hosts} tabs={visibleTabs.filter((tab) => !removing.includes(tab.id)).map((tab) => ({ id: tab.id, title: tab.title, state: labels[tab.status] }))}
       navigate={(next) => { navigate(next); tabButtons.current.get(next === 'sftp' ? 'sftp' : 'hosts')?.focus(); }} select={setSelected}
-      connect={desktop && tabs.length < MAX_TABS ? openTab : undefined} settings={() => setPanel('settings')} appearance={() => setPanel('appearance')} close={() => setPanel(null)} />}
+      templates={() => setPanel('templates')} connect={desktop && tabs.length < MAX_TABS ? openTab : undefined} settings={() => setPanel('settings')} appearance={() => setPanel('appearance')} close={() => setPanel(null)} />}
+    {panel === 'templates' && <WorkspaceTemplates hosts={hosts} pair={pair} ratio={ratio} close={() => setPanel(null)}
+      panes={visibleTabs.map(tab => ({ ...tab, available: tab.status === 'ready' && !removing.includes(tab.id) }))}
+      connect={desktop && tabs.length < MAX_TABS ? host => openTab(host, undefined, 'options') : undefined}
+      apply={(layout, size, aliases) => {
+        setTabs(current => current.map(tab => aliases.has(tab.id) ? { ...tab, alias: aliases.get(tab.id) } : tab));
+        setPair(layout);
+        setRatio(size);
+        setSelected(layout.first);
+      }} />}
     {panel === 'settings' && <SettingsDialog display={display} preferences={preferences} mac={mac} appearance={() => setPanel('appearance')} close={() => setPanel(null)} />}
     {panel === 'appearance' && <AppearanceDialog value={appearance} apply={setAppearance} close={() => setPanel(null)} />}
     <section className="session-area" aria-label="会话工作区" data-split={split?.axis}>
@@ -286,7 +297,7 @@ function App() {
         navigate('hosts');
         tabButtons.current.get('hosts')?.focus();
       }} />
-      {pair && <SplitDivider axis={pair.axis} visible={!!split} />}
+      {pair && <SplitDivider axis={pair.axis} visible={!!split} ratio={ratio} setRatio={setRatio} />}
       {tabs.map((tab) => <SessionPane key={tab.id} appearance={appearance} tab={tab} active={selected === tab.id} panes={panes.current} updateTab={updateTab}
         tabNumber={workspaceTabs.indexOf(tab.id) - 1} position={split?.first === tab.id ? 'first' : split?.second === tab.id ? 'second' : undefined}
         activate={() => setSelected(tab.id)} exitSplit={() => { setPair(null); setSelected(tab.id); }}
@@ -569,6 +580,10 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
             {host && status.type === 'ready' && <button ref={sftpButton} className="terminal-button" type="button" disabled={!filesAvailable}
               aria-keyshortcuts="Control+Shift+F6" title="打开 SFTP（Ctrl+Shift+F6 聚焦）" onClick={() => openFiles(host)}><Icon name="folder" size={15} />打开 SFTP</button>}
             {!busy && !checkingFingerprint && <button className="terminal-button" type="button" onClick={() => setReconnect(true)}>重新连接</button>}
+            {hasHistory && !busy && !removing && host && useStored && !needsPassphrase && ['closed', 'disconnected', 'error'].includes(status.type) &&
+              <button className="terminal-button" type="button" title="新建会话，不恢复远端进程或日志授权" onClick={() => {
+                if (!connection.current) void startConnection({ type: 'saved', hostId: host.id, address: host, authMethod: host.authMethod, recordLog: false, loadAuth: async () => null });
+              }}>用已存凭据重连</button>}
             {status.type === 'closeFailed' && <button className="terminal-button" type="button" onClick={() => { void closeSession(); }}>重试关闭</button>}
             {!position && !toolsOpen && <button className="terminal-button" type="button" aria-label="终端侧栏" title="打开终端侧栏" onClick={() => setToolsOpen(true)}><Icon name="panel" /></button>}
           </div>
@@ -603,6 +618,7 @@ function SessionPane({ appearance, tab, tabNumber, active, position, activate, e
           {activeAddress && <p>{activeAddress.username}@{addressLabel(activeAddress)}</p>}
           <p className={`status ${tone(status.type)}`} role="status"><span className="status-dot" />{labels[status.type]}</p>
           <p className="hint">{mac ? '⌘C 复制 · ⌘V 粘贴 · Ctrl+C 中断' : 'Ctrl+C 复制选区或中断 · Ctrl+V 粘贴'}</p>
+          {hasHistory && <button className="terminal-button" type="button" title="保留光标所在行，不影响远端和会话日志" onClick={() => { if (searchOpen) closeSearch(); workspace.current?.clearBuffer(); }}>清空滚动缓冲</button>}
           {status.type === 'ready' && <button className="terminal-button" type="button" onClick={() => { void closeSession(); }}><Icon name="unlink" />断开连接</button>}
         </div>}
       </aside>}

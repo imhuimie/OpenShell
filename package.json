@@ -5,8 +5,12 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "ipc:generate": "node scripts/forward-contract.mjs --write",
+    "check": "node scripts/forward-contract.mjs && tsc --noEmit",
+    "build": "npm run check && vite build",
+    "test:core": "cargo test --workspace --exclude openshell --locked",
     "test:ui": "npm run build && playwright test",
+    "verify": "npm run build && cargo test --workspace --locked && playwright test",
     "tauri": "tauri"
   },
   "dependencies": {

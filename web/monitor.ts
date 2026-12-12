@@ -3,6 +3,7 @@ export type Sampled = { sampled_at_unix_seconds: number };
 export type CpuTimes = Record<'user' | 'nice' | 'system' | 'idle' | 'iowait' | 'irq' | 'softirq' | 'steal', number>;
 export type Overview = Sampled & {
   type: 'overview';
+  root_filesystem: { total_bytes: number; available_bytes: number } | null;
   uptime_millis: number;
   cpu_total: CpuTimes;
   cpu_cores: { id: number; times: CpuTimes }[];

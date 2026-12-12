@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { DismissibleDrawer } from './drawer';
+import { HostTransfer } from './host-transfer-panel';
 import { Icon } from './icons';
 import { BadgeDrawer, HostBadge, type useHostPreferences } from './host-preferences';
 import { KeychainView, type GeneratedKey } from './vault-tools';
@@ -42,7 +43,7 @@ export function AddressFields({ initial }: { initial?: Partial<Address> }) {
   </>;
 }
 
-type EditorState = { type: 'edit'; profile?: HostProfile } | { type: 'delete'; profile: HostProfile } | { type: 'badge'; profile: HostProfile };
+type EditorState = { type: 'transfer'; profile?: never } | { type: 'edit'; profile?: HostProfile } | { type: 'delete'; profile: HostProfile } | { type: 'badge'; profile: HostProfile };
 type HostMenu = { id: string; x: number; y: number; trigger: HTMLElement };
 
 export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navigate, snippets, logs, forwarding, openHost, openFiles, openManual, openHostIds, selectedHostId, atCapacity, connecting, onEditorChange }: {
@@ -193,7 +194,9 @@ export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navig
     preferences.forget(id);
     setHosts((current) => current.filter((profile) => profile.id !== id));
     dismissEditor();
-    setNotice(cleanupPending ? '主机已删除。旧凭据未能立即清理，应用将在以后重试。' : '主机已删除。');
+    let message = cleanupPending ? '主机已删除。旧凭据未能立即清理，应用将在以后重试。' : '主机已删除。';
+    try { localStorage.removeItem(`openshell.sftp.home.${id}`); } catch { message += '无法清理本机 SFTP 目录偏好。'; }
+    setNotice(message);
   }
 
   return <div className="vault-layout">
@@ -229,6 +232,7 @@ export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navig
             <button type="button" key={key} aria-label={label} aria-pressed={scope === key} onClick={() => { setScope(key); setSelection(undefined); }}>
               {key !== 'all' && <Icon name={key === 'favorite' ? 'star' : 'clock'} size={14} />}{label}<small>{count}</small>
             </button>)}
+          <button type="button" disabled={!canManage || !!loadError} onClick={(event) => openEditor({ type: 'transfer' }, event.currentTarget)}>导入与管理</button>
           {scope === 'recent' && preferences.recent.length > 0 && <button type="button" className="clear-recent" onClick={preferences.clearRecent}>清空最近记录</button>}
         </div>
         {preferences.unsaved && <p className="field-error" role="alert">本机无法保存主机偏好，本次更改仅在当前窗口有效。</p>}
@@ -327,7 +331,14 @@ export function HostLibrary({ hosts, setHosts, preferences, desktop, view, navig
       else setNotice('请先关闭此主机的连接标签，再编辑凭据。');
     }} /> : view === 'known' ? <KnownHosts desktop={desktop} /> : view === 'logs' ? logs : forwarding}
     {notice && view === 'keychain' && <p className="vault-feedback" role="status">{notice}</p>}
-    {editor?.type === 'badge' ? <BadgeDrawer name={editor.profile.name} value={preferences.badges[editor.profile.id]}
+    {editor?.type === 'transfer' ? <HostTransfer hosts={hosts} openHostIds={openHostIds}
+      update={(profiles) => setHosts((current) => {
+        const merged = new Map(current.map((profile) => [profile.id, profile]));
+        for (const profile of profiles) merged.set(profile.id, profile);
+        return [...merged.values()];
+      })}
+      dismiss={(message) => { if (message) setNotice(message); dismissEditor(); }} />
+      : editor?.type === 'badge' ? <BadgeDrawer name={editor.profile.name} value={preferences.badges[editor.profile.id]}
       groupColor={editor.profile.group ? groupColors.indexOf(editor.profile.group) % 5 : undefined} close={() => dismissEditor()}
       save={(badge) => { preferences.setBadge(editor.profile.id, badge); dismissEditor(); }} />
       : editor && <HostEditor editor={editor} defaultGroup={currentGroup} atCapacity={atCapacity} dismiss={() => dismissEditor()} saved={saved} deleted={deleted} />}
@@ -375,7 +386,7 @@ function KnownHosts({ desktop }: { desktop: boolean }) {
 }
 
 function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted }: {
-  editor: Exclude<EditorState, { type: 'badge' }>;
+  editor: Exclude<EditorState, { type: 'badge' | 'transfer' }>;
   defaultGroup: string | null;
   atCapacity: boolean;
   dismiss: () => void;
