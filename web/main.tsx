@@ -17,6 +17,8 @@ import { SessionTab } from './session-tab';
 import { SplitDivider } from './split-divider';
 import { SystemSidebar, useSystemLayout, type SystemLayout } from './system-layout';
 import { WorkspaceTemplates } from './workspace-templates';
+import { Recovery, RecoveryCard, OnlineDuration, type Retry } from './recovery';
+import { keepaliveOptions } from './keepalive';
 import { Forwarding } from './forwarding';
 import { SettingsDialog, useDisplay } from './settings';
 import { SftpWorkspace, type SftpWorkspaceHandle } from './sftp';
@@ -68,7 +70,7 @@ function endMessage(status: Status) {
   return '';
 }
 
-type Tab = { id: string; sessionId?: string; jump?: JumpSession; title: string; alias?: string; host?: HostProfile; initial?: Partial<Address>; status: Status['type']; draft?: boolean; returnTo?: string | null };
+type Tab = { id: string; recoveryLabel?: string; sessionId?: string; jump?: JumpSession; title: string; alias?: string; host?: HostProfile; initial?: Partial<Address>; status: Status['type']; draft?: boolean; returnTo?: string | null };
 
 function tone(status: Status['type']) {
   if (status === 'ready') return 'good';
@@ -93,13 +95,32 @@ function WindowControls() {
   </div>;
 }
 
+const positions = ['first', 'second', 'third', 'fourth'] as const;
+type SplitLayout = { ids: string[]; axis: 'row' | 'column'; zoom?: string };
+
 function App() {
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string[]>([]);
-  const [pair, setPair] = useState<{ first: string; second: string; axis: 'row' | 'column' } | null>(null);
-  const [ratio, setRatio] = useState(50);
-  const split = pair && (selected === pair.first || selected === pair.second) ? pair : null;
+  const [layout, setLayout] = useState<SplitLayout | null>(null);
+  const [width, setWidth] = useState(50);
+  const [height, setHeight] = useState(50);
+  const previousLayout = useRef(layout);
+  useEffect(() => {
+    const previous = previousLayout.current;
+    previousLayout.current = layout;
+    if (layout && previous && layout.ids.length < previous.ids.length && layout.ids.every(id => previous.ids.includes(id))) {
+      setSelected(current => current && previous.ids.includes(current) && !layout.ids.includes(current) ? layout.ids[0]! : current);
+    }
+  }, [layout]);
+  const split = selected && layout?.ids.includes(selected) ? layout : null;
+  const zoomed = !!split && split.zoom === selected;
+  const grid = !!split && split.ids.length > 2;
+  function arrange(first: string, second: string, axis: 'row' | 'column', size = 50) {
+    setLayout({ ids: [first, second], axis });
+    setWidth(axis === 'row' ? size : 50);
+    setHeight(axis === 'column' ? size : 50);
+  }
   const systemLayout = useSystemLayout();
   const panes = useRef(new Map<string, Pick<SshWorkspace, 'close'>>());
   const draft = tabs.find((tab) => tab.draft);
@@ -181,7 +202,7 @@ function App() {
       : tab?.returnTo === null ? null
       : remaining.find((item) => item.id === tab?.returnTo)?.id ?? remaining.find((item) => !item.draft)?.id;
     setTabs((current) => current.filter((item) => item.id !== id));
-    const partner = pair?.first === id ? pair.second : pair?.second === id ? pair.first : null;
+    const partner = layout?.ids.includes(id) ? layout.ids.find(other => other !== id && !removing.includes(other)) : null;
     setSelected((current) => current === id ? partner ?? fallback ?? null : current);
     if (selected === id && !partner) window.requestAnimationFrame(() => {
       const trigger = tab?.draft ? draftTrigger.current : null;
@@ -192,16 +213,20 @@ function App() {
 
   const preferences = useHostPreferences();
   const { connected } = preferences;
-  const updateTab = useCallback((id: string, status: Status, hostId?: string, jump?: JumpSession) => {
+  const updateTab = useCallback((id: string, status: Status, hostId?: string, jump?: JumpSession, recoveryLabel?: string) => {
     if (status.type === 'ready' && hostId) connected(hostId);
-    if (status.type !== 'ready') setPair((current) => current && (current.first === id || current.second === id) ? null : current);
+    if (status.type !== 'ready' && !recoveryLabel) setLayout(current => {
+      if (!current?.ids.includes(id)) return current;
+      const ids = current.ids.filter(member => member !== id);
+      return ids.length < 2 ? null : { ids, axis: current.axis };
+    });
     setTabs((current) => current.map((tab) => {
       if (tab.id !== id) return tab;
       const title = tab.host?.name ?? ('address' in status ? addressLabel(status.address) : tab.title);
       const draft = tab.draft && status.type === 'idle';
-      if (tab.status === status.type && tab.title === title && tab.draft === draft) return tab;
+      if (tab.status === status.type && tab.title === title && tab.draft === draft && tab.recoveryLabel === recoveryLabel && (status.type !== 'ready' || status.id === tab.sessionId)) return tab;
       const initial = !tab.host && 'address' in status ? status.address : tab.initial;
-      return { ...tab, jump: status.type === 'preparing' ? jump : tab.jump, status: status.type, sessionId: status.type === 'ready' ? status.id : undefined, title, draft, initial };
+      return { ...tab, recoveryLabel, jump: status.type === 'preparing' ? jump : tab.jump, status: status.type, sessionId: status.type === 'ready' ? status.id : undefined, title, draft, initial };
     }));
   }, [connected]);
 
@@ -290,8 +315,10 @@ function App() {
         {visibleTabs.map((tab, index) => <SessionTab key={tab.id} id={tab.id} title={tab.title} selected={selected === tab.id}
           target={tab.target}
           split={currentSession && currentSession.id !== tab.id && tab.status === 'ready' && !removing.includes(tab.id) && !blocked
-            ? (axis) => { if (!pair) setRatio(50); setPair({ first: currentSession.id, second: tab.id, axis }); setSelected(tab.id); } : undefined}
-          state={labels[tab.status]} tone={tone(tab.status)} buttons={tabButtons.current} closing={removing.includes(tab.id)}
+            ? axis => { arrange(currentSession.id, tab.id, axis); setSelected(tab.id); } : undefined}
+          addPane={layout && layout.ids.length < 4 && !layout.ids.includes(tab.id) && tab.status === 'ready' && !removing.includes(tab.id) && !blocked
+            ? () => { setLayout({ axis: layout.axis, ids: [...layout.ids, tab.id] }); setSelected(tab.id); } : undefined}
+          state={tab.recoveryLabel ?? labels[tab.status]} tone={tab.recoveryLabel ? 'wait' : tone(tab.status)} buttons={tabButtons.current} closing={removing.includes(tab.id)}
           left={visibleTabs[index - 1]?.id} right={visibleTabs[index + 1]?.id} move={(to) => moveTab(tab.id, to)}
           rename={(alias) => setTabs((current) => current.map((entry) => entry.id === tab.id ? { ...entry, alias: alias || undefined } : entry))}
           canCopy={desktop && !blocked && tabs.length < MAX_TABS && !removing.includes(tab.id)} copy={() => openTab(tab.host, tab.initial, tab.jump ? 'options' : undefined, tab.jump)}
@@ -304,21 +331,22 @@ function App() {
       <button type="button" className="chrome-button" aria-label="终端外观" disabled={blocked} aria-haspopup="dialog" title="终端外观" onClick={() => setPanel('appearance')}><Icon name="computer" /></button>
       <WindowControls />
     </header>
-    {panel === 'commands' && <CommandPalette hosts={hosts} tabs={visibleTabs.filter((tab) => !removing.includes(tab.id)).map((tab) => ({ id: tab.id, title: tab.title, state: labels[tab.status] }))}
+    {panel === 'commands' && <CommandPalette hosts={hosts} tabs={visibleTabs.filter((tab) => !removing.includes(tab.id)).map((tab) => ({ id: tab.id, title: tab.title, state: tab.recoveryLabel ?? labels[tab.status] }))}
       navigate={(next) => { navigate(next); tabButtons.current.get(next === 'sftp' ? 'sftp' : 'hosts')?.focus(); }} select={setSelected}
       templates={() => setPanel('templates')} connect={desktop && tabs.length < MAX_TABS ? openTab : undefined} settings={() => setPanel('settings')} appearance={() => setPanel('appearance')} close={() => setPanel(null)} />}
-    {panel === 'templates' && <WorkspaceTemplates hosts={hosts} pair={pair} ratio={ratio} close={() => setPanel(null)}
+    {panel === 'templates' && <WorkspaceTemplates hosts={hosts} layout={layout} width={width} height={height} close={() => setPanel(null)}
       panes={visibleTabs.map(tab => ({ ...tab, available: tab.status === 'ready' && !removing.includes(tab.id) }))}
       connect={desktop && tabs.length < MAX_TABS ? host => openTab(host, undefined, 'options') : undefined}
-      apply={(layout, size, aliases) => {
+      apply={(layout, width, height, aliases) => {
         setTabs(current => current.map(tab => aliases.has(tab.id) ? { ...tab, alias: aliases.get(tab.id) } : tab));
-        setPair(layout);
-        setRatio(size);
-        setSelected(layout.first);
+        setLayout(layout);
+        setWidth(width);
+        setHeight(height);
+        setSelected(layout.ids[0]!);
       }} />}
     {panel === 'settings' && <SettingsDialog display={display} preferences={preferences} mac={mac} appearance={() => setPanel('appearance')} close={() => setPanel(null)} />}
     {panel === 'appearance' && <AppearanceDialog value={appearance} apply={setAppearance} close={() => setPanel(null)} />}
-    <section className="session-area" aria-label="会话工作区" data-split={split?.axis}>
+    <section className="session-area" aria-label="会话工作区" data-split={zoomed ? undefined : grid ? 'grid' : split?.axis} data-count={split?.ids.length}>
       <div className="library-workspace" role="tabpanel" id="panel-library" aria-labelledby="tab-hosts" hidden={!showLibrary}>
         <HostLibrary ref={setHostActions} hosts={hosts} setHosts={setHosts} preferences={preferences} onEditorChange={setEditingHost} desktop={desktop} view={view} navigate={navigate} snippets={<SnippetsView {...snippetStore} />} logs={<SessionLogs desktop={desktop} />}
           forwarding={showLibrary && <Forwarding hosts={() => navigate('hosts')} sessions={visibleTabs.flatMap((tab, i) => tab.sessionId && !removing.includes(tab.id)
@@ -331,23 +359,29 @@ function App() {
         navigate('hosts');
         tabButtons.current.get('hosts')?.focus();
       }} />
-      {pair && <SplitDivider axis={pair.axis} visible={!!split} ratio={ratio} setRatio={setRatio} />}
+      {split && !zoomed && (grid || split.axis === 'row') && <SplitDivider axis="row" label={grid ? '调整分屏列宽' : '调整分屏比例'} ratio={width} setRatio={setWidth} />}
+      {split && !zoomed && (grid || split.axis === 'column') && <SplitDivider axis="column" label={grid ? '调整分屏行高' : '调整分屏比例'} ratio={height} setRatio={setHeight} />}
       {tabs.map((tab) => <SessionPane key={tab.id} systemLayout={systemLayout} appearance={appearance} tab={tab} active={selected === tab.id} panes={panes.current} updateTab={updateTab}
         jumpSessions={jumpSessions.filter(jump => jump.sessionId !== tab.sessionId)}
-        tabNumber={workspaceTabs.indexOf(tab.id) - 1} position={split?.first === tab.id ? 'first' : split?.second === tab.id ? 'second' : undefined}
-        activate={() => setSelected(tab.id)} exitSplit={() => { setPair(null); setSelected(tab.id); }}
+        tabNumber={workspaceTabs.indexOf(tab.id) - 1} position={split && (!zoomed || selected === tab.id) ? positions[split.ids.indexOf(tab.id)] : undefined}
+        zoomed={zoomed} toggleZoom={() => {
+          if (!split) return;
+          setSelected(tab.id);
+          setLayout({ ...split, zoom: zoomed ? undefined : tab.id });
+        }}
+        activate={() => setSelected(tab.id)} exitSplit={() => { setLayout(null); setSelected(tab.id); }}
         draftMount={draftMount} takePreparedConnection={takePreparedConnection} snippets={snippetStore.snippets} onManageSnippets={() => navigate('snippets')}
         openFiles={openFiles} filesAvailable={!draft && !editingHost} closeTab={() => { void removeTab(tab.id); }} removing={removing.includes(tab.id)} />)}
     </section>
   </main>;
 }
 
-function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, active, position, activate, exitSplit, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable }: {
+function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, active, position, zoomed, toggleZoom, activate, exitSplit, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable }: {
   appearance: Appearance;
   systemLayout: SystemLayout;
   jumpSessions: (JumpSession & { number: number })[];
-  tabNumber: number; position?: 'first' | 'second'; activate: () => void; exitSplit: () => void;
-  tab: Tab; active: boolean; panes: Map<string, Pick<SshWorkspace, 'close'>>; updateTab: (id: string, status: Status, hostId?: string, jump?: JumpSession) => void;
+  tabNumber: number; position?: typeof positions[number]; zoomed: boolean; toggleZoom: () => void; activate: () => void; exitSplit: () => void;
+  tab: Tab; active: boolean; panes: Map<string, Pick<SshWorkspace, 'close'>>; updateTab: (id: string, status: Status, hostId?: string, jump?: JumpSession, recoveryLabel?: string) => void;
   takePreparedConnection: (id: string) => SavedConnection | undefined;
   draftMount: HTMLElement | null; snippets: Snippet[]; onManageSnippets: () => void; closeTab: () => void; removing: boolean;
   openFiles: (host: HostProfile) => void; filesAvailable: boolean;
@@ -421,7 +455,29 @@ function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, a
   const activeRef = useRef(active);
   activeRef.current = active;
 
+  const [retry, setRetry] = useState<Retry>();
+  const [recovery] = useState(() => new Recovery(setRetry));
+  const [automatic, setAutomatic] = useState(false);
+  const [interruption, setInterruption] = useState<string>();
+  const [recoveryNotice, setRecoveryNotice] = useState('');
+  const canRecover = host && useStored && !needsPassphrase && !tab.jump;
+
+  function connectStored(jump?: JumpSession) {
+    if (host && useStored && !needsPassphrase && !connection.current) {
+      void startConnection({ type: 'saved', jump, hostId: host.id, address: host, authMethod: host.authMethod, recordLog: false, loadAuth: async () => null });
+    }
+  }
+
   const setSessionStatus = useCallback((next: Status) => {
+    const previous = recovery.retry;
+    const wasAutomatic = recovery.enabled;
+    if (next.type === 'error' && recovery.ready && next.retryable) setInterruption(new Date().toLocaleTimeString());
+    recovery.observe(next, () => connectStored());
+    if (recovery.retry) setMonitorExpanded(false);
+    setAutomatic(recovery.enabled);
+    if (next.type === 'ready' && previous) setRecoveryNotice(`已重新连接（第 ${previous.number} 次），未重放输入。请核对上次操作结果。`);
+    else if (wasAutomatic && !recovery.retry && next.type === 'error') setRecoveryNotice('自动重连已停止，请检查连接后手动重试。');
+    else setRecoveryNotice('');
     if (next.type !== 'preparing' && next.type !== 'connecting') {
       const now = performance.now();
       setFinishedAt(previous => previous ?? now);
@@ -439,18 +495,23 @@ function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, a
     if (next.type !== 'preparing' && next.type !== 'connecting' && next.type !== 'unknownHost') connection.current = null;
     if (next.type === 'ready' || next.type === 'hostKeyChanged' || next.type === 'cancelled') setSecretVersion((value) => value + 1);
     setStatus(next);
-    updateTab(id, next, host?.id, connection.current?.jump);
-  }, [id, updateTab, host?.id]);
+    updateTab(id, next, host?.id, connection.current?.jump, recovery.label);
+  }, [id, updateTab, host, recovery]);
 
   const closeSession = useCallback(async () => {
+    if (recovery.retry && recovery.retry.phase !== 'connecting' && host) {
+      recovery.stop();
+      setSessionStatus({ type: 'error', address: host, message: '网络中断，已取消自动重连。' });
+    } else recovery.stop();
     if (workspace.current) return workspace.current.close();
     if (connection.current) setSessionStatus({ type: 'cancelled', address: connection.current.address });
     return true;
-  }, [setSessionStatus]);
+  }, [setSessionStatus, recovery, host]);
 
   useEffect(() => {
     panes.set(id, { close: closeSession });
     return () => {
+      recovery.stop();
       panes.delete(id);
       connection.current = null;
       workspace.current?.dispose();
@@ -460,6 +521,7 @@ function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, a
 
   async function startConnection(next: Connection, fingerprint: string | null = null) {
     setLogWarning('');
+    setRecoveryNotice('');
     setStages([{ stage: 'prepare', time: performance.now() }]);
     setFinishedAt(undefined);
     if (fingerprint === null) setAttempt(count => count + 1);
@@ -604,7 +666,7 @@ function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, a
       </div>
   </DismissibleDrawer>;
 
-  const showTransition = !hasHistory && (connecting || checkingFingerprint || connectionError || status.type === 'cancelled');
+  const showTransition = !retry && !hasHistory && (connecting || checkingFingerprint || connectionError || status.type === 'cancelled');
   const showTools = !position && !tab.draft && toolsOpen && !monitorExpanded && !showTransition;
   const showMonitor = monitorOpen && !position;
   const canShowSystem = hasHistory && !position && !monitorExpanded;
@@ -616,10 +678,13 @@ function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, a
       systemLayout.toggle();
       requestAnimationFrame(() => (expandSystem.current ?? searchInput.current)?.focus());
     }} />}
-    {position && <div className="split-heading" data-active={active}>
+    {position && <div className="split-heading" data-active={active} onDoubleClick={event => {
+      if (!(event.target as HTMLElement).closest('button')) { toggleZoom(); workspace.current?.focus(); }
+    }}>
       <small>标签 {tabNumber}</small>
       <strong title={activeAddress && `${activeAddress.username}@${addressLabel(activeAddress)}`}>{tab.alias ?? tab.title}</strong>
-      <button type="button" onClick={exitSplit} title="退出分屏，保留两个连接"><Icon name="maximize" size={13} />退出分屏</button>
+      <button type="button" onClick={() => { toggleZoom(); workspace.current?.focus(); }} aria-label={zoomed ? '还原分屏' : '放大当前终端'} title={zoomed ? '还原分屏' : '放大当前终端'}><Icon name="maximize" size={13} />{zoomed && '还原'}</button>
+      <button type="button" onClick={exitSplit} title="退出分屏，保留所有连接">退出分屏</button>
     </div>}
     <div className={`session-grid${showMonitor ? ' monitor-open' : ''}${showMonitor && monitorExpanded ? ' monitor-expanded' : ''}${showTools ? ' terminal-tools-open' : ''}`}>
       {tab.draft ? draftMount && createPortal(connectionDrawer, draftMount) : connectionDrawer}
@@ -637,7 +702,7 @@ function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, a
         event.stopPropagation();
         sftpButton.current.focus();
       }}>
-        {!tab.draft && !showTransition && <div className="terminal-toolbar">
+        {!tab.draft && !showTransition && !retry && <div className="terminal-toolbar">
           {searchOpen ? <div className="terminal-search" role="search" aria-label="终端输出" onKeyDown={(event) => {
             if (event.nativeEvent.isComposing || event.key !== 'Escape') return;
             event.preventDefault();
@@ -660,6 +725,9 @@ function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, a
           <span className={`status ${tone(status.type)}`} role="status"><span className="status-dot" />{labels[status.type]}</span>
           <span className="terminal-route" title={route}>{route}</span>
           <div className="terminal-actions">
+            {canRecover && status.type === 'ready' && <button type="button" className="terminal-button auto-retry" aria-label="自动重连" aria-pressed={automatic}
+              title={`${automatic ? '关闭' : '开启'}本标签自动重连 · 仅网络中断时尝试，不恢复进程、日志或命令`}
+              onClick={() => { recovery.enabled = !automatic; setAutomatic(!automatic); }}><Icon name="refresh" size={15} /><span>{automatic ? '自动重连开' : '自动重连关'}</span></button>}
             {status.type === 'ready' && !position && <button className="terminal-button" type="button" aria-label="命令输入" title="命令输入与智能补全" onClick={() => commandInput.current?.toggle()}><Icon name="terminal" size={16} /></button>}
             {hasHistory && <button ref={searchButton} className="terminal-button" type="button" aria-label="查找终端输出" aria-keyshortcuts={mac ? 'Meta+F' : 'Control+Shift+F'}
               title={`查找终端输出（${mac ? '⌘F' : 'Ctrl+Shift+F'}）`} onClick={openSearch}><Icon name="search" size={16} /></button>}
@@ -667,17 +735,17 @@ function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, a
               aria-keyshortcuts="Control+Shift+F6" title="打开 SFTP（Ctrl+Shift+F6 聚焦）" onClick={() => openFiles(host)}><Icon name="folder" size={15} />打开 SFTP</button>}
             {!busy && !checkingFingerprint && !removing && <button className="terminal-button reconnect-action" type="button" onClick={() => setReconnect(true)}>重新连接</button>}
             {hasHistory && !busy && !removing && host && useStored && !needsPassphrase && ['closed', 'disconnected', 'error'].includes(status.type) &&
-              <button className="terminal-button" type="button" disabled={jumpLost} title={jumpLost ? '跳板已失效，请通过“重新连接”更改跳板。' : '新建会话，不恢复远端进程或日志授权'} onClick={() => {
-                if (!connection.current) void startConnection({ type: 'saved', jump: tab.jump, hostId: host.id, address: host, authMethod: host.authMethod, recordLog: false, loadAuth: async () => null });
-              }}>用已存凭据重连</button>}
+              <button className="terminal-button" type="button" disabled={jumpLost} title={jumpLost ? '跳板已失效，请通过“重新连接”更改跳板。' : '新建会话，不恢复远端进程或日志授权'} onClick={() => connectStored(tab.jump)}>用已存凭据重连</button>}
             {status.type === 'closeFailed' && <button className="terminal-button" type="button" onClick={() => { void closeSession(); }}>重试关闭</button>}
             {!position && !toolsOpen && <button className="terminal-button" type="button" aria-label="终端侧栏" title="打开终端侧栏" onClick={() => setToolsOpen(true)}><Icon name="panel" /></button>}
           </div>
           </>}
         </div>}
         {logWarning && <div className="terminal-log-warning" role="alert"><span>{logWarning}</span><button className="terminal-button" type="button" onClick={() => setLogWarning('')}>知道了</button></div>}
+        {recoveryNotice && <div className="terminal-log-warning" role="status"><span>{recoveryNotice}</span><button type="button" className="terminal-button" onClick={() => setRecoveryNotice('')}>知道了</button></div>}
         <div className="terminal-body" style={{ backgroundColor: terminalOptions(appearance).theme.background }}>
-          <div className="terminal-mount" ref={terminalHost} inert={showTransition} />
+          <div className="terminal-mount" ref={terminalHost} inert={showTransition || !!retry} />
+          {retry && <RecoveryCard key={retry.number} retry={retry} cancel={() => void closeSession()} now={() => recovery.now()} />}
           {ended && !drawerVisible && <p className="terminal-ended" role="status">{ended}</p>}
           {showTransition && activeAddress && <ConnectionTransition id={id} title={host?.name ?? 'SSH 连接'} address={activeAddress}
             status={status} stages={stages} finishedAt={finishedAt} attempt={attempt} active={active} removing={removing} close={closeTab}
@@ -686,7 +754,7 @@ function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, a
               setReconnect(true);
             }}
             confirm={(fingerprint) => { if (connection.current) void startConnection(connection.current, fingerprint); }} />}
-          {hasHistory && connectionError && !drawerVisible && <div className="terminal-connection-error"><ConnectionError status={status} /></div>}
+          {hasHistory && connectionError && !retry && !drawerVisible && <div className="terminal-connection-error"><ConnectionError status={status} /></div>}
           {overflow && <div className="input-notice" role="alert">
             <span>输入过大或缓冲已满，本次输入未发送。请等待后分段重试。</span>
             <button type="button" onClick={() => workspace.current?.dismissOverflow()}>知道了</button>
@@ -710,6 +778,11 @@ function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, a
           {tab.jump && <p className="hint">{route}。关闭跳板会同时断开本会话。SFTP 不沿用此路由。</p>}
           <p className={`status ${tone(status.type)}`} role="status"><span className="status-dot" />{labels[status.type]}</p>
           <p className="hint">{mac ? '⌘C 复制 · ⌘V 粘贴 · Ctrl+C 中断' : 'Ctrl+C 复制选区或中断 · Ctrl+V 粘贴'}</p>
+          {status.type === 'ready' && <>
+            <p className="hint">{route} · 保活 {keepaliveOptions[status.keepalive]} · 自动重连{automatic ? '开启' : '关闭'}</p>
+            {finishedAt !== undefined && <OnlineDuration key={status.id} since={finishedAt} />}
+          </>}
+          {interruption && <p className="hint">最近网络中断 {interruption}</p>}
           {hasHistory && duration !== undefined && <p className="hint">第 {attempt} 次连接 · 建立耗时 {duration} ms</p>}
           {hasHistory && status.type === 'error' && <p className="hint">会话在就绪后中断。重连前请核对上次操作是否完成，避免重复执行。</p>}
           {hasHistory && <button className="terminal-button" type="button" title="保留光标所在行，不影响远端和会话日志" onClick={() => { if (searchOpen) closeSearch(); workspace.current?.clearBuffer(); }}>清空滚动缓冲</button>}

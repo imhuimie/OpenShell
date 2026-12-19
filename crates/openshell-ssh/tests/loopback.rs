@@ -458,6 +458,9 @@ impl server::Handler for Handler {
         if data == b"eof" {
             session.eof(channel)?;
             session.exit_status_request(channel, 23)
+        } else if data == b"exit-status" {
+            session.exit_status_request(channel, 23)?;
+            session.data(channel, b"finished".as_slice())
         } else if data == b"close" {
             session.close(channel)
         } else {
@@ -1748,6 +1751,41 @@ async fn server_must_confirm_both_requests() {
             server.event(Event::Shell(0)).await;
         }
         server.event(Event::Disconnected(0)).await;
+    }
+}
+
+#[tokio::test]
+async fn retryable_only_when_tcp_breaks_without_a_remote_exit() {
+    for remote_exit in [false, true] {
+        let server = Server::start(Shell::Echo, None).await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut endpoint = server.endpoint.clone();
+        endpoint.port = listener.local_addr().unwrap().port();
+        let port = server.endpoint.port;
+        let relay = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut target = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+        });
+        let trust = HostTrust::Known(server.fingerprint.clone());
+        let mut session = within(open(endpoint, password(), SIZE, trust))
+            .await
+            .unwrap();
+        output(&mut session, b"ready").await;
+        if remote_exit {
+            session.write(b"exit-status").await.unwrap();
+            output(&mut session, b"finished").await;
+        }
+        relay.abort();
+        let result = within(session.next()).await;
+        if remote_exit {
+            assert_eq!(result, Ok(SessionEvent::Closed(Some(23))));
+        } else {
+            assert_eq!(result, Err(Error::NetworkInterrupted));
+        }
+        within(session.close()).await;
     }
 }
 

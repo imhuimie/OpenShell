@@ -139,7 +139,7 @@ pub(crate) enum Event {
     UnknownHost { fingerprint: String },
     HostKeyChanged { expected: String, actual: String },
     Closed { code: Option<u32> },
-    Error { message: String },
+    Error { message: String, retryable: bool },
     LogWarning { message: String },
 }
 
@@ -353,6 +353,7 @@ fn start_session(
     }
 
     tauri::async_runtime::spawn(async move {
+        let direct = options.route.is_none();
         let parent = options
             .route
             .as_ref()
@@ -361,7 +362,12 @@ fn start_session(
         let operation = async {
             let (endpoint, mut auth) = match resolve.await {
                 Ok(connection) => connection,
-                Err(message) => return Some(Event::Error { message }),
+                Err(message) => {
+                    return Some(Event::Error {
+                        message,
+                        retryable: false,
+                    });
+                }
             };
             let trust = match shared.trust.lock().unwrap().prepare_via(
                 &endpoint,
@@ -377,7 +383,10 @@ fn start_session(
                             passphrase.zeroize();
                         }
                     }
-                    return Some(Event::Error { message });
+                    return Some(Event::Error {
+                        message,
+                        retryable: false,
+                    });
                 }
             };
             let receivers = Receivers {
@@ -398,7 +407,10 @@ fn start_session(
         };
         cancel.cancel();
         shared.entries.lock().unwrap().remove(&id);
-        if let Some(event) = result {
+        if let Some(mut event) = result {
+            if let Event::Error { retryable, .. } = &mut event {
+                *retryable &= direct;
+            }
             let _ = on_event.send(event);
         }
     });
@@ -576,11 +588,12 @@ async fn run(
             }
             Err(ssh::Error::SetupTimeout) => {
                 return Some(Event::Error {
+                    retryable: false,
                     message: format!(
                         "SSH 连接超时（{} 秒）。请检查当前阶段，或在连接设置中延长时限。",
                         setup_timeout.duration().as_secs()
                     ),
-                })
+                });
             }
             Err(error) => return Some(ssh_error(error)),
         };
@@ -703,6 +716,7 @@ fn ssh_error(error: ssh::Error) -> Event {
             Event::HostKeyChanged { expected, actual }
         }
         other => Event::Error {
+            retryable: other.retryable(),
             message: other.to_string(),
         },
     }
@@ -710,6 +724,7 @@ fn ssh_error(error: ssh::Error) -> Event {
 
 fn message(text: &str) -> Event {
     Event::Error {
+        retryable: false,
         message: text.to_owned(),
     }
 }
@@ -727,6 +742,19 @@ mod tests {
             .unwrap(),
             serde_json::json!({ "type": "progress", "stage": "requestPty" })
         );
+    }
+
+    #[test]
+    fn retryable_is_explicit_on_error_events() {
+        for (event, expected) in [
+            (ssh_error(ssh::Error::NetworkInterrupted), true),
+            (ssh_error(ssh::Error::AuthenticationRejected), false),
+            (message("SSH 网络连接中断。"), false),
+        ] {
+            let value = serde_json::to_value(event).unwrap();
+            assert_eq!(value["type"], "error");
+            assert_eq!(value["retryable"], expected);
+        }
     }
 
     #[test]

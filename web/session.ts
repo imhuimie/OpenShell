@@ -1,6 +1,6 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { FitAddon } from '@xterm/addon-fit';
-import { hostKeepalive, readKeepalive, readSetupTimeout } from './keepalive';
+import { hostKeepalive, readKeepalive, readSetupTimeout, type Keepalive } from './keepalive';
 import { SearchAddon } from '@xterm/addon-search';
 import { terminalOptions, type Appearance } from './terminal-appearance';
 import { Terminal } from '@xterm/xterm';
@@ -29,16 +29,16 @@ type SessionEvent =
   | { type: 'unknownHost'; fingerprint: string }
   | { type: 'hostKeyChanged'; expected: string; actual: string }
   | { type: 'closed'; code: number | null }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string; retryable: boolean };
 
 export type Status =
   | { type: 'idle' }
   | { type: 'preparing' | 'connecting' | 'closing'; address: Address }
-  | { type: 'ready'; address: Address; id: string }
+  | { type: 'ready'; address: Address; id: string; keepalive: Keepalive }
   | { type: 'closeFailed'; address: Address; message: string }
   | { type: 'cancelled' | 'disconnected'; address: Address }
   | { type: 'closed'; address: Address; code: number | null }
-  | { type: 'error'; address: Address; message: string }
+  | { type: 'error'; address: Address; message: string; retryable?: boolean }
   | { type: 'unknownHost'; address: Address; fingerprint: string }
   | { type: 'hostKeyChanged'; address: Address; expected: string; actual: string };
 
@@ -97,6 +97,7 @@ type Session = {
   outputPending: boolean;
   terminalFailure?: string;
   wasReady: boolean;
+  keepalive: Keepalive;
 };
 
 export class SshWorkspace {
@@ -212,8 +213,10 @@ export class SshWorkspace {
   async connect(connection: Connection, confirmedFingerprint: string | null) {
     if (this.session || this.disposed) return;
     const { address } = connection;
+    const hostId = connection.type === 'saved' ? connection.hostId : undefined;
+    const keepalive = (hostId ? hostKeepalive(hostId) : undefined) ?? readKeepalive();
     const session: Session = {
-      id: crypto.randomUUID(), address, phase: 'preparing', registration: null, lastSize: null,
+      id: crypto.randomUUID(), address, keepalive, phase: 'preparing', registration: null, lastSize: null,
       resizing: false, input: new InputBuffer(), inputTimer: null, outputPending: false, wasReady: false,
     };
     this.session = session;
@@ -239,15 +242,13 @@ export class SshWorkspace {
       session.phase = 'connecting';
       this.showStatus({ type: 'connecting', address });
       const onEvent = new Channel<SessionEvent>((event) => this.receive(session, event));
-      const hostId = connection.type === 'saved' ? connection.hostId : undefined;
-      const override = hostId ? hostKeepalive(hostId) : undefined;
       const setupTimeout = (hostId ? readSetupTimeout(hostId) : undefined) ?? readSetupTimeout() ?? 'standard';
       session.registration = invoke<void>(connectionArgs.command, {
         id: session.id,
         request: {
           ...connectionArgs.request, size, confirmedFingerprint, setupTimeout,
           ...(connection.jump && { jumpSessionId: connection.jump.sessionId }),
-          recordLog: connection.recordLog, keepalive: override ?? readKeepalive(),
+          recordLog: connection.recordLog, keepalive,
         },
         onEvent,
       });
@@ -278,7 +279,7 @@ export class SshWorkspace {
         session.wasReady = true;
         this.terminalUsed = true;
         this.terminal.options.disableStdin = false;
-        this.showStatus({ type: 'ready', address, id: session.id });
+        this.showStatus({ type: 'ready', address, id: session.id, keepalive: session.keepalive });
         this.focus();
         this.measure();
         break;

@@ -204,6 +204,7 @@ pub enum Error {
     Connect(ErrorKind),
     SetupTimeout,
     Transport,
+    NetworkInterrupted,
     InvalidPrivateKey,
     NoModernRsaSignature,
     AuthenticationRejected,
@@ -232,6 +233,7 @@ impl fmt::Display for Error {
             Self::Connect(kind) => write!(f, "Could not open the SSH socket: {kind}"),
             Self::SetupTimeout => f.write_str("SSH session setup timed out"),
             Self::Transport => f.write_str("SSH transport failed"),
+            Self::NetworkInterrupted => f.write_str("SSH 网络连接中断。"),
             Self::InvalidPrivateKey => {
                 f.write_str("Could not decode the SSH private key or passphrase")
             }
@@ -257,9 +259,64 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+fn network_error(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NetworkDown
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::HostUnreachable
+            | ErrorKind::TimedOut
+            | ErrorKind::BrokenPipe
+            | ErrorKind::UnexpectedEof
+    )
+}
+
+impl Error {
+    pub fn retryable(&self) -> bool {
+        match self {
+            Self::Connect(kind) => *kind == ErrorKind::ConnectionRefused || network_error(*kind),
+            Self::NetworkInterrupted => true,
+            _ => false,
+        }
+    }
+}
+
 impl From<russh::Error> for Error {
-    fn from(_: russh::Error) -> Self {
-        Self::Transport
+    fn from(error: russh::Error) -> Self {
+        match error {
+            russh::Error::KeepaliveTimeout => Self::NetworkInterrupted,
+            russh::Error::IO(error) if network_error(error.kind()) => Self::NetworkInterrupted,
+            _ => Self::Transport,
+        }
+    }
+}
+
+#[test]
+fn retryable_requires_a_specific_network_failure() {
+    assert!(Error::Connect(ErrorKind::ConnectionRefused).retryable());
+    assert!(Error::Connect(ErrorKind::NetworkUnreachable).retryable());
+    assert!(Error::from(russh::Error::KeepaliveTimeout).retryable());
+    assert!(Error::from(russh::Error::IO(ErrorKind::ConnectionReset.into())).retryable());
+    for error in [
+        Error::Connect(ErrorKind::InvalidInput),
+        Error::from(russh::Error::IO(ErrorKind::InvalidData.into())),
+        Error::from(russh::Error::Disconnect),
+        Error::from(russh::Error::SendError),
+        Error::SetupTimeout,
+        Error::InvalidPrivateKey,
+        Error::AuthenticationRejected,
+        Error::SessionClosed,
+        Error::UnknownHost {
+            fingerprint: String::new(),
+        },
+        Error::HostKeyChanged {
+            expected: String::new(),
+            actual: String::new(),
+        },
+    ] {
+        assert!(!error.retryable(), "{error:?}");
     }
 }
 
@@ -377,6 +434,8 @@ pub struct Session {
     fingerprint: String,
     early_output: VecDeque<Vec<u8>>,
     exit_status: Option<u32>,
+    remote_ended: bool,
+    ending_client: Option<client::Handle<HostVerifier>>,
     closed: watch::Sender<bool>,
     _transport: TransportGuard,
 }
@@ -668,6 +727,8 @@ async fn open_session(
         fingerprint,
         early_output: VecDeque::new(),
         exit_status: None,
+        remote_ended: false,
+        ending_client: None,
         closed,
         _transport: transport,
     };
@@ -708,6 +769,7 @@ impl Session {
                 Some(ChannelMsg::ExitStatus { exit_status }) => {
                     self.exit_status = Some(exit_status)
                 }
+                Some(ChannelMsg::ExitSignal { .. } | ChannelMsg::Eof) => self.remote_ended = true,
                 Some(ChannelMsg::Close) | None => return Err(Error::SessionClosed),
                 _ => {}
             }
@@ -753,11 +815,27 @@ impl Session {
                 Some(ChannelMsg::ExitStatus { exit_status }) => {
                     self.exit_status = Some(exit_status)
                 }
-                Some(ChannelMsg::Close) | None => {
+                Some(ChannelMsg::ExitSignal { .. } | ChannelMsg::Eof) => self.remote_ended = true,
+                end @ (Some(ChannelMsg::Close) | None) => {
+                    // Only the russh task knows why the sender vanished; batching may cancel next().
+                    if end.is_none()
+                        && self.jump_host.is_some()
+                        && !self.remote_ended
+                        && self.exit_status.is_none()
+                    {
+                        if self.ending_client.is_none() {
+                            self.ending_client = self.monitor.take_client().await;
+                        }
+                        if let Some(client) = &mut self.ending_client {
+                            let result = client.await;
+                            self.closed.send_replace(true);
+                            result?;
+                            return Ok(SessionEvent::Closed(None));
+                        }
+                    }
                     self.closed.send_replace(true);
                     return Ok(SessionEvent::Closed(self.exit_status));
                 }
-                // EOF only closes the remote output direction; exit status and close can still follow.
                 _ => {}
             }
         }

@@ -55,7 +55,6 @@ export function CommandInput({ ref, snippets, send, focusTerminal }: {
   function accept(value: string) {
     edit(value, false);
     input.current?.focus();
-    requestAnimationFrame(() => input.current?.setSelectionRange(value.length, value.length));
   }
   useImperativeHandle(ref, () => ({
     toggle() {

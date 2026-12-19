@@ -21,7 +21,9 @@ async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'libra
       path, parent: null, truncated: false,
       entries: names.map((name) => ({ name, kind: 'file', size: 32, modified: null })),
     });
-    Object.assign(window, { openshellCalls: calls, isTauri: true, __TAURI_INTERNALS__: {
+    const channels: ((message: unknown) => void)[] = [];
+    const faults: unknown[] = [];
+    Object.assign(window, { channels, faults, openshellCalls: calls, isTauri: true, __TAURI_INTERNALS__: {
       metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
       transformCallback(callback: (data: unknown) => void) { callbacks.set(++nextCallback, callback); return nextCallback; },
       unregisterCallback(id: number) { callbacks.delete(id); },
@@ -65,6 +67,13 @@ async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'libra
           case 'ssh_connect':
           case 'ssh_connect_saved': {
             const emit = callbacks.get(args.onEvent.id)!;
+            const fault = faults.shift();
+            let index = fault ? 1 : 2;
+            channels.push(message => emit({ index: index++, message }));
+            if (fault) {
+              emit({ index: 0, message: fault });
+              return;
+            }
             if (scenario === 'library' && args.request.jumpSessionId && !args.request.confirmedFingerprint) {
               emit({ index: 0, message: { type: 'progress', stage: 'openJumpChannel' } });
               emit({ index: 1, message: { type: 'progress', stage: 'handshake' } });
@@ -350,6 +359,120 @@ for (const scenario of ['interrupted', 'exit'] as const) test(`就绪后区分�
   expect(await calls(page, 'ssh_connect_saved')).toHaveLength(2);
   expect(await calls(page, 'ssh_input')).toHaveLength(0);
   expect(errors).toEqual([]);
+});
+
+const networkFailure = { type: 'error', message: '传输已中断', retryable: true };
+
+async function interrupt(page: Page, channel = 0, event: object = networkFailure, faults: object[] = []) {
+  await page.evaluate(({ channel, event, faults }) => {
+    const mock = window as unknown as { channels: ((event: object) => void)[]; faults: object[] };
+    mock.faults.push(...faults);
+    mock.channels[channel]!(event);
+  }, { channel, event, faults });
+}
+
+test('自动重连默认关闭，恢复时换会话、不重放旧输入并忽略迟到事件', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const toggle = page.getByRole('button', { name: '自动重连', exact: true });
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+  await interrupt(page);
+  await expect(page.getByText('用已存凭据重连')).toBeVisible();
+  await page.getByText('用已存凭据重连').click();
+  await toggle.click();
+  await page.getByLabel('SSH 终端输入').press('x');
+  await expect.poll(async () => (await calls(page, 'ssh_input')).length).toBe(1);
+  await interrupt(page, 1);
+  await expect(page.getByText(/秒后重连/)).toBeVisible();
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+  await interrupt(page, 1);
+  await page.getByRole('button', { name: '会话详情' }).click();
+  await expect(page.getByText(/在线时长/)).toBeVisible();
+  const sessions = await calls(page, 'ssh_connect_saved');
+  expect(sessions).toHaveLength(3);
+  expect(new Set(sessions.map(s => s.args.id)).size).toBe(3);
+  expect(sessions[2].args.request).toMatchObject({ recordLog: false, confirmedFingerprint: null, auth: null });
+  expect(await calls(page, 'ssh_input')).toHaveLength(1);
+  expect(errors).toEqual([]);
+});
+
+test('重连倒计时关闭标签不会留后台任务，重新打开不继承授权', async ({ page }) => {
+  await page.clock.install();
+  await start(page, 'switch');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const toggle = page.getByRole('button', { name: '自动重连', exact: true });
+  await toggle.click();
+  await interrupt(page);
+  await page.getByRole('tab', { name: /等待重连/ }).press('Delete');
+  await expect(page.getByRole('tab', { name: /等待重连/ })).toHaveCount(0);
+  await page.clock.fastForward(60_000);
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(1);
+  await (await selectHost(page)).getByText('连接终端').click();
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+});
+
+test('多次网络失败有重试上限，取消后不再建连', async ({ page }) => {
+  await page.clock.install();
+  await start(page, 'switch');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const toggle = page.getByRole('button', { name: '自动重连', exact: true });
+  await toggle.click();
+  await interrupt(page);
+  await page.getByText('取消重连').click();
+  await page.clock.fastForward(40_000);
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(1);
+  await page.getByText('用已存凭据重连').click();
+  await toggle.click();
+  await interrupt(page, 1, networkFailure, Array(5).fill(networkFailure));
+  for (let n = 1; n <= 5; n++) {
+    await expect(page.getByText(new RegExp(`秒后重连.*${n}/5`))).toBeVisible();
+    await page.getByText('立即重连').click();
+  }
+  await expect(page.getByText(/自动重连已停止/)).toBeVisible();
+  await page.clock.fastForward(60_000);
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(7);
+});
+
+test('短暂恢复不重置重试预算，稳定后重置，未知指纹必须人工核验', async ({ page }) => {
+  await page.clock.install();
+  await start(page, 'switch');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const toggle = page.getByRole('button', { name: '自动重连', exact: true });
+  await toggle.click();
+  for (const channel of [0, 1]) {
+    await interrupt(page, channel);
+    await expect(page.getByText(new RegExp(`秒后重连.*${channel + 1}/5`))).toBeVisible();
+    await page.getByText('立即重连').click();
+    await expect(toggle).toBeVisible();
+  }
+  await page.clock.fastForward(31_000);
+  await interrupt(page, 2, networkFailure, [{ type: 'unknownHost', fingerprint }]);
+  await expect(page.getByText(/秒后重连.*1\/5/)).toBeVisible();
+  await page.getByText('立即重连').click();
+  await expect(page.getByRole('button', { name: '信任并重新连接' })).toBeVisible();
+  await page.clock.fastForward(60_000);
+  const sessions = await calls(page, 'ssh_connect_saved');
+  expect(sessions).toHaveLength(4);
+  expect(sessions.every(s => s.args.request?.confirmedFingerprint === null)).toBe(true);
+});
+
+test('自动重连遇指纹变更、安全错误或远程退出不再尝试', async ({ page }) => {
+  await page.clock.install();
+  await start(page, 'switch');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const toggle = page.getByRole('button', { name: '自动重连', exact: true });
+  await toggle.click();
+  await interrupt(page, 0, { type: 'closed', code: 0 });
+  await page.getByText('用已存凭据重连').click();
+  await toggle.click();
+  await interrupt(page, 1, { type: 'error', message: '网络中断', retryable: false });
+  await page.getByText('用已存凭据重连').click();
+  await toggle.click();
+  await interrupt(page, 2, networkFailure, [{ type: 'hostKeyChanged', expected: 'old-key', actual: 'new-key' }]);
+  await page.getByText('立即重连').click();
+  await expect(page.getByRole('heading', { name: '连接已阻止' })).toBeVisible();
+  await page.clock.fastForward(60_000);
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(4);
 });
 
 test('自定义命令面板快捷键，清屏和已存凭据重连不重放输入', async ({ page }) => {
@@ -971,6 +1094,96 @@ test('工作区模板恢复双分屏比例不新建连接', async ({ page }) => 
   expect(errors).toEqual([]);
 });
 
+test('四屏网络中断保留原位、限流、取消释放排队任务', async ({ page }) => {
+  await page.clock.install();
+  const errors = await start(page, 'switch');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const tabs = page.getByRole('tab', { name: `${host.name}，已连接` });
+  async function menu(n: number, name: string) {
+    await tabs.nth(n).press('Shift+F10');
+    await page.getByRole('menuitem', { name, exact: true }).click();
+  }
+  for (let n = 0; n < 3; n++) await menu(n, '复制会话');
+  await menu(0, '与当前终端左右分屏');
+  await menu(1, '加入当前分屏');
+  await menu(2, '加入当前分屏');
+  const panes = page.locator('.session-pane[data-position]');
+  await expect(panes).toHaveCount(4);
+  for (const button of await panes.getByRole('button', { name: '自动重连', exact: true }).all()) await button.click();
+  await interrupt(page);
+  const first = page.locator('[data-position=second]');
+  await first.getByText('立即重连').click();
+  await expect(first.getByRole('button', { name: '自动重连', exact: true })).toBeVisible();
+  await expect(panes).toHaveCount(4);
+  await interrupt(page, 4, networkFailure, Array(3).fill({ type: 'progress', stage: 'connectTcp' }));
+  for (const i of [1, 2, 3]) await interrupt(page, i);
+  await page.clock.fastForward(3000);
+  await expect(page.getByText(/等待重连名额/)).toHaveCount(2);
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(7);
+  await page.locator('.session-pane').filter({ hasText: '等待重连名额' }).first().getByText('取消重连').click();
+  await expect(panes).toHaveCount(3);
+  await page.locator('.session-pane').filter({ hasText: '正在重连' }).first().getByText('取消重连').click();
+  await expect(panes).toHaveCount(2);
+  await expect.poll(async () => (await calls(page, 'ssh_connect_saved')).length).toBe(8);
+  await expect(page.getByText(/等待重连名额/)).toHaveCount(0);
+  expect(await calls(page, 'ssh_input')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
+test('加入三屏和四屏、放大还原、关闭降级均保留原有 SSH 会话', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const tabs = page.getByRole('tab', { name: `${host.name}，已连接` });
+  async function menu(index: number, name: string) {
+    await tabs.nth(index).press('Shift+F10');
+    await page.getByRole('menuitem', { name, exact: true }).click();
+  }
+  for (let n = 1; n < 4; n++) {
+    await menu(n - 1, '复制会话');
+    await expect(tabs).toHaveCount(n + 1);
+  }
+  const sessions = await calls(page, 'ssh_connect_saved');
+  await menu(0, '与当前终端左右分屏');
+  await menu(1, '加入当前分屏');
+  const panes = page.locator('.session-pane[data-position]');
+  const third = page.locator('[data-position=third]');
+  await expect(panes).toHaveCount(3);
+  expect((await third.boundingBox())!.width).toBeGreaterThan((await panes.first().boundingBox())!.width);
+  await menu(2, '加入当前分屏');
+  await expect(panes).toHaveCount(4);
+  const fourth = page.locator('[data-position=fourth]');
+  expect((await third.boundingBox())!.x).toBeLessThan((await fourth.boundingBox())!.x);
+  const cols = page.getByRole('separator', { name: '调整分屏列宽' });
+  const rows = page.getByRole('separator', { name: '调整分屏行高' });
+  await cols.press('ArrowLeft');
+  await rows.press('ArrowUp');
+  await expect(cols).toHaveAttribute('aria-valuenow', '45');
+  await expect(rows).toHaveAttribute('aria-valuenow', '45');
+  for (const pane of await panes.all()) {
+    expect(await pane.evaluate(node => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight)).toBe(true);
+  }
+  await third.locator('.split-heading strong').dblclick();
+  await expect(panes).toHaveCount(1);
+  await expect(third.getByRole('button', { name: '还原分屏' })).toBeVisible();
+  await expect(third.getByLabel('SSH 终端输入')).toBeFocused();
+  await page.keyboard.press('x');
+  await expect.poll(() => calls(page, 'ssh_input')).toMatchObject([{ args: { id: sessions[1].args.id, bytes: [120] } }]);
+  await third.getByRole('button', { name: '还原分屏' }).click();
+  await expect(panes).toHaveCount(4);
+  await expect(cols).toHaveAttribute('aria-valuenow', '45');
+  await expect(rows).toHaveAttribute('aria-valuenow', '45');
+  await menu(2, '关闭标签');
+  await expect(panes).toHaveCount(3);
+  await menu(1, '关闭标签');
+  await expect(panes).toHaveCount(2);
+  await expect(page.getByRole('separator', { name: '调整分屏比例' })).toHaveAttribute('aria-valuenow', '45');
+  await panes.first().getByText('退出分屏').click();
+  await expect(panes).toHaveCount(0);
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(4);
+  expect((await calls(page, 'ssh_close')).map(c => c.args.id)).toEqual([sessions[2].args.id, sessions[1].args.id]);
+  expect(errors).toEqual([]);
+});
+
 test('两个已连接终端分屏时输入、缩放和关闭相互隔离', async ({ page }) => {
   const errors = await start(page, 'switch');
   const actions = await selectHost(page);
@@ -1333,7 +1546,12 @@ test('命令输入支持本地片段和常用命令补全，确认前不发送',
   await draft.press('ArrowDown');
   await draft.press('Tab');
   await expect(draft).toHaveValue('docker ps -a');
-  await draft.fill('检查 磁盘');
+  await draft.evaluate(async (field: HTMLTextAreaElement) => {
+    field.select();
+    await new Promise(requestAnimationFrame);
+  });
+  await page.keyboard.insertText('检查 磁盘');
+  await expect(draft).toHaveValue('检查 磁盘');
   await page.getByRole('option', { name: /df -h/ }).click();
   await expect(draft).toHaveValue('df -h /data');
   await draft.dispatchEvent('keydown', { key: 'Enter', isComposing: true });
@@ -1546,5 +1764,66 @@ test('队列摘要和异常排序区分可重试与须核对目标，重试重�
   const transfers = await calls(page, 'sftp_copy');
   expect(transfers).toHaveLength(4);
   expect(transfers.at(-1)?.args).toMatchObject({ name: files[2], conflict: 'ask' });
+  expect(errors).toEqual([]);
+});
+
+test('四屏模板按别名保留独立会话，恢复行列比例且缺少标签时不自动连接', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const tabs = page.getByRole('tab', { name: /，已连接$/ });
+  async function menu(index: number, name: string) {
+    await tabs.nth(index).press('Shift+F10');
+    await page.getByRole('menuitem', { name }).click();
+  }
+  async function rename(index: number, alias: string) {
+    await menu(index, '重命名标签');
+    const field = page.getByRole('textbox', { name: '标签名称' });
+    await field.fill(alias);
+    await field.press('Enter');
+  }
+  async function templates() {
+    await page.keyboard.press('Control+Shift+P');
+    await page.getByRole('combobox', { name: '搜索命令、标签和主机' }).fill('工作区模板');
+    await page.keyboard.press('Enter');
+  }
+  for (let i = 0; i < 3; i++) {
+    await menu(i, '复制会话');
+    await expect(tabs).toHaveCount(i + 2);
+  }
+  await menu(0, '与当前终端左右分屏');
+  await menu(1, '加入当前分屏');
+  await menu(2, '加入当前分屏');
+  await rename(0, '日志');
+  await rename(3, '监控');
+  const cols = page.getByRole('separator', { name: '调整分屏列宽' });
+  const rows = page.getByRole('separator', { name: '调整分屏行高' });
+  await cols.press('ArrowLeft');
+  await rows.press('ArrowDown');
+  await templates();
+  await page.getByLabel('模板名称').fill('四台终端');
+  await page.getByText('保存当前分屏').click();
+  const slot = { hostId: host.id };
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('openshell.splitTemplates')!))).toEqual([
+    { name: '四台终端', slots: [{ ...slot, alias: '监控' }, { ...slot, alias: '日志' }, slot, slot], axis: 'row', width: 45, height: 55 },
+  ]);
+  await page.keyboard.press('Escape');
+  await cols.press('Enter');
+  await rows.press('Enter');
+  await page.getByText('退出分屏').first().click();
+  await rename(3, '临时');
+  await templates();
+  const apply = page.getByText('应用布局和别名');
+  await apply.click();
+  await expect(cols).toHaveAttribute('aria-valuenow', '45');
+  await expect(rows).toHaveAttribute('aria-valuenow', '55');
+  await expect(page.locator('.session-pane[data-position]')).toHaveCount(4);
+  await expect(tabs.first()).toHaveAccessibleName('日志，已连接');
+  await expect(tabs.last()).toHaveAccessibleName('监控，已连接');
+  await menu(1, '关闭标签');
+  await templates();
+  await expect(apply).toBeDisabled();
+  await expect(page.getByText('打开连接选项')).toHaveCount(1);
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(4);
+  expect(await calls(page, 'ssh_input')).toHaveLength(0);
   expect(errors).toEqual([]);
 });

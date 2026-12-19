@@ -1,7 +1,5 @@
 # 接管｜2026-12-19
 
-SSH 与 SFTP 保持独立。main 基线 1f860b2，未提交左栏趋势、双击片段和本地补全。入口 web/command-input.tsx、web/session.ts。旧包不含这些改动。先读 PROGRESS.md 并核对 git status -sb。
+基线 `a10274f`。`feature/vps-recovery` 承接本地三四屏和放大还原，增加四屏模板、按标签选择的直连安全重连和状态增强。当前提交及远端分支用 Git 核对。入口 web/main.tsx、web/recovery.tsx、web/workspace-templates.tsx。SSH 与 SFTP 独立；不重放输入，不继承日志或转发。
 
-安装包在 target/x86_64-pc-windows-gnu/release/bundle/nsis/，版本 0.1.6-test.1+1f860b2，未签名；构建目录不随 Git 同步。SHA-256 见 PROGRESS.md。新增 crates/openshell-ssh/tests/loopback.rs 的 Linux inventory 真实采集回环用例已通过。
-
-下一步：需 Windows 测试机和获授权的 Linux 主机，按 ARCHITECTURE.md 的 Windows 验收章节测试，重点核对左栏、PTY 尺寸、断线重连和停止采集。收集系统与 WebView2 版本、复现步骤，不收集凭据。没有授权不发布或推送。
+旧 Windows 包 `0.1.6-test.1+1f860b2` 不含以上改动。下一步需新构建、Windows 测试机和获授权的 Linux 主机，按 ARCHITECTURE.md 核对 PTY、输入法、断网恢复、指纹阻止、停止采集与四屏隔离。收集环境与复现步骤，不收集凭据。未经另行授权不发布安装包。
