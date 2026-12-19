@@ -250,6 +250,9 @@
 .terminal-group-button small { flex: none; margin-inline-start: auto; }
 .terminal-breadcrumb button { padding: 0; border: 0; color: #9dd3fa; background: transparent; cursor: pointer; }
 .terminal-snippet-list { display: grid; gap: 5px; margin: 4px 0 0; padding: 0; list-style: none; }
+.terminal-snippet-list button.item-copy { text-align: left; color: var(--text); border: 0; padding: 5px 0; background: transparent; cursor: pointer; user-select: none; }
+.terminal-snippet-list button.item-copy:not(:disabled):hover strong { color: var(--accent); }
+.terminal-snippet-list button.item-copy:disabled { opacity: .6; cursor: default; }
 .terminal-snippet-list li { display: flex; align-items: center; gap: 7px; min-width: 0; padding: 5px 6px 5px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); }
 
 @media (max-width: 700px) {

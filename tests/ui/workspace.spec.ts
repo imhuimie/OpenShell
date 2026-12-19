@@ -49,7 +49,9 @@ async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'libra
             ] };
             const traffic = { bytes: tick * 1024, packets: tick, errors: 0, dropped: 0 };
             if (request.type === 'interfaces') return { ...base, type: 'interfaces', interfaces: [{ name: 'eth0', rx: traffic, tx: traffic }] };
-            return { ...base, type: 'overview', cpu_cores: [], cpu_total: { user: tick, idle: tick * 3 },
+            return { ...base, type: 'overview', cpu_cores: [
+              { id: 0, times: { user: tick, idle: tick } }, { id: 3, times: { user: 0, idle: tick * 2 } },
+            ], cpu_total: { user: tick, idle: tick * 3 },
               ...(request.type === 'inventory' ? { os_name: 'Fixture Linux', kernel: '6.1', filesystems: [{ mount: '/data', total_bytes: 4096, available_bytes: 1024 }] } : {}),
               memory: { total_bytes: 1024, available_bytes: 256, swap_total_bytes: 1024, swap_free_bytes: 512 },
               root_filesystem: { total_bytes: 1073741824, available_bytes: 0 }, load: { one: 1, five: 2, fifteen: 3 } };
@@ -608,6 +610,34 @@ test('系统信息按窗口宽度停靠，支持调整、收起和恢复偏好',
   await expand.click();
   await expect(sidebar).toHaveCSS('width', '280px');
   await expect(page.locator('.xterm-rows')).toContainText('普通输出');
+  expect(errors).toEqual([]);
+});
+
+test('系统信息在最小栏宽展示各核使用率和资源趋势，不额外打开工作区', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const sidebar = page.locator('.system-sidebar');
+  if (page.viewportSize()!.width < 1000) await page.getByRole('button', { name: '展开系统信息' }).click();
+  await sidebar.getByRole('separator').press('Home');
+  const toggle = sidebar.getByText('资源趋势与各核负载');
+  const cores = sidebar.getByRole('group', { name: '各核 CPU 使用率' });
+  await expect(toggle).toBeVisible();
+  await expect(cores).toHaveCount(0);
+  await toggle.press('Enter');
+  await expect(cores.locator('b')).toHaveText(['CPU 0', 'CPU 3']);
+  await expect(cores.locator('strong')).toHaveText(['50%', '0%'], { timeout: 10000 });
+  const details = sidebar.locator('.ss-resources');
+  await expect(details).toContainText('峰值 25%');
+  for (const [name, peak] of [['内存', '75%'], ['Swap', '50%']]) {
+    await details.getByRole('button', { name, exact: true }).click();
+    await expect(details.getByRole('img', { name: `${name} 使用率趋势，0 至 100%` })).toBeVisible();
+    await expect(details).toContainText(`峰值 ${peak}`);
+  }
+  expect(await details.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await toggle.click();
+  await expect(cores).toHaveCount(0);
+  await expect(page.locator('.session-monitor')).toHaveCount(0);
+  expect(await calls(page, 'sftp_connect')).toHaveLength(0);
   expect(errors).toEqual([]);
 });
 
@@ -1257,6 +1287,93 @@ test('命令面板不会抢占连接草稿，存储异常不会应用未保存�
   await page.keyboard.press('Escape');
   await settings.click();
   await expect(size).toHaveValue('14');
+  expect(errors).toEqual([]);
+});
+
+async function commandSession(page: Page) {
+  await page.addInitScript(() => localStorage.setItem('openshell.snippets', JSON.stringify([
+    { id: '1', name: '查看负载', command: 'echo 负载\r\n', group: '' },
+    { id: '2', name: '多行', command: 'pwd\nls', group: '' },
+    { id: '3', name: '磁盘检查', command: 'df -h /data', group: '检查' },
+    { id: '4', name: '控制符', command: 'echo\u0003abc', group: '' },
+  ])));
+  const errors = await start(page, 'switch');
+  await (await selectHost(page)).getByText('连接终端').click();
+  await expect(page.getByRole('button', { name: '命令输入', exact: true })).toBeVisible();
+  return errors;
+}
+
+test('双击命令片段仅填入一次，控制符与多行只预览', async ({ page }) => {
+  const errors = await commandSession(page);
+  const item = page.getByRole('button', { name: '填入片段 查看负载' });
+  await item.click();
+  expect(await calls(page, 'ssh_input')).toHaveLength(0);
+  await item.dblclick();
+  const id = (await calls(page, 'ssh_connect_saved'))[0].args.id;
+  await expect.poll(() => calls(page, 'ssh_input')).toMatchObject([{ args: { id, bytes: [...new TextEncoder().encode('echo 负载')] } }]);
+  await expect(page.getByLabel('SSH 终端输入')).toBeFocused();
+  await page.getByRole('button', { name: '填入片段 多行' }).press('Enter');
+  const draft = page.getByRole('textbox', { name: '命令输入', exact: true });
+  await expect(draft).toHaveValue('pwd\nls');
+  await draft.press('Enter');
+  await expect(page.getByRole('button', { name: '发送', exact: true })).toBeDisabled();
+  await draft.fill('');
+  await page.getByRole('button', { name: '填入片段 控制符' }).dblclick();
+  await expect(draft).toHaveValue('echo\u0003abc');
+  await expect(page.getByRole('button', { name: '填入', exact: true })).toBeDisabled();
+  expect(await calls(page, 'ssh_input')).toHaveLength(1);
+  expect(errors).toEqual([]);
+});
+
+test('命令输入支持本地片段和常用命令补全，确认前不发送', async ({ page }) => {
+  const errors = await commandSession(page);
+  await page.getByRole('button', { name: '命令输入', exact: true }).click();
+  const draft = page.getByRole('textbox', { name: '命令输入', exact: true });
+  await draft.fill('docker p');
+  await draft.press('ArrowDown');
+  await draft.press('Tab');
+  await expect(draft).toHaveValue('docker ps -a');
+  await draft.fill('检查 磁盘');
+  await page.getByRole('option', { name: /df -h/ }).click();
+  await expect(draft).toHaveValue('df -h /data');
+  await draft.dispatchEvent('keydown', { key: 'Enter', isComposing: true });
+  expect(await calls(page, 'ssh_input')).toHaveLength(0);
+  await draft.press('Enter');
+  await expect.poll(() => calls(page, 'ssh_input')).toMatchObject([{ args: { bytes: [...new TextEncoder().encode('df -h /data\r')] } }]);
+  await draft.fill('docker');
+  await draft.press('Escape');
+  await expect(page.getByRole('listbox', { name: '命令建议' })).toHaveCount(0);
+  await draft.press('Escape');
+  await expect(draft).toHaveCount(0);
+  await expect(page.getByLabel('SSH 终端输入')).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test('命令输入历史默认关闭，同主机两个会话互不共享', async ({ page }) => {
+  const errors = await commandSession(page);
+  const open = page.getByRole('button', { name: '命令输入', exact: true });
+  const remember = page.getByRole('checkbox', { name: '本会话记忆' });
+  const draft = page.getByRole('textbox', { name: '命令输入', exact: true });
+  await open.click();
+  await expect(remember).not.toBeChecked();
+  await remember.check();
+  await draft.fill('echo local-only');
+  await draft.press('Enter');
+  await draft.fill('echo loc');
+  await expect(page.getByRole('option', { name: /local-only/ })).toBeVisible();
+  const tabs = page.getByRole('tab', { name: `${host.name}，已连接` });
+  await tabs.first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '复制会话' }).click();
+  await expect(tabs).toHaveCount(2);
+  await open.click();
+  await expect(remember).not.toBeChecked();
+  await draft.fill('echo loc');
+  await expect(page.getByRole('option', { name: /local-only/ })).toHaveCount(0);
+  await tabs.first().click();
+  await remember.uncheck();
+  await draft.fill('echo lo');
+  await expect(page.getByRole('option', { name: /local-only/ })).toHaveCount(0);
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('local-only');
   expect(errors).toEqual([]);
 });
 

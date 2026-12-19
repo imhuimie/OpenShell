@@ -9,6 +9,7 @@ import { DismissibleDrawer } from './drawer';
 import { useHostPreferences } from './host-preferences';
 import { AppMenu } from './app-menu';
 import { CommandPalette } from './command-palette';
+import { CommandInput, type CommandInputHandle } from './command-input';
 import { AppearanceDialog, loadAppearance, terminalOptions, type Appearance } from './terminal-appearance';
 import { Icon } from './icons';
 import { SessionLogs } from './session-logs';
@@ -352,6 +353,7 @@ function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, a
   openFiles: (host: HostProfile) => void; filesAvailable: boolean;
 }) {
   const { id, host } = tab;
+  const commandInput = useRef<CommandInputHandle>(null);
   const sftpButton = useRef<HTMLButtonElement>(null);
   const searchButton = useRef<HTMLButtonElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
@@ -658,6 +660,7 @@ function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, a
           <span className={`status ${tone(status.type)}`} role="status"><span className="status-dot" />{labels[status.type]}</span>
           <span className="terminal-route" title={route}>{route}</span>
           <div className="terminal-actions">
+            {status.type === 'ready' && !position && <button className="terminal-button" type="button" aria-label="命令输入" title="命令输入与智能补全" onClick={() => commandInput.current?.toggle()}><Icon name="terminal" size={16} /></button>}
             {hasHistory && <button ref={searchButton} className="terminal-button" type="button" aria-label="查找终端输出" aria-keyshortcuts={mac ? 'Meta+F' : 'Control+Shift+F'}
               title={`查找终端输出（${mac ? '⌘F' : 'Ctrl+Shift+F'}）`} onClick={openSearch}><Icon name="search" size={16} /></button>}
             {host && !tab.jump && status.type === 'ready' && <button ref={sftpButton} className="terminal-button" type="button" disabled={!filesAvailable}
@@ -689,6 +692,9 @@ function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, a
             <button type="button" onClick={() => workspace.current?.dismissOverflow()}>知道了</button>
           </div>}
         </div>
+        {status.type === 'ready' && !position && <CommandInput ref={commandInput} key={status.id} snippets={snippets}
+          send={(text, submit) => active && !!workspace.current?.inputCommand(status.id, text, submit)}
+          focusTerminal={() => workspace.current?.focus()} />}
       </section>
       {showTools && <aside className="terminal-tools" aria-label="终端工具">
         <div className="terminal-tools-bar">
@@ -697,7 +703,8 @@ function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, a
           <button className="icon-button" type="button" aria-label="会话详情" title="会话详情" aria-pressed={tool === 'session'} onClick={() => setTool('session')}><Icon name="info" /></button>
           <button className="icon-button tools-dismiss" type="button" aria-label="关闭终端侧栏" title="关闭终端侧栏" onClick={() => setToolsOpen(false)}><Icon name="collapse" /></button>
         </div>
-        {tool === 'snippets' ? <TerminalSnippets snippets={snippets} onManage={onManageSnippets} /> : <div className="terminal-details">
+        {tool === 'snippets' ? <TerminalSnippets snippets={snippets} onManage={onManageSnippets}
+          onInsert={active && status.type === 'ready' ? command => commandInput.current?.insert(command) : undefined} /> : <div className="terminal-details">
           <h2>会话详情</h2>
           {activeAddress && <p>{activeAddress.username}@{addressLabel(activeAddress)}</p>}
           {tab.jump && <p className="hint">{route}。关闭跳板会同时断开本会话。SFTP 不沿用此路由。</p>}

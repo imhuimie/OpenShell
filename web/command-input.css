@@ -1,0 +1,14 @@
+.terminal-panel:has(.command-input) { container-type: size; }
+.command-input { position: relative; flex: none; min-width: 0; padding: 6px 8px; background: var(--surface); border-top: 1px solid var(--border); }
+.command-line, .command-help, .command-options [role=option] { display: flex; align-items: center; gap: 5px; }
+.command-line textarea { flex: 1; min-width: 0; padding: 6px 8px; resize: none; border: 1px solid var(--border); border-radius: 6px; color: var(--text); background: var(--terminal); font: 13px/18px Consolas, monospace; white-space: pre; }
+.command-line .terminal-button { padding: 3px 7px; }
+.command-help { justify-content: space-between; color: var(--muted); font-size: 11px; margin-top: 4px; flex-wrap: wrap; }
+.command-help label { display: flex; align-items: center; white-space: nowrap; cursor: pointer; }
+.command-help input { accent-color: var(--accent); margin: 0 4px 0 0; }
+.command-options { max-height: max(36px, 100cqh - 112px); overflow-y: auto; position: absolute; bottom: 100%; left: 8px; right: 8px; max-width: 640px; z-index: 2; border-radius: 8px; padding: 4px; border: 1px solid var(--border); background: var(--panel); box-shadow: 0 4px 22px #0005; }
+.command-options [role=option] { justify-content: space-between; padding: 6px 8px; border-radius: 5px; cursor: pointer; }
+.command-options [role=option]:hover { background: var(--hover); }
+.command-options [aria-selected=true] { background: #203c3b; color: var(--accent); }
+.command-options :is(code, small) { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.command-options small { max-width: 40%; flex: none; color: var(--muted); }

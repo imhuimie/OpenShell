@@ -23,8 +23,8 @@ function useHistory<T>(sample: T | undefined) {
 }
 
 type Series = (number | null | undefined)[];
-function Trend({ label, primary, secondary = [] }: { label: string; primary: Series; secondary?: Series }) {
-  const peak = Math.max(0, ...[...primary, ...secondary].map(value => value ?? 0)) || 1;
+function Trend({ label, primary, secondary = [], scale }: { label: string; primary: Series; secondary?: Series; scale?: number }) {
+  const peak = scale ?? (Math.max(0, ...[...primary, ...secondary].map(value => value ?? 0)) || 1);
   function line(values: Series) {
     return values.map((value, index) => {
       if (value == null) return '';
@@ -63,6 +63,34 @@ function Storage({ label, total, free, disk = false }: { label: string; total: n
   const valid = total > 0 && free >= 0 && free <= total;
   return <Gauge label={label} usage={valid ? (total - free) / total * 100 : null}
     detail={valid ? `${bytes(disk ? free : total - free)} / ${bytes(total)}` : undefined} empty="不可用" />;
+}
+
+const metrics = { cpu: 'CPU', memory: '内存', swap: 'Swap' } as const;
+
+function ResourceTrends({ data, live }: { data: OverviewSample; live: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+  const [selected, select] = useState<keyof typeof metrics>('cpu');
+  const hasSwap = data.memory.swap_total_bytes > 0;
+  const field = selected === 'swap' && !hasSwap ? 'cpu' : selected;
+  const series = data.points.map(point => point[field]);
+  const valid = series.filter(value => value !== null);
+  const waiting = live ? '采样中' : '—';
+  return <details className="ss-resources" onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary>资源趋势与各核负载</summary>
+    {expanded && <>
+      <div className="ss-row" role="group" aria-label="趋势指标">
+        {(['cpu', 'memory', 'swap'] as const).map(key => (key !== 'swap' || hasSwap) &&
+          <button key={key} type="button" aria-pressed={field === key} onClick={() => select(key)}>{metrics[key]}</button>)}
+      </div>
+      {valid.length ? <>
+        <Trend label={`${metrics[field]} 使用率趋势，0 至 100%`} primary={series} scale={100} />
+        <div className="ss-row"><span>最近 {valid.length} 个有效样本</span><b>峰值 {percent(Math.max(...valid))}</b></div>
+      </> : <span>{live ? '等待有效样本' : '暂无有效样本'}</span>}
+      {data.cores.length ? <div className="ss-cores" role="group" aria-label="各核 CPU 使用率" tabIndex={0}>
+        {data.cores.map(core => <Gauge key={core.id} label={`CPU ${core.id}`} usage={core.use} empty={waiting} />)}
+      </div> : <span>未返回各核计数</span>}
+    </>}
+  </details>;
 }
 
 function Ranking({ processes, open }: Pick<Props, 'processes' | 'open'>) {
@@ -170,6 +198,7 @@ export function SystemSummary(props: Props) {
         <Gauge label="CPU" detail={data.cpu_cores.length ? `${data.cpu_cores.length} 核` : undefined} usage={data.cpu} empty={connected && !overview.error ? '采样中' : '—'} />
         <Storage label="内存" total={memory.total_bytes} free={memory.available_bytes} />
         {memory.swap_total_bytes === 0 ? <Gauge label="Swap" usage={null} empty="未配置" /> : <Storage label="Swap" total={memory.swap_total_bytes} free={memory.swap_free_bytes} />}
+        <ResourceTrends data={data} live={connected && !overview.error} />
       </>}
     </section>
     <section><Ranking {...props} /><SampleStatus sample={processes} {...status} /></section>

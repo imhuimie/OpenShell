@@ -328,24 +328,30 @@ export class SshWorkspace {
     this.showOverflow(overflow);
   }
 
+  inputCommand(id: string, text: string, submit: boolean) {
+    if (!this.active || this.session?.id !== id || !text.trim() || /[\p{Cc}\u2028\u2029]/u.test(text)) return false;
+    return this.queueInput(submit ? `${text}\r` : text, false);
+  }
+
   private queueInput(data: string, binary: boolean) {
     const session = this.session;
-    if (!session || session.phase !== 'ready' || !data.length) return;
+    if (!session || session.phase !== 'ready' || !data.length) return false;
     if (data.length > session.input.available) {
       this.fillOverflow(true);
-      return;
+      return false;
     }
     const bytes = binary ? Uint8Array.from(data, (ch) => ch.charCodeAt(0)) : encoder.encode(data);
     if (bytes.length > session.input.available) {
       this.fillOverflow(true);
-      return;
+      return false;
     }
     session.input.append(bytes);
-    if (session.input.inFlight || session.inputTimer !== null) return;
+    if (session.input.inFlight || session.inputTimer !== null) return true;
     session.inputTimer = window.setTimeout(() => {
       session.inputTimer = null;
       void this.drainInput(session);
     }, 6);
+    return true;
   }
 
   private async drainInput(session: Session) {

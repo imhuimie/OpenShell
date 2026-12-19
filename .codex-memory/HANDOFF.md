@@ -1,9 +1,7 @@
 # 接管｜2026-12-19
 
-当前任务：初始化根目录 `AGENTS.md` 与 `.codex-memory/` 五份滚动记忆。内容已建立；同步结果以 GitHub `main` 为准。本轮不改业务、不重建、不重测。
+SSH 与 SFTP 保持独立。main 基线 1f860b2，未提交左栏趋势、双击片段和本地补全。入口 web/command-input.tsx、web/session.ts。旧包不含这些改动。先读 PROGRESS.md 并核对 git status -sb。
 
-业务基线 `1c96e62`：左侧系统监控已合入 `main`，未发布新版。先读 `PROGRESS.md`，再核对 `git status -sb` 和 `git log -3 --oneline`。记忆提交不等于新业务版本。
+安装包在 target/x86_64-pc-windows-gnu/release/bundle/nsis/，版本 0.1.6-test.1+1f860b2，未签名；构建目录不随 Git 同步。SHA-256 见 PROGRESS.md。新增 crates/openshell-ssh/tests/loopback.rs 的 Linux inventory 真实采集回环用例已通过。
 
-关键入口：`web/main.tsx`、`web/SystemSummary.tsx`、`web/monitor-samples.ts`、`crates/openshell-monitor/src/procfs.rs`。正式约束见 `ARCHITECTURE.md` 的监控章节。
-
-无已知代码阻塞。下一步建议 Windows x64 测试包与真实 Linux 远端验收，测试机及授权待确认。没有新的开发指令时停在交接，不自动打包、发布或开发文件面板。
+下一步：需 Windows 测试机和获授权的 Linux 主机，按 ARCHITECTURE.md 的 Windows 验收章节测试，重点核对左栏、PTY 尺寸、断线重连和停止采集。收集系统与 WebView2 版本、复现步骤，不收集凭据。没有授权不发布或推送。

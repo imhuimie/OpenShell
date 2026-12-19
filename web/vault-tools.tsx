@@ -475,7 +475,7 @@ export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts
   </section>;
 }
 
-export function TerminalSnippets({ snippets, onManage }: { snippets: Snippet[]; onManage: () => void }) {
+export function TerminalSnippets({ snippets, onManage, onInsert }: { snippets: Snippet[]; onManage: () => void; onInsert?: (command: string) => void }) {
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [group, setGroup] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
@@ -503,9 +503,14 @@ export function TerminalSnippets({ snippets, onManage }: { snippets: Snippet[]; 
           <span>{name}</span><small>{items.length} 个片段</small><Icon name="chevronRight" size={14} />
         </button>))}
       {query && !entries.length && <p className="hint">没有匹配的片段。</p>}
+      {entries.length > 0 && onInsert && <p className="hint">双击或按 Enter 填入当前终端，不附加回车。多行片段先预览。</p>}
       {entries.length > 0 && <ul className="terminal-snippet-list">
         {entries.map((snippet) => <li key={snippet.id}>
-          <span className="item-copy"><strong>{snippet.name}</strong><code>{commandPreview(snippet.command)}</code></span>
+          <button type="button" className="item-copy" disabled={!onInsert} aria-label={`填入片段 ${snippet.name}`} title="双击填入终端，不附加回车"
+            onKeyDown={event => { if (event.repeat) event.preventDefault(); }}
+            onClick={event => { if (event.detail === 0) onInsert?.(snippet.command); }} onDoubleClick={() => onInsert?.(snippet.command)}>
+            <strong>{snippet.name}</strong><code>{commandPreview(snippet.command)}</code>
+          </button>
           <button className="icon-button" type="button" aria-label={`复制 ${snippet.name} 的命令`} title="复制命令，不执行" onClick={() => { void copyCommand(snippet, setFeedback); }}><Icon name="copy" /></button>
         </li>)}
       </ul>}

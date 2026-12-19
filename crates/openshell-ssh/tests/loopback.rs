@@ -56,6 +56,8 @@ enum Shell {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Probe {
     Overview,
+    #[cfg(target_os = "linux")]
+    Inventory,
     OversizedStderr,
     Pending,
     DelayedOpen,
@@ -283,13 +285,34 @@ impl server::Handler for Handler {
         };
         assert_eq!(Some(channel), self.monitor_channel);
         assert_ne!(Some(channel), self.channel.as_ref().map(Channel::id));
-        assert_eq!(data, Request::Overview.command().unwrap().as_bytes());
+        let expected = match probe {
+            #[cfg(target_os = "linux")]
+            Probe::Inventory => Request::Inventory,
+            _ => Request::Overview,
+        };
+        assert_eq!(data, expected.command().unwrap().as_bytes());
         self.events.send(Event::MonitorRequested).unwrap();
         if probe == Probe::Reject {
             return session.channel_failure(channel);
         }
         session.channel_success(channel)?;
         match probe {
+            #[cfg(target_os = "linux")]
+            Probe::Inventory => {
+                // Only execute the fixed local collector, never bytes received over SSH.
+                let output = tokio::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(Request::Inventory.command().unwrap())
+                    .kill_on_drop(true)
+                    .output()
+                    .await
+                    .unwrap();
+                session.data(channel, output.stdout)?;
+                session.extended_data(channel, 1, output.stderr)?;
+                session.eof(channel)?;
+                session.exit_status_request(channel, output.status.code().unwrap() as u32)?;
+                session.close(channel)
+            }
             Probe::Overview => {
                 session.data(channel, b"1700000000\n100.00 0.00\n0.05 0.06 0.07 1/1 1\nMemTotal: 100 kB\nMemAvailable: 50 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\ncpu 1 2 3 4 5 6 7 8\ncpu0 1 2 3 4 5 6 7 8\n".as_slice())?;
                 session.extended_data(channel, 1, b"\nopenshell-monitor-status:0\n".as_slice())?;
@@ -1923,6 +1946,36 @@ async fn monitor_collects_typed_output_on_separate_channel() {
     assert!(matches!(response, Response::Overview(_)));
     server.event(Event::MonitorOpening).await;
     server.event(Event::MonitorRequested).await;
+    within(session.write(b"interactive")).await.unwrap();
+    output(&mut session, b"interactive!").await;
+    within(session.close()).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn monitor_inventory_round_trips_linux_data_without_polluting_the_terminal() {
+    let mut server = Server::start(Shell::Monitor(Probe::Inventory), None).await;
+    let mut session = server.known().await;
+    server.initialized(0).await;
+    output(&mut session, b"ready").await;
+    let monitor = session.monitor();
+    let Response::Overview(sample) =
+        within(monitor.collect(Request::Inventory, std::future::pending()))
+            .await
+            .unwrap()
+    else {
+        panic!("expected inventory overview");
+    };
+    server.event(Event::MonitorOpening).await;
+    server.event(Event::MonitorRequested).await;
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+    assert_eq!(sample.kernel.as_deref(), Some(kernel.trim()));
+    assert!(sample.memory.total_bytes > 0);
+    if let (Some(root), Some(mounts)) = (sample.root_filesystem, sample.filesystems) {
+        assert_eq!(mounts[0].mount, "/");
+        assert_eq!(mounts[0].total_bytes, root.total_bytes);
+        assert_eq!(mounts[0].available_bytes, root.available_bytes);
+    }
     within(session.write(b"interactive")).await.unwrap();
     output(&mut session, b"interactive!").await;
     within(session.close()).await;
