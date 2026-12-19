@@ -6,13 +6,14 @@ import { Icon } from './icons';
 type TabProps = {
   id: string; title: string; target: string; state: string; tone: string; selected: boolean;
   buttons: Map<string, HTMLButtonElement>; closing: boolean; canCopy: boolean;
+  pinned: boolean; togglePin: () => void; closeOthers?: () => void;
   split?: (axis: 'row' | 'column') => void;
   addPane?: () => void;
   left?: string; right?: string; move: (to: string) => void; rename: (title: string) => void;
   select: () => void; copy: () => void; close: () => void; navigate: (event: KeyboardEvent<HTMLButtonElement>) => void;
 };
 
-export function SessionTab({ id, title, target, state, tone, selected, buttons, closing, canCopy, split, addPane, left, right, move, rename, select, copy, close, navigate }: TabProps) {
+export function SessionTab({ id, title, target, state, tone, selected, buttons, closing, canCopy, pinned, togglePin, closeOthers, split, addPane, left, right, move, rename, select, copy, close, navigate }: TabProps) {
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [editing, setEditing] = useState(false);
   const popup = useRef<HTMLDivElement>(null);
@@ -22,7 +23,7 @@ export function SessionTab({ id, title, target, state, tone, selected, buttons, 
 
   useLayoutEffect(() => {
     if (selected) buttons.get(id)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [selected, buttons, id, title]);
+  }, [selected, buttons, id, title, pinned]);
 
   useLayoutEffect(() => {
     const panel = popup.current;
@@ -70,19 +71,19 @@ export function SessionTab({ id, title, target, state, tone, selected, buttons, 
     if (event.clientX > rect.right - 20) strip.scrollLeft += 20;
     marker.current?.removeAttribute('data-drop');
     const over = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>('[data-session-tab]');
-    marker.current = over && over !== tab ? over : null;
+    marker.current = over && over !== tab && over.dataset.pinned === tab.dataset.pinned ? over : null;
     if (marker.current) marker.current.dataset.drop = tab.compareDocumentPosition(marker.current) & Node.DOCUMENT_POSITION_FOLLOWING ? 'after' : 'before';
   }
 
-  return <div className={`session-tab remote-tab${selected ? ' selected' : ''}`} data-tone={tone} data-session-tab={id}
+  return <div className={`session-tab remote-tab${selected ? ' selected' : ''}`} data-tone={tone} data-session-tab={id} data-pinned={pinned}
     onContextMenu={(event) => {
       event.preventDefault();
       if (!closing) setMenu({ x: event.clientX, y: event.clientY });
     }}>
-    <button className="tab-close" type="button" disabled={closing} aria-label={`关闭 ${title} 标签`} onClick={close}><Icon name="close" size={15} /></button>
+    <button className="tab-close" type="button" disabled={closing} aria-label={pinned ? `取消固定 ${title}` : `关闭 ${title} 标签`} title={pinned ? '取消固定' : '关闭标签'} onClick={pinned ? togglePin : close}><Icon name={pinned ? 'pin' : 'close'} size={15} /></button>
     <button type="button" role="tab" id={`tab-${id}`} aria-controls={`panel-${id}`} aria-selected={selected}
       aria-haspopup="menu" aria-expanded={!!menu} aria-keyshortcuts="F2 Shift+F10 Control+Shift+ArrowLeft Control+Shift+ArrowRight"
-      aria-label={`${title}，${state}`} title={`${title} · ${target} · ${state}（右键操作）`} tabIndex={selected ? 0 : -1}
+      aria-label={`${title}，${state}${pinned ? '，已固定' : ''}`} title={`${title} · ${target} · ${state}${pinned ? ' · 已固定' : ''}（右键操作）`} tabIndex={selected ? 0 : -1}
       ref={(node) => { if (node) buttons.set(id, node); else buttons.delete(id); }} onKeyDown={keyDown}
       onPointerDown={(event) => {
         if (event.button !== 0 || !event.isPrimary) return;
@@ -123,7 +124,9 @@ export function SessionTab({ id, title, target, state, tone, selected, buttons, 
       <button type="button" role="menuitem" disabled={!left} onClick={() => finish(() => move(left!))}><Icon name="arrowLeft" />向左移动</button>
       <button type="button" role="menuitem" disabled={!right} onClick={() => finish(() => move(right!))}><Icon name="arrowRight" />向右移动</button>
       <div role="separator" />
-      <button type="button" role="menuitem" disabled={closing} onClick={() => finish(close)}><Icon name="close" />关闭标签</button>
+      <button type="button" role="menuitem" disabled={closing} onClick={() => finish(togglePin)}><Icon name="pin" />{pinned ? '取消固定' : '固定标签'}</button>
+      <button type="button" role="menuitem" disabled={!closeOthers} onClick={() => finish(closeOthers)}><Icon name="close" />关闭其他标签</button>
+      <button type="button" role="menuitem" disabled={closing || pinned} onClick={() => finish(close)}><Icon name="close" />关闭标签</button>
     </div>, document.body)}
     {editing && createPortal(<WorkspaceDialog title="重命名标签" close={() => setEditing(false)}>
       <form className="tab-rename" onSubmit={(event) => {

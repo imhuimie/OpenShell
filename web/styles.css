@@ -119,6 +119,11 @@ button:disabled { cursor: not-allowed; }
 .tab-menu [role=separator] { margin: 4px; border-top: 1px solid var(--border); }
 .tab-menu button:disabled { opacity: .45; cursor: not-allowed; }
 .tab-menu button:focus-visible { outline-offset: -2px; }
+.tab-batch { overflow-wrap: anywhere; }
+.tab-batch h2 { margin: 18px 20px 0; font-size: 16px; }
+.tab-batch ul { margin: 14px 20px 0; padding: 0; list-style: none; max-height: 35vh; overflow: auto; }
+.tab-batch li { display: grid; gap: 4px; padding: 8px 10px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.tab-batch small { color: var(--muted); }
 .tab-rename label { display: grid; gap: 10px; padding: 20px 20px 8px; font-weight: 600; }
 .tab-rename input { width: 100%; min-width: 0; border: 1px solid var(--border); border-radius: 7px; padding: 9px; font-weight: 400; }
 .tab-rename small { display: block; margin: 4px 20px 20px; color: var(--muted); overflow-wrap: anywhere; }

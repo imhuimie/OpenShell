@@ -1327,6 +1327,71 @@ test('两个已连接终端分屏时输入、缩放和关闭相互隔离', async
   expect(errors).toEqual([]);
 });
 
+test('批量关闭失败保留失败标签并停止后续关闭', async ({ page }) => {
+  await start(page, 'switch');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const tabs = page.locator('.remote-tab [role=tab]');
+  for (let i = 0; i < 2; i++) {
+    await expect(tabs.nth(i)).toHaveAccessibleName(/已连接/);
+    await tabs.nth(i).press('Shift+F10');
+    await page.getByRole('menuitem', { name: '复制会话' }).click();
+  }
+  await expect(tabs.nth(2)).toHaveAccessibleName(/已连接/);
+  await page.evaluate(() => {
+    const api = (window as unknown as { __TAURI_INTERNALS__: { invoke: (name: string, args: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const invoke = api.invoke;
+    api.invoke = async (name, args) => {
+      const result = await invoke(name, args);
+      if (name === 'ssh_close') throw new Error('模拟关闭失败');
+      return result;
+    };
+  });
+  await tabs.last().press('Shift+F10');
+  await page.getByRole('menuitem', { name: '关闭其他标签' }).click();
+  await page.getByRole('button', { name: '确认关闭' }).click();
+  await expect(tabs.first()).toHaveAccessibleName(/关闭失败/);
+  await expect(tabs.first()).toHaveAttribute('aria-selected', 'true');
+  await expect(tabs).toHaveCount(3);
+  expect(await calls(page, 'ssh_close')).toHaveLength(1);
+});
+
+test('固定标签隔离排序和关闭操作，批量关闭只影响已确认的会话', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const tabs = page.locator('.remote-tab [role=tab]');
+  async function menu(index: number, name: string) {
+    await tabs.nth(index).press('Shift+F10');
+    await page.getByRole('menuitem', { name, exact: true }).click();
+  }
+  for (let i = 0; i < 3; i++) {
+    await expect(tabs.nth(i)).toHaveAccessibleName(/已连接/);
+    await menu(i, '复制会话');
+  }
+  await expect(tabs.nth(3)).toHaveAccessibleName(/已连接/);
+  const sessions = await calls(page, 'ssh_connect_saved');
+  const pinned = await tabs.nth(2).getAttribute('id');
+  await menu(2, '固定标签');
+  await expect(tabs.first()).toHaveAttribute('id', pinned!);
+  await tabs.first().press('Delete');
+  await tabs.first().press('Control+Shift+ArrowRight');
+  await tabs.nth(1).dragTo(tabs.first());
+  await expect(tabs.first()).toHaveAttribute('id', pinned!);
+  await menu(1, '关闭其他标签');
+  const dialog = page.getByRole('dialog', { name: '关闭其他标签' });
+  await expect(dialog.getByRole('listitem')).toHaveCount(2);
+  await page.keyboard.press('Escape');
+  expect(await calls(page, 'ssh_close')).toHaveLength(0);
+  await menu(1, '关闭其他标签');
+  await dialog.getByRole('button', { name: '确认关闭' }).click();
+  await expect(tabs).toHaveCount(2);
+  await expect(tabs.nth(1)).toHaveAttribute('aria-selected', 'true');
+  expect((await calls(page, 'ssh_close')).map(c => c.args.id)).toEqual([sessions[1].args.id, sessions[3].args.id]);
+  await menu(0, '取消固定');
+  await menu(0, '关闭标签');
+  await expect(tabs).toHaveCount(1);
+  expect(errors).toEqual([]);
+});
+
 test('重命名、复制和移动标签保留会话身份及查找状态', async ({ page }) => {
   const errors = await start(page, 'switch');
   const actions = await selectHost(page);
@@ -1400,6 +1465,9 @@ test('已存主机经活动跳板核对目标指纹，复制与重连不降级�
   await transition.getByText('信任并重新连接').click();
   const target = page.getByRole('tab', { name: '数据仓库，已连接' });
   await expect(target).toBeVisible();
+  await target.press('Shift+F10');
+  await expect(page.getByRole('menuitem', { name: '关闭其他标签' })).toBeDisabled();
+  await page.keyboard.press('Escape');
   if (page.viewportSize()!.width >= 1000) {
     await expect(page.getByRole('button', { name: '开始 Ping' })).toBeDisabled();
     await expect(page.locator('.system-summary')).toContainText('数据仓库');

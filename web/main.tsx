@@ -8,7 +8,7 @@ import { AddressFields, HostLibrary, addressFrom, addressLabel, errorMessage, ty
 import { DismissibleDrawer } from './drawer';
 import { useHostPreferences } from './host-preferences';
 import { AppMenu } from './app-menu';
-import { CommandPalette } from './command-palette';
+import { CommandPalette, WorkspaceDialog } from './command-palette';
 import { CommandInput, type CommandInputHandle } from './command-input';
 import { AppearanceDialog, loadAppearance, terminalOptions, type Appearance } from './terminal-appearance';
 import { Icon } from './icons';
@@ -70,7 +70,7 @@ function endMessage(status: Status) {
   return '';
 }
 
-type Tab = { id: string; recoveryLabel?: string; sessionId?: string; jump?: JumpSession; title: string; alias?: string; host?: HostProfile; initial?: Partial<Address>; status: Status['type']; draft?: boolean; returnTo?: string | null };
+type Tab = { id: string; pinned?: boolean; recoveryLabel?: string; sessionId?: string; jump?: JumpSession; title: string; alias?: string; host?: HostProfile; initial?: Partial<Address>; status: Status['type']; draft?: boolean; returnTo?: string | null };
 
 function tone(status: Status['type']) {
   if (status === 'ready') return 'good';
@@ -186,15 +186,33 @@ function App() {
     setSelected(id);
   }
 
-  async function removeTab(id: string) {
-    if (removing.includes(id)) return;
+  const [keepId, setKeepId] = useState<string | null>(null);
+  const [closingOthers, setClosingOthers] = useState(false);
+  function otherTabs(keep: string) {
+    const parents = new Set(visibleTabs.filter(tab => tab.pinned || tab.id === keep).map(tab => tab.jump?.sessionId));
+    return visibleTabs.filter(tab => !tab.pinned && tab.id !== keep && !(tab.sessionId && parents.has(tab.sessionId)))
+      .sort((a, b) => Number(!!b.jump) - Number(!!a.jump));
+  }
+  const targets = keepId ? otherTabs(keepId) : [];
+  async function closeOthers(keep: string) {
+    setClosingOthers(true);
+    setSelected(keep);
+    for (const tab of targets) {
+      if (!await removeTab(tab.id, keep)) break;
+    }
+    setKeepId(null);
+    setClosingOthers(false);
+  }
+
+  async function removeTab(id: string, keep?: string) {
+    if (removing.includes(id) || tabs.find(tab => tab.id === id)?.pinned) return false;
     setRemoving((current) => [...current, id]);
     takePreparedConnection(id);
     const ok = await (panes.current.get(id)?.close() ?? true);
     setRemoving((current) => current.filter((closing) => closing !== id));
     if (!ok) {
       setSelected(id);
-      return;
+      return false;
     }
     const tab = tabs.find((item) => item.id === id);
     const remaining = tabs.filter((item) => item.id !== id);
@@ -202,6 +220,7 @@ function App() {
       : tab?.returnTo === null ? null
       : remaining.find((item) => item.id === tab?.returnTo)?.id ?? remaining.find((item) => !item.draft)?.id;
     setTabs((current) => current.filter((item) => item.id !== id));
+    if (keep) return true;
     const partner = layout?.ids.includes(id) ? layout.ids.find(other => other !== id && !removing.includes(other)) : null;
     setSelected((current) => current === id ? partner ?? fallback ?? null : current);
     if (selected === id && !partner) window.requestAnimationFrame(() => {
@@ -230,11 +249,16 @@ function App() {
     }));
   }, [connected]);
 
+  function togglePin(id: string) {
+    setTabs(current => current.map(tab => tab.id === id ? { ...tab, pinned: !tab.pinned } : tab)
+      .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned)));
+  }
+
   function moveTab(id: string, to: string) {
     setTabs((current) => {
       const from = current.findIndex((tab) => tab.id === id);
       const dest = current.findIndex((tab) => tab.id === to);
-      if (from < 0 || dest < 0 || from === dest) return current;
+      if (from < 0 || dest < 0 || from === dest || !!current[from]?.pinned !== !!current[dest]?.pinned) return current;
       const next = current.slice();
       next.splice(from, 1);
       next.splice(dest, 0, current[from]!);
@@ -322,7 +346,10 @@ function App() {
           addPane={layout && layout.ids.length < 4 && !layout.ids.includes(tab.id) && tab.status === 'ready' && !removing.includes(tab.id) && !blocked
             ? () => { setLayout({ axis: layout.axis, ids: [...layout.ids, tab.id] }); setSelected(tab.id); } : undefined}
           state={tab.recoveryLabel ?? labels[tab.status]} tone={tab.recoveryLabel ? 'wait' : tone(tab.status)} buttons={tabButtons.current} closing={removing.includes(tab.id)}
-          left={visibleTabs[index - 1]?.id} right={visibleTabs[index + 1]?.id} move={(to) => moveTab(tab.id, to)}
+          pinned={!!tab.pinned} togglePin={() => togglePin(tab.id)}
+          closeOthers={!blocked && !removing.length && otherTabs(tab.id).length ? () => setKeepId(tab.id) : undefined}
+          left={!!visibleTabs[index - 1]?.pinned === !!tab.pinned ? visibleTabs[index - 1]?.id : undefined}
+          right={!!visibleTabs[index + 1]?.pinned === !!tab.pinned ? visibleTabs[index + 1]?.id : undefined} move={(to) => moveTab(tab.id, to)}
           rename={(alias) => setTabs((current) => current.map((entry) => entry.id === tab.id ? { ...entry, alias: alias || undefined } : entry))}
           canCopy={desktop && !blocked && tabs.length < MAX_TABS && !removing.includes(tab.id)} copy={() => openTab(tab.host, tab.initial, tab.jump ? 'options' : undefined, tab.jump)}
           select={() => setSelected(tab.id)} navigate={(event) => tabNavigation(event, index + 2)} close={() => { void removeTab(tab.id); }} />)}
@@ -334,6 +361,18 @@ function App() {
       <button type="button" className="chrome-button" aria-label="终端外观" disabled={blocked} aria-haspopup="dialog" title="终端外观" onClick={() => setPanel('appearance')}><Icon name="computer" /></button>
       <WindowControls />
     </header>
+    {keepId && <WorkspaceDialog title="关闭其他标签" close={() => { if (!closingOthers) setKeepId(null); }}>
+      <section className="tab-batch">
+        <h2>{closingOthers ? '正在关闭其他标签…' : `关闭以下 ${targets.length} 个标签？`}</h2>
+        <ul>{targets.map(tab => <li key={tab.id}><strong>标签 {visibleTabs.indexOf(tab) + 1} · {tab.title}</strong>
+          <small>{tab.target} · {tab.recoveryLabel ?? labels[tab.status]}</small></li>)}</ul>
+        <p>将断开列表中的会话并停止关联转发。保留所选标签、固定标签及其依赖的跳板。关闭失败时停止。</p>
+        <footer>
+          <button type="button" className="button secondary" disabled={closingOthers} onClick={() => setKeepId(null)}>取消</button>
+          <button type="button" className="button destructive" disabled={closingOthers || !targets.length} onClick={() => { void closeOthers(keepId); }}>确认关闭</button>
+        </footer>
+      </section>
+    </WorkspaceDialog>}
     {panel === 'commands' && <CommandPalette hosts={hosts} tabs={visibleTabs.filter((tab) => !removing.includes(tab.id)).map((tab) => ({ id: tab.id, title: tab.title, state: tab.recoveryLabel ?? labels[tab.status] }))}
       navigate={(next) => { navigate(next); tabButtons.current.get(next === 'sftp' ? 'sftp' : 'hosts')?.focus(); }} select={setSelected}
       newHost={newHost} snippets={snippetStore.snippets} preview={id => { navigate('snippets'); setPreviewId(id); }}
@@ -752,7 +791,7 @@ function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, a
           {retry && <RecoveryCard key={retry.number} retry={retry} cancel={() => void closeSession()} now={() => recovery.now()} />}
           {ended && !drawerVisible && <p className="terminal-ended" role="status">{ended}</p>}
           {showTransition && activeAddress && <ConnectionTransition id={id} title={host?.name ?? 'SSH 连接'} address={activeAddress}
-            status={status} stages={stages} finishedAt={finishedAt} attempt={attempt} active={active} removing={removing} close={closeTab}
+            status={status} stages={stages} finishedAt={finishedAt} attempt={attempt} active={active} removing={removing} close={tab.pinned ? undefined : closeTab}
             route={route} jumpLost={jumpLost} retry={() => {
               if (checkingFingerprint && activeAddress) setSessionStatus({ type: 'cancelled', address: activeAddress });
               setReconnect(true);
@@ -821,7 +860,7 @@ function ConnectionTransition({ id, title, address, status, stages, finishedAt, 
   route: string; jumpLost: boolean;
   id: string; title: string; address: Address; status: Status; stages: readonly ConnectionStep[];
   finishedAt?: number; attempt: number;
-  active: boolean; removing: boolean; close: () => void; retry: () => void; confirm: (fingerprint: string) => void;
+  active: boolean; removing: boolean; close?: () => void; retry: () => void; confirm: (fingerprint: string) => void;
 }) {
   const [logsOpen, setLogsOpen] = useState(false);
   const fingerprintHeading = useRef<HTMLHeadingElement>(null);
@@ -858,8 +897,8 @@ function ConnectionTransition({ id, title, address, status, stages, finishedAt, 
       </div>
       <p className="connection-phase" data-state={phaseState} role="status">{currentLabel}</p>
       <div className="connection-actions">
-        <button className="connection-button" type="button" disabled={removing || status.type === 'closing'} onClick={close}>
-          {status.type === 'closeFailed' ? '重试关闭' : removing ? '正在关闭' : '关闭'}
+        <button className="connection-button" type="button" disabled={!close || removing || status.type === 'closing'} onClick={close}>
+          {!close ? '请先取消固定' : status.type === 'closeFailed' ? '重试关闭' : removing ? '正在关闭' : '关闭'}
         </button>
         {((failed && status.type !== 'closeFailed') || status.type === 'cancelled') && <button className="connection-button" type="button" disabled={removing} onClick={retry}>重新连接</button>}
       </div>
