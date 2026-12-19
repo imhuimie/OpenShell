@@ -9,7 +9,7 @@ type Layout = { ids: string[]; axis: 'row' | 'column' };
 type Template = { name: string; slots: Slot[]; axis: Layout['axis'] } & ({ ratio: number } | { width: number; height: number });
 type Pane = { id: string; host?: HostProfile; alias?: string; available: boolean };
 
-function readTemplates(): Template[] {
+export function readTemplates(): Template[] {
   try {
     const list = JSON.parse(localStorage.getItem(key) ?? '[]');
     if (!Array.isArray(list)) return [];
@@ -20,12 +20,14 @@ function readTemplates(): Template[] {
   } catch { return []; }
 }
 
-export function WorkspaceTemplates({ hosts, panes, layout, width, height, close, apply, connect }: {
+export function WorkspaceTemplates({ hosts, panes, layout, width, height, close, apply, connect, first }: {
+  first?: string;
   hosts: HostProfile[]; panes: Pane[]; layout: Layout | null; width: number; height: number; close: () => void;
   apply: (layout: Layout, width: number, height: number, aliases: Map<string, string | undefined>) => void;
   connect?: (host: HostProfile) => void;
 }) {
   const [templates, setTemplates] = useState(readTemplates);
+  const ordered = first ? [...templates].sort((a, b) => Number(b.name === first) - Number(a.name === first)) : templates;
   const [name, setName] = useState('');
   const [error, setError] = useState('');
   const ready = panes.filter(({ available, host }) => available && host && hosts.some(h =>
@@ -58,7 +60,7 @@ export function WorkspaceTemplates({ hosts, panes, layout, width, height, close,
           <button type="submit" disabled={!name.trim()} className="button primary">保存当前分屏</button>
         </form> : <p className="hint">请用已保存主机的就绪终端组成双屏或四屏，再保存模板。</p>}
         {error && <p role="alert" className="field-error">{error}</p>}
-        {templates.map(template => {
+        {ordered.map(template => {
           const available = new Set(ready);
           const items = template.slots.map(slot => ({ host: hosts.find(h => h.id === slot.hostId), slot, pane: undefined as Pane | undefined }));
           // 先为所有槽位保留同名会话，避免前面的缺失别名占用后面的匹配项。

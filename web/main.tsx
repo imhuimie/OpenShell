@@ -16,7 +16,7 @@ import { SessionLogs } from './session-logs';
 import { SessionTab } from './session-tab';
 import { SplitDivider } from './split-divider';
 import { SystemSidebar, useSystemLayout, type SystemLayout } from './system-layout';
-import { WorkspaceTemplates } from './workspace-templates';
+import { readTemplates, WorkspaceTemplates } from './workspace-templates';
 import { Recovery, RecoveryCard, OnlineDuration, type Retry } from './recovery';
 import { keepaliveOptions } from './keepalive';
 import { Forwarding } from './forwarding';
@@ -273,6 +273,9 @@ function App() {
   const [appearance, setAppearance] = useState(loadAppearance);
   const display = useDisplay(!showLibrary && !showSftp);
   const [panel, setPanel] = useState<'commands' | 'appearance' | 'settings' | 'templates' | null>(null);
+  const [firstTemplate, setFirstTemplate] = useState<string>();
+  const [previewId, setPreviewId] = useState<string>();
+  const newHost = hostActions ? () => { navigate('hosts'); hostActions.newHost(); } : undefined;
   const blocked = !!draft || editingHost;
   const openShortcut = useEffectEvent((target: 'settings' | 'commands') => {
     if (!blocked && !panel && !document.querySelector('dialog[open], .side-drawer:not(.host-summary):not([hidden]):not([hidden] *)')) setPanel(target);
@@ -298,7 +301,7 @@ function App() {
     <header className="session-chrome" aria-label="OpenShell">
       <AppMenu mac={mac} commandKey={display.commandKey} blocked={blocked} panel={setPanel}
         navigate={next => { navigate(next); tabButtons.current.get(next)?.focus(); }}
-        newHost={hostActions ? () => { navigate('hosts'); hostActions.newHost(); } : undefined}
+        newHost={newHost}
         connect={desktop && tabs.length < MAX_TABS ? () => openTab() : undefined}
         collapsed={navCollapsed} toggleNav={showLibrary ? () => setNavCollapsed(value => !value) : undefined} />
       <div className="tab-strip" role="tablist" aria-label="标签页">
@@ -333,8 +336,9 @@ function App() {
     </header>
     {panel === 'commands' && <CommandPalette hosts={hosts} tabs={visibleTabs.filter((tab) => !removing.includes(tab.id)).map((tab) => ({ id: tab.id, title: tab.title, state: tab.recoveryLabel ?? labels[tab.status] }))}
       navigate={(next) => { navigate(next); tabButtons.current.get(next === 'sftp' ? 'sftp' : 'hosts')?.focus(); }} select={setSelected}
-      templates={() => setPanel('templates')} connect={desktop && tabs.length < MAX_TABS ? openTab : undefined} settings={() => setPanel('settings')} appearance={() => setPanel('appearance')} close={() => setPanel(null)} />}
-    {panel === 'templates' && <WorkspaceTemplates hosts={hosts} layout={layout} width={width} height={height} close={() => setPanel(null)}
+      newHost={newHost} snippets={snippetStore.snippets} preview={id => { navigate('snippets'); setPreviewId(id); }}
+      layouts={readTemplates()} templates={name => { setFirstTemplate(name); setPanel('templates'); }} connect={desktop && tabs.length < MAX_TABS ? openTab : undefined} settings={() => setPanel('settings')} appearance={() => setPanel('appearance')} close={() => setPanel(null)} />}
+    {panel === 'templates' && <WorkspaceTemplates first={firstTemplate} hosts={hosts} layout={layout} width={width} height={height} close={() => { setFirstTemplate(undefined); setPanel(null); }}
       panes={visibleTabs.map(tab => ({ ...tab, available: tab.status === 'ready' && !removing.includes(tab.id) }))}
       connect={desktop && tabs.length < MAX_TABS ? host => openTab(host, undefined, 'options') : undefined}
       apply={(layout, width, height, aliases) => {
@@ -348,7 +352,7 @@ function App() {
     {panel === 'appearance' && <AppearanceDialog value={appearance} apply={setAppearance} close={() => setPanel(null)} />}
     <section className="session-area" aria-label="会话工作区" data-split={zoomed ? undefined : grid ? 'grid' : split?.axis} data-count={split?.ids.length}>
       <div className="library-workspace" role="tabpanel" id="panel-library" aria-labelledby="tab-hosts" hidden={!showLibrary}>
-        <HostLibrary ref={setHostActions} hosts={hosts} setHosts={setHosts} preferences={preferences} onEditorChange={setEditingHost} desktop={desktop} view={view} navigate={navigate} snippets={<SnippetsView {...snippetStore} />} logs={<SessionLogs desktop={desktop} />}
+        <HostLibrary ref={setHostActions} hosts={hosts} setHosts={setHosts} preferences={preferences} onEditorChange={setEditingHost} desktop={desktop} view={view} navigate={navigate} snippets={<SnippetsView {...snippetStore} previewId={previewId} onPreview={() => setPreviewId(undefined)} />} logs={<SessionLogs desktop={desktop} />}
           forwarding={showLibrary && <Forwarding hosts={() => navigate('hosts')} sessions={visibleTabs.flatMap((tab, i) => tab.sessionId && !removing.includes(tab.id)
             ? [{ id: tab.sessionId, label: `标签 ${i + 1} · ${tab.title} · ${tab.target}` }] : [])} />}
           openManual={(initial) => openTab(undefined, initial)} openHost={(host, intent) => openTab(host, undefined, intent)} openFiles={openFiles} selectedHostId={draft?.host?.id} connecting={!!draft}

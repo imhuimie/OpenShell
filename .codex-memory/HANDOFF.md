@@ -1,5 +1,5 @@
-# 接管｜2026-12-19
+# 接管｜2026-12-20
 
-v0.1.6 功能基线 `e8e4d6c`：三四屏、放大还原、四屏模板、直连安全重连和状态增强。发布由 main 的 Windows release 流水线生成未签名预发行版，结果以 GitHub Release 与标签为准。入口 web/main.tsx、web/recovery.tsx、web/workspace-templates.tsx。SSH 与 SFTP 独立；不重放输入，不继承日志或转发。
+基线 main `70c60ab`，已核对 GitHub v0.1.6 预发行标签和 Windows 安装包。分支 `feature/key-workspace` 未提交：密钥抽屉与新建主机一致，右上角保存后显示公钥和指纹，私钥不返前端；已有命令面板补片段、模板搜索和新建主机。入口 web/vault-tools.tsx、web/command-palette.tsx。生产构建及三视口 36 项模拟回归通过。
 
-旧 Windows 包 `0.1.6-test.1+1f860b2` 不含以上改动。下一步需新构建、Windows 测试机和获授权的 Linux 主机，按 ARCHITECTURE.md 核对 PTY、输入法、断网恢复、指纹阻止、停止采集与四屏隔离。收集环境与复现步骤，不收集凭据。未经另行授权不发布安装包。
+用户暂缓实机；v0.1.6 不含本轮改动。后续按授权推进，标签移动、重命名、复制等已有，先局部核实差距。SSH 与 SFTP 独立，不重放输入，不继承日志或转发。未授权不提交、推送或发布。

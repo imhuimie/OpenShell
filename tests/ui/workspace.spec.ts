@@ -39,6 +39,12 @@ async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'libra
           case 'session_logs_read': return '测试日志内容';
           case 'session_logs_delete': return;
           case 'keys_list': case 'known_hosts_list': return [];
+          case 'keys_generate': {
+            const { label, options } = args as unknown as { label: string; options: { algorithm: string; passphrase: string | null; savePassphrase: boolean } };
+            if (label === '重名') throw new Error('密钥名称已存在');
+            return { id: 'key-test', label, algorithm: options.algorithm, encrypted: !!options.passphrase, hasSavedPassphrase: options.savePassphrase,
+              fingerprint, publicKey: `ssh-rsa ${'A'.repeat(380)} fixture` };
+          }
           case 'diagnostic_run': return { status: 'replied', sampledAtMs: Date.now(), rttsMs: [11, 13], rttUpperBoundsMs: [], lossPercent: 0, target: host };
           case 'monitor_collect': {
             if (scenario !== 'library') throw '测试环境未提供采样数据';
@@ -138,6 +144,78 @@ async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'libra
 function calls(page: Page, command: string) {
   return page.evaluate((command) => (window as unknown as { openshellCalls: Call[] }).openshellCalls.filter((call) => call.command === command), command);
 }
+
+test('密钥抽屉保护草稿，右上角保存后只展示公钥和指纹', async ({ page }) => {
+  await start(page, 'library');
+  await page.getByRole('button', { name: '密钥库' }).click();
+  const generate = page.getByRole('button', { name: '生成密钥', exact: true });
+  await generate.click();
+  const drawer = page.getByRole('complementary', { name: '生成 SSH 密钥' });
+  const save = drawer.locator('header').getByRole('button', { name: '保存', exact: true });
+  const name = drawer.getByLabel('名称');
+  const passphrase = drawer.getByLabel(/密钥口令/);
+  const toggle = drawer.getByRole('switch');
+  await expect(save).toBeInViewport();
+  await expect(drawer.getByRole('radio', { name: 'Ed25519' })).toBeChecked();
+  await expect(toggle).toBeDisabled();
+  await expect(toggle).toHaveCSS('width', '36px');
+  await name.fill('重名');
+  await drawer.getByText('RSA', { exact: true }).click();
+  await passphrase.fill('fixture');
+  await toggle.check();
+  await passphrase.press('Escape');
+  await page.getByRole('button', { name: '继续编辑' }).click();
+  await expect(toggle).toBeChecked();
+  expect(await calls(page, 'keys_generate')).toHaveLength(0);
+  await save.click();
+  await expect(drawer.getByRole('alert')).toHaveText('密钥名称已存在');
+  await name.fill('测试密钥');
+  await passphrase.fill('');
+  await expect(toggle).not.toBeChecked();
+  await save.click();
+  const key = page.getByLabel('OpenSSH 公钥');
+  await expect(key).toContainText('ssh-rsa');
+  await expect(page.getByText(fingerprint, { exact: true })).toBeVisible();
+  expect((await calls(page, 'keys_generate')).map(c => c.args)).toEqual([
+    { label: '重名', options: { algorithm: 'rsa2048', passphrase: 'fixture', savePassphrase: true } },
+    { label: '测试密钥', options: { algorithm: 'rsa2048', passphrase: null, savePassphrase: false } },
+  ]);
+  await expect(page.getByRole('button', { name: '复制公钥' })).toBeInViewport();
+  await expect(passphrase).toHaveCount(0);
+  await page.getByLabel('关闭独立密钥详情面板').click();
+  await generate.click();
+  await name.fill('未保存');
+  await page.getByRole('tab', { name: 'SFTP' }).click();
+  await page.getByRole('button', { name: '放弃更改' }).click();
+  await expect(drawer).toHaveCount(0);
+  await expect(generate).toBeVisible();
+  expect(await calls(page, 'keys_generate')).toHaveLength(2);
+});
+
+test('命令面板按名称打开片段、模板与新建主机，不自动执行或连接', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('openshell.snippets', JSON.stringify([{ id: 'a', name: '检查磁盘', group: '运维', command: 'df -h\npwd' }]));
+    localStorage.setItem('openshell.splitTemplates', JSON.stringify(['默认布局', '夜间布局'].map(name => ({ name, axis: 'row', ratio: 50, slots: [{ hostId: 'a' }, { hostId: 'b' }] }))));
+  });
+  await start(page, 'library');
+  async function choose(query: string) {
+    await page.getByRole('button', { name: '命令面板', exact: true }).click();
+    const input = page.getByRole('combobox', { name: '搜索命令、标签和主机' });
+    await input.fill(query);
+    await input.press('Enter');
+  }
+  await choose('检查磁盘');
+  await expect(page.getByRole('complementary', { name: '编辑片段' }).locator('textarea')).toHaveValue('df -h\npwd');
+  await page.getByLabel('关闭编辑片段面板').click();
+  await choose('夜间布局');
+  await expect(page.getByRole('dialog').locator('h3').first()).toContainText('夜间布局');
+  await page.getByLabel('关闭工作区模板').click();
+  await choose('新建主机');
+  await expect(page.getByRole('complementary', { name: '新建主机' })).toBeVisible();
+  expect(await calls(page, 'ssh_connect')).toHaveLength(0);
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(0);
+  expect(await calls(page, 'ssh_input')).toHaveLength(0);
+});
 
 async function openSettings(page: Page) {
   await page.getByRole('button', { name: '应用菜单' }).click();

@@ -82,12 +82,13 @@ function SearchBox({ value, change, label, disabled }: { value: string; change: 
   </label>;
 }
 
-export function VaultDrawer({ title, close, children, locked = false }: { title: string; close: () => void; children: ReactNode; locked?: boolean }) {
+export function VaultDrawer({ title, close, children, locked = false, action }: { title: string; close: () => void; children: ReactNode; locked?: boolean; action?: ReactNode }) {
   const titleId = useId();
   return <DismissibleDrawer className="side-drawer vault-drawer" aria-labelledby={titleId} dismiss={close} lockOutside={locked}>
     <header className="drawer-header">
       <h2 id={titleId}>{title}</h2>
-      <button className="icon-button vault-close" type="button" aria-label={`关闭${title}面板`} disabled={locked} onClick={close}>×</button>
+      {action}
+      <button className="icon-button vault-close" type="button" aria-label={`关闭${title}面板`} disabled={locked} onClick={close}><Icon name="collapse" size={19} /></button>
     </header>
     {children}
   </DismissibleDrawer>;
@@ -113,7 +114,7 @@ function failureMessage(error: unknown, fallback: string) {
   return error instanceof Error ? error.message : fallback;
 }
 
-export function SnippetsView({ snippets, save, remove }: SnippetLibrary) {
+export function SnippetsView({ snippets, save, remove, previewId, onPreview }: SnippetLibrary & { previewId?: string; onPreview: () => void }) {
   const [search, setSearch] = useState('');
   const [group, setGroup] = useState('');
   const [draft, setDraft] = useState<Snippet | null>(null);
@@ -127,6 +128,17 @@ export function SnippetsView({ snippets, save, remove }: SnippetLibrary) {
   const matches = (snippet: Snippet) => `${snippet.name} ${snippet.group} ${snippet.command}`.toLowerCase().includes(query);
   const visibleGroups = group || query ? [] : groups.filter(([name]) => name);
   const visibleSnippets = snippets.filter((snippet) => (group ? snippet.group === group : query || !snippet.group) && matches(snippet));
+
+  useEffect(() => {
+    if (!previewId) return;
+    const snippet = snippets.find(item => item.id === previewId);
+    if (snippet && newButton.current) {
+      setGroup(snippet.group);
+      setSearch('');
+      openEditor(snippet, newButton.current);
+    }
+    onPreview();
+  }, [previewId, snippets, onPreview]);
 
   function changeGroup(next: string) {
     setGroup(next);
@@ -272,6 +284,15 @@ export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts
   const [drawer, setDrawer] = useState<{ type: 'choose' | 'generate' } | { type: 'details'; hostId: string } | { type: 'key'; keyId: string } | null>(null);
   const [hostChoice, setHostChoice] = useState('');
   const [hasPassphrase, setHasPassphrase] = useState(false);
+  const [showPassphrase, setShowPassphrase] = useState(false);
+  const keyForm = useRef<HTMLFormElement>(null);
+  const discard = useRef<HTMLDialogElement>(null);
+  function requestClose() {
+    if (busy || !keyForm.current) return;
+    const fields = new FormData(keyForm.current);
+    if (fields.get('label') || fields.get('passphrase') || fields.get('algorithm') !== 'ed25519') discard.current?.showModal();
+    else closeDrawer();
+  }
   const [savePassphrase, setSavePassphrase] = useState(false);
   const [keys, setKeys] = useState<GeneratedKey[]>([]);
   const [loadingKeys, setLoadingKeys] = useState(desktop);
@@ -347,6 +368,7 @@ export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts
       <div className="workspace-toolbar">
         <button ref={newKeyButton} className="tool-button vault-primary" type="button" disabled={!desktop || loadingKeys || !!loadError} onClick={(event) => {
           trigger.current = event.currentTarget;
+          setShowPassphrase(false);
           setHasPassphrase(false);
           setSavePassphrase(false);
           setDrawer({ type: 'generate' });
@@ -356,12 +378,11 @@ export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts
           setHostChoice(hosts.length === 1 ? hosts[0]!.id : '');
           setDrawer({ type: 'choose' });
         }}><Icon name="plus" />设置私钥</button>
-        <SearchBox label="搜索主机私钥" value={search} change={setSearch} disabled={!desktop} />
+        <SearchBox label="搜索密钥或主机" value={search} change={setSearch} disabled={!desktop} />
       </div>
       <div className="library-content">
-        <h1 className="section-title" id={titleId}>SSH 私钥</h1>
+        <h1 className="section-title" id={titleId}>SSH 密钥</h1>
         <section className="item-section" aria-label="独立密钥">
-          <h2 className="section-title">独立密钥</h2>
           {loadingKeys && <p className="hint" role="status">正在加载密钥…</p>}
           {loadError && <><p className="field-error" role="alert">{loadError}</p><button className="tool-button" type="button" onClick={() => { void loadKeys(); }}>重试读取密钥</button></>}
           {!loadingKeys && !loadError && !visibleKeys.length && <p className="vault-empty">{query ? '没有匹配的独立密钥。' : '还没有独立密钥。生成的私钥只存入系统凭据库。'}</p>}
@@ -387,36 +408,56 @@ export function KeychainView({ hosts, desktop, editHost, addressLabel }: { hosts
         <p className="vault-note"><Icon name="lock" />界面只显示公钥及主机凭据的保存状态，不读取或显示私钥。</p>
       </div>
     </div>
-    {drawer?.type === 'generate' && <VaultDrawer title="生成 SSH 密钥" close={closeDrawer} locked={busy}>
-      <form className="vault-drawer-form" onSubmit={(event) => { void generate(event); }}>
+    {drawer?.type === 'generate' && <VaultDrawer title="生成 SSH 密钥" close={requestClose} locked={busy}
+      action={<button className="button primary small" type="submit" form="generate-key" disabled={busy}>{busy ? '正在保存…' : '保存'}</button>}>
+      <form id="generate-key" ref={keyForm} className="vault-drawer-form key-form" onSubmit={event => { void generate(event); }}>
         <div className="drawer-body">
           <fieldset className="drawer-section vault-fields" disabled={busy}>
             <label>名称<input name="label" required maxLength={80} autoFocus placeholder="例如：个人开发密钥" /></label>
-            <label>密钥类型<select name="algorithm" defaultValue="ed25519">
-              {Object.entries(keyAlgorithms).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select></label>
-            <label>密钥口令 <span className="vault-optional">可选</span><input name="passphrase" type="password" autoComplete="new-password" maxLength={256} placeholder="设置口令可加密私钥" onChange={(event) => {
-              const filled = event.currentTarget.value.length > 0;
-              setHasPassphrase(filled);
-              if (!filled) setSavePassphrase(false);
-            }} /></label>
-            <label className="check-control"><input name="savePassphrase" type="checkbox" checked={savePassphrase} disabled={!hasPassphrase} onChange={(event) => setSavePassphrase(event.currentTarget.checked)} />保存口令</label>
-            <p className="hint">私钥仅保存在本机系统凭据库。设置但不保存口令时，每次连接都需要输入；若遗忘口令，将无法解锁这把密钥。</p>
+            <div><strong id="algorithm-title">密钥类型</strong>
+              <div className="segmented" role="radiogroup" aria-labelledby="algorithm-title">
+                {Object.entries(keyAlgorithms).map(([value, label]) => <label key={value} title={label}>
+                  <input type="radio" name="algorithm" aria-label={label} value={value} defaultChecked={value === 'ed25519'} /><span>{label.split(' ')[0]}</span>
+                </label>)}
+              </div>
+            </div>
+          </fieldset>
+          <fieldset className="drawer-section vault-fields" disabled={busy}>
+            <div className="key-passphrase">
+              <label>密钥口令 <span className="vault-optional">可选</span><input name="passphrase" type={showPassphrase ? 'text' : 'password'} autoComplete="new-password" spellCheck={false} maxLength={256} placeholder="设置口令可加密私钥" onChange={event => {
+                const filled = event.currentTarget.value.length > 0;
+                setHasPassphrase(filled);
+                if (!filled) setSavePassphrase(false);
+              }} /></label>
+              <button type="button" className="icon-button" aria-label={showPassphrase ? '隐藏口令' : '显示口令'} onClick={() => setShowPassphrase(!showPassphrase)}><Icon name="eye" /></button>
+            </div>
+            <label className="check-control">保存口令<input name="savePassphrase" type="checkbox" role="switch" checked={savePassphrase} disabled={!hasPassphrase} onChange={event => setSavePassphrase(event.currentTarget.checked)} /></label>
+            <p className="hint">{savePassphrase ? '口令将与私钥一起存入系统凭据库。' : hasPassphrase ? '每次连接时输入口令。遗忘后无法解锁私钥。' : '不设置口令时，私钥不会使用口令加密。'}</p>
           </fieldset>
           <FeedbackMessage feedback={feedback} />
+          <p className="vault-note"><Icon name="lock" />保存后显示公钥和指纹。私钥仅存入本机系统凭据库。</p>
         </div>
-        <footer className="drawer-footer">
-          <button className="tool-button vault-cancel" type="button" disabled={busy} onClick={closeDrawer}>取消</button>
-          <button className="tool-button vault-primary" type="submit" disabled={busy}>{busy ? '正在生成…' : '生成并保存'}</button>
-        </footer>
       </form>
+      <dialog className="host-dialog" ref={discard} aria-labelledby="discard-key-title" onKeyDown={event => event.stopPropagation()}>
+        <h2 id="discard-key-title">放弃未保存的更改？</h2>
+        <p>尚未生成密钥，放弃后将清除本次输入。</p>
+        <div className="dialog-actions">
+          <button type="button" className="button secondary" onClick={() => discard.current?.close()}>继续编辑</button>
+          <button type="button" className="button destructive" onClick={closeDrawer}>放弃更改</button>
+        </div>
+      </dialog>
     </VaultDrawer>}
     {activeKey && <VaultDrawer title="独立密钥详情" close={closeDrawer} locked={busy || confirmDelete}>
       <div className="drawer-body">
-        <div className="drawer-section">
-          <h3>{activeKey.label}</h3>
-          <p className="hint">{keyAlgorithms[activeKey.algorithm]} · {activeKey.encrypted ? (activeKey.hasSavedPassphrase ? '口令已保存到系统凭据库' : '连接时输入口令') : '未设置口令'}</p>
-          <code className="fingerprint">{activeKey.fingerprint}</code>
+        <div className="drawer-section key-summary">
+          <span className="item-icon"><Icon name="key" /></span>
+          <div><h3>{activeKey.label}</h3>
+            <p className="hint">{keyAlgorithms[activeKey.algorithm]} · {activeKey.encrypted ? (activeKey.hasSavedPassphrase ? '口令已保存到系统凭据库' : '连接时输入口令') : '未设置口令'}</p>
+          </div>
+          <code className="fingerprint" aria-label="密钥指纹">{activeKey.fingerprint}</code>
+        </div>
+        <div className="drawer-section key-public">
+          <h3>OpenSSH 公钥</h3>
           <pre className="public-key" aria-label="OpenSSH 公钥" tabIndex={0}>{activeKey.publicKey}</pre>
           <p className="hint">将公钥添加到你管理的服务器后，可在主机详情中选用。已绑定主机保存独立的凭据副本。</p>
         </div>

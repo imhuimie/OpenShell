@@ -164,7 +164,24 @@
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
-.vault-workspace.vault-tools .drawer-header h2 { margin: 0; color: var(--text); font-size: 14px; font-weight: 700; }
+.vault-workspace.vault-tools .drawer-header h2 { margin: 0 auto 0 0; color: var(--text); font-size: 14px; font-weight: 700; }
+.key-form .segmented { grid-template-columns: repeat(3, 1fr); }
+.key-form .segmented input { margin: 0; padding: 0; min-height: 0; }
+.key-form .segmented span { font-size: 12px; color: var(--muted); }
+.key-form .segmented input:checked + span { background: #0872bf; color: white; }
+.key-passphrase { position: relative; }
+.key-passphrase input { padding-right: 36px; }
+.key-passphrase button { position: absolute; right: 1px; bottom: 1px; }
+.key-form .check-control { justify-content: space-between; }
+.key-form .check-control input[role=switch] { appearance: none; width: 36px; height: 20px; padding: 2px; border-radius: 12px; background: var(--muted); cursor: pointer; }
+.key-form .check-control input::before { content: ''; display: block; width: 14px; height: 14px; border-radius: 50%; background: white; }
+.key-form .check-control input:checked { background: #0872bf; }
+.key-form .check-control input:checked::before { transform: translateX(16px); }
+.key-form .check-control input:disabled { opacity: .45; cursor: default; }
+.key-summary { grid-template-columns: auto minmax(0, 1fr); align-items: center; overflow-wrap: anywhere; }
+.key-summary .fingerprint { grid-column: 1 / -1; margin: 0; user-select: text; }
+.key-public .public-key { margin: 0; max-height: 30vh; overflow: auto; user-select: text; }
+@media (forced-colors: active) { .key-form .check-control input[role=switch] { appearance: auto; } .key-form .check-control input::before { display: none; } }
 .vault-workspace.vault-tools .drawer-header .vault-close { border-color: transparent; background: transparent; color: var(--muted); font-size: 21px; font-weight: 400; }
 .vault-drawer-form { display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .vault-workspace.vault-tools .drawer-body { flex: 1; min-height: 0; overflow: auto; padding: 16px; }

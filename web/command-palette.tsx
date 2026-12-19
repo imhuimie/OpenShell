@@ -21,8 +21,12 @@ export function WorkspaceDialog({ title, close, children }: { title: string; clo
 
 type Command = { icon: ComponentProps<typeof Icon>['name']; label: string; detail: string; keywords?: string; run: () => void };
 
-export function CommandPalette({ hosts, tabs, navigate, select, connect, appearance, settings, templates, close }: {
-  templates: () => void;
+export function CommandPalette({ hosts, tabs, navigate, select, connect, appearance, settings, templates, close, newHost, snippets, preview, layouts }: {
+  templates: (name?: string) => void;
+  layouts: { name: string; slots: unknown[] }[];
+  snippets: { id: string; name: string; group: string }[];
+  preview: (id: string) => void;
+  newHost?: () => void;
   settings: () => void;
   hosts: HostProfile[]; tabs: { id: string; title: string; state: string }[];
   navigate: (view: LibraryView | 'sftp') => void; select: (id: string) => void;
@@ -46,6 +50,9 @@ export function CommandPalette({ hosts, tabs, navigate, select, connect, appeara
   commands.unshift(...tabs.map((tab, i): Command => ({ icon: 'terminal', label: tab.title, detail: `标签 ${i + 1} · ${tab.state}`, run: () => select(tab.id) })));
   if (connect) for (const host of hosts) commands.push({ icon: 'server', label: `连接 ${host.name}`, detail: `${host.username}@${addressLabel(host)}`,
     keywords: [host.group, ...(host.tags ?? [])].join(' '), run: () => connect(host) });
+  if (newHost) commands.push({ icon: 'plus', label: '新建主机', detail: '主机库', run: newHost });
+  for (const layout of layouts) commands.push({ icon: 'grid', label: layout.name, detail: `${layout.slots.length} 屏模板`, run: () => templates(layout.name) });
+  for (const snippet of snippets) commands.push({ icon: 'snippet', label: snippet.name, detail: `预览片段${snippet.group ? ` · ${snippet.group}` : ''}`, run: () => preview(snippet.id) });
   const term = query.trim().toLowerCase();
   const matches = commands.filter(({ label, detail, keywords }) => `${label} ${detail} ${keywords ?? ''}`.toLowerCase().includes(term));
   const current = Math.min(index, matches.length - 1);
@@ -59,7 +66,7 @@ export function CommandPalette({ hosts, tabs, navigate, select, connect, appeara
     <div className="palette-query"><Icon name="search" size={19} />
       <input role="combobox" aria-label="搜索命令、标签和主机" aria-expanded="true" aria-controls="palette-options"
         aria-activedescendant={current < 0 ? undefined : `command-${current}`} autoComplete="off" spellCheck={false}
-        placeholder="搜索命令、标签和主机…" value={query} onChange={(event) => { setQuery(event.target.value); setIndex(0); }}
+        placeholder="搜索主机、标签、片段、模板或操作…" value={query} onChange={(event) => { setQuery(event.target.value); setIndex(0); }}
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing || !matches.length) return;
           if (event.key === 'Enter') {
