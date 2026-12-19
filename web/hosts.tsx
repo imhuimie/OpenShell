@@ -45,7 +45,13 @@ export function AddressFields({ initial }: { initial?: Partial<Address> }) {
   </>;
 }
 
-type EditorState = { type: 'transfer'; profile?: never } | { type: 'edit'; profile?: HostProfile; copy?: HostProfile } | { type: 'delete'; profile: HostProfile } | { type: 'badge'; profile: HostProfile };
+function groupPaths(name: string) {
+  const parts = name.split('/');
+  if (parts.some(part => !part || part !== part.trim())) return [name];
+  return parts.map((_, i) => parts.slice(0, i + 1).join('/'));
+}
+
+type EditorState = { type: 'transfer'; profile?: never; move?: { id: string; destination: string } } | { type: 'edit'; profile?: HostProfile; copy?: HostProfile } | { type: 'delete'; profile: HostProfile } | { type: 'badge'; profile: HostProfile };
 type HostMenu = { id: string; x: number; y: number; trigger: HTMLElement };
 
 export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, navigate, snippets, logs, forwarding, openHost, openFiles, openManual, openHostIds, selectedHostId, atCapacity, connecting, onEditorChange }: {
@@ -83,6 +89,16 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
   const editorTrigger = useRef<HTMLElement | null>(null);
   const detailActions = useRef<HTMLDivElement>(null);
   const pendingSelection = useRef<number | undefined>(undefined);
+  const drag = useRef<{ x: number; y: number; over?: HTMLElement | null } | null>(null);
+  const moved = useRef(false);
+  function clearDrag() {
+    drag.current?.over?.removeAttribute('data-over');
+    drag.current = null;
+  }
+  function moveHost(id: string, destination: string, trigger: HTMLElement) {
+    if (!canCreate || openHostIds.has(id)) return;
+    openEditor({ type: 'transfer', move: { id, destination } }, trigger);
+  }
 
   useEffect(() => {
     const cancel = () => window.clearTimeout(pendingSelection.current);
@@ -136,9 +152,23 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
     if (restoreFocus) window.requestAnimationFrame(() => editorTrigger.current?.focus());
   }
   const query = search.trim().toLowerCase();
-  const groups = new Map<string, number>();
-  for (const host of hosts) if (host.group) groups.set(host.group, (groups.get(host.group) ?? 0) + 1);
+  const groups = new Map<string, { parent: string | null; count: number }>();
+  const paths = new Map<string, string[]>();
+  for (const host of hosts) {
+    if (!host.group) continue;
+    const path = groupPaths(host.group);
+    paths.set(host.id, path);
+    path.forEach((name, i) => groups.set(name, { parent: path[i - 1] ?? null, count: (groups.get(name)?.count ?? 0) + 1 }));
+  }
   const currentGroup = group && groups.has(group) ? group : null;
+  useEffect(() => { if (group && !currentGroup) setGroup(null); }, [group, currentGroup]);
+  const groupColors = Array.from(groups.keys()).sort((a, b) => a.localeCompare(b));
+  const children = groupColors.filter(name => groups.get(name)?.parent === currentGroup);
+  const trail = currentGroup ? groupPaths(currentGroup) : [];
+  function enterGroup(name: string | null) {
+    setGroup(name);
+    setSelection(undefined);
+  }
   const tagChoices = new Map<string, string>();
   for (const host of hosts) for (const label of host.tags ?? []) {
     if (!tagChoices.has(label.toLowerCase())) tagChoices.set(label.toLowerCase(), label);
@@ -146,7 +176,7 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
   const currentTag = tagChoices.has(tag) ? tag : '';
   const favorites = new Set(preferences.favorites);
   const recent = new Map(preferences.recent.map((id, index) => [id, index]));
-  const matching = hosts.filter((host) => (!currentGroup || host.group === currentGroup)
+  const matching = hosts.filter((host) => (!currentGroup || paths.get(host.id)?.includes(currentGroup))
     && (!currentTag || host.tags?.some((label) => label.toLowerCase() === currentTag))
     && [host.name, host.username, addressLabel(host), host.group ?? '', ...(host.tags ?? [])].join(' ').toLowerCase().includes(query));
   const pinned = matching.filter((host) => favorites.has(host.id));
@@ -155,7 +185,6 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
   const exactHosts = visibleHosts.filter((host) => [host.name, host.host, addressLabel(host), `${host.username}@${addressLabel(host)}`, `${host.username}@${host.host}`].some((value) => value.toLowerCase() === query));
   const matchedHost = exactHosts.length === 1 ? exactHosts[0] : visibleHosts.length === 1 ? visibleHosts[0] : undefined;
   const ambiguous = exactHosts.length > 1 || (!matchedHost && visibleHosts.length > 1 && !query.includes('@'));
-  const groupColors = Array.from(groups.keys()).sort((a, b) => a.localeCompare(b));
   const activeId = selectedHostId ?? editor?.profile?.id ?? selection;
   const canManage = desktop && !loading && !connecting && !editor;
   const canCreate = canManage && !loadError;
@@ -247,7 +276,13 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
         </div>
       </div>
       <div className="library-content">
-        {currentGroup && <div className="breadcrumb"><button type="button" onClick={() => setGroup(null)}>全部主机</button><Icon name="chevronRight" size={12} /><span>{currentGroup}</span></div>}
+        {currentGroup && <nav className="breadcrumb" aria-label="分组路径">
+          <button type="button" onClick={() => enterGroup(null)}>全部主机</button>
+          {trail.map((name, index) => <span key={name}><Icon name="chevronRight" size={12} />
+            {name === currentGroup ? <span aria-current="page">{name.slice(index ? trail[index - 1]!.length + 1 : 0)}</span>
+              : <button type="button" data-group-path={name} onClick={() => enterGroup(name)}>{name.split('/').at(-1)}</button>}
+          </span>)}
+        </nav>}
         <div className="host-scopes" role="group" aria-label="主机范围">
           {([['all', '全部', matching.length], ['favorite', '收藏', pinned.length], ['recent', '最近连接', latest.length]] as const).map(([key, label, count]) =>
             <button type="button" key={key} aria-label={label} aria-pressed={scope === key} onClick={() => { setScope(key); setSelection(undefined); }}>
@@ -257,12 +292,12 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
           {scope === 'recent' && preferences.recent.length > 0 && <button type="button" className="clear-recent" onClick={preferences.clearRecent}>清空最近记录</button>}
         </div>
         {preferences.unsaved && <p className="field-error" role="alert">本机无法保存主机偏好，本次更改仅在当前窗口有效。</p>}
-        {scope === 'all' && !currentGroup && !query && !currentTag && groups.size > 0 && <section className="item-section" aria-labelledby="host-groups-title">
-          <h2 className="section-title" id="host-groups-title">分组</h2>
+        {scope === 'all' && !query && !currentTag && children.length > 0 && <section className="item-section" aria-labelledby="host-groups-title">
+          <h2 className="section-title" id="host-groups-title">{currentGroup ? '子分组' : '分组'}</h2>
           <ul className={`item-grid ${list ? 'item-list' : ''}`}>
-            {groupColors.map((name) => <li className="item-card" key={name}>
-              <button className="item-target" type="button" onClick={() => setGroup(name)}>
-                <span className="item-icon"><Icon name="group" size={22} /></span><span className="item-copy"><strong>{name}</strong><small>{groups.get(name)} 台主机</small></span>
+            {children.map((name) => <li className="item-card" key={name}>
+              <button className="item-target" type="button" data-group-path={name} title={name} onClick={() => enterGroup(name)}>
+                <span className="item-icon"><Icon name="group" size={22} /></span><span className="item-copy"><strong>{currentGroup ? name.slice(currentGroup.length + 1) : name}</strong><small>{groups.get(name)!.count} 台主机</small></span>
               </button>
             </li>)}
           </ul>
@@ -287,8 +322,37 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
               const trigger = event.currentTarget.querySelector<HTMLButtonElement>('.item-target');
               if (trigger) openHostMenu(profile.id, trigger, event.clientX, event.clientY);
             }}>
-              <button className="item-target" type="button" disabled={!canManage} title="选中查看操作，双击连接" aria-label={`主机 ${profile.name}`} aria-pressed={selected}
+              <button className="item-target" type="button" disabled={!canManage} title="选中查看操作，双击连接，拖到分组移动" aria-label={`主机 ${profile.name}`} aria-pressed={selected}
+                data-movable={canCreate && !openHostIds.has(profile.id)}
+                onPointerDown={event => {
+                  if (event.button !== 0 || !event.isPrimary) return;
+                  moved.current = false;
+                  if (event.pointerType === 'touch' || !canCreate || openHostIds.has(profile.id)) return;
+                  event.currentTarget.setPointerCapture(event.pointerId);
+                  drag.current = { x: event.clientX, y: event.clientY };
+                }}
+                onPointerMove={event => {
+                  const start = drag.current;
+                  if (!start || !event.isPrimary || !(event.buttons & 1)) return;
+                  if (!moved.current && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 6) return;
+                  moved.current = true;
+                  event.currentTarget.dataset.moving = '';
+                  const target = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>('[data-group-path]');
+                  start.over?.removeAttribute('data-over');
+                  start.over = target?.dataset.groupPath !== profile.group ? target : null;
+                  start.over?.setAttribute('data-over', '');
+                }}
+                onPointerUp={event => {
+                  const target = drag.current?.over;
+                  clearDrag();
+                  if (target?.dataset.groupPath && target.contains(document.elementFromPoint(event.clientX, event.clientY))) {
+                    moveHost(profile.id, target.dataset.groupPath, event.currentTarget);
+                  }
+                }}
+                onLostPointerCapture={event => { delete event.currentTarget.dataset.moving; clearDrag(); }}
+                onPointerCancel={clearDrag}
                 onClick={(event) => {
+                  if (event.detail && moved.current) return;
                   setHostMenu(null);
                   if (event.detail === 0) {
                     setSelection(profile.id);
@@ -297,7 +361,7 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
                     // Keep the second click on the same card before the grid reflows.
                     pendingSelection.current = window.setTimeout(() => setSelection(profile.id), 300);
                   }
-                }} onDoubleClick={() => connectHost(profile)} onKeyDown={(event) => {
+                }} onDoubleClick={() => { if (!moved.current) connectHost(profile); }} onKeyDown={(event) => {
                   if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
                   event.preventDefault();
                   const { left, bottom } = event.currentTarget.getBoundingClientRect();
@@ -348,6 +412,7 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
             } catch { setNotice('无法写入剪贴板，请在主机详情中手动复制。'); }
           }}><Icon name="copy" />复制连接地址</button>
           <button type="button" role="menuitem" onClick={() => openEditor({ type: 'badge', profile: menuHost }, hostMenu.trigger)}><Icon name="grid" />主机图标</button>
+          <button type="button" role="menuitem" disabled={!canCreate || openHostIds.has(menuHost.id)} onClick={() => moveHost(menuHost.id, '', hostMenu.trigger)}><Icon name="group" />移动到分组</button>
           <button type="button" role="menuitem" disabled={openHostIds.has(menuHost.id)} onClick={() => openEditor({ type: 'edit', profile: menuHost }, hostMenu.trigger)}><Icon name="pencil" />编辑主机</button>
           <button type="button" role="menuitem" disabled={openHostIds.has(menuHost.id)} onClick={() => openEditor({ type: 'delete', profile: menuHost }, hostMenu.trigger)}><Icon name="trash" />删除主机</button>
         </div>, document.body)}
@@ -381,7 +446,8 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
       else setNotice('请先关闭此主机的连接标签，再编辑凭据。');
     }} /> : view === 'known' ? <KnownHosts desktop={desktop} /> : view === 'logs' ? logs : forwarding}
     {notice && view === 'keychain' && <p className="vault-feedback" role="status">{notice}</p>}
-    {editor?.type === 'transfer' ? <HostTransfer hosts={hosts} openHostIds={openHostIds}
+    {editor && <datalist id="host-group-paths">{groupColors.map(name => <option key={name} value={name} />)}</datalist>}
+    {editor?.type === 'transfer' ? <HostTransfer hosts={hosts} openHostIds={openHostIds} move={editor.move}
       update={(profiles) => setHosts((current) => {
         const merged = new Map(current.map((profile) => [profile.id, profile]));
         for (const profile of profiles) merged.set(profile.id, profile);
@@ -598,7 +664,7 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
               <label>名称<input name="name" maxLength={120} required={!creating} value={customName ?? addressName}
                 placeholder={creating ? '默认使用主机地址' : '例如：开发服务器'} onChange={(event) => setCustomName(event.target.value)}
                 onBlur={() => { if (creating && !customName?.trim()) setCustomName(undefined); }} /></label>
-              <label>分组<input name="group" maxLength={80} defaultValue={initial ? initial.group : defaultGroup ?? undefined} placeholder="输入分组名称（可选）" /></label>
+              <label>分组<input name="group" list="host-group-paths" maxLength={80} defaultValue={initial ? initial.group : defaultGroup ?? undefined} placeholder="例如：生产环境/华东" /></label>
               <label>标签<input name="tags" maxLength={512} defaultValue={initial?.tags?.join('，')} placeholder="例如：生产，数据库" aria-describedby="host-tags-hint" /></label>
               <p className="hint" id="host-tags-hint">用逗号分隔，最多 12 个标签，每个最多 32 个字符。</p>
             </div>

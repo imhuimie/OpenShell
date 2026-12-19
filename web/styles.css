@@ -289,6 +289,11 @@ button:disabled { cursor: not-allowed; }
 .menu-popover { position: absolute; z-index: 2; top: calc(100% + 3px); right: 0; min-width: 126px; padding: 4px; border: 1px solid #e2e9ec; border-radius: 9px; background: var(--surface); box-shadow: 0 7px 22px #18263726; }
 .menu-popover button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 8px; border: 0; border-radius: var(--control-radius); color: inherit; background: transparent; white-space: nowrap; text-align: start; cursor: pointer; }
 .menu-popover button:hover { background: var(--hover); }
+.host-library [data-group-path][data-over] { background: var(--selected-bg); outline: 2px solid var(--focus); outline-offset: -2px; }
+.host-library .breadcrumb { flex-wrap: wrap; }
+.host-library .breadcrumb button { max-width: 100%; overflow-wrap: anywhere; }
+.host-library .host-card .item-target[data-movable=true] { cursor: grab; }
+.host-library .host-card .item-target[data-moving] { cursor: grabbing; opacity: .65; }
 .breadcrumb { display: flex; align-items: center; gap: 6px; margin-bottom: 18px; min-width: 0; color: var(--muted); }
 .breadcrumb button { padding: 2px 0; border: 0; color: #086db5; background: transparent; cursor: pointer; }
 .breadcrumb button:hover { text-decoration: underline; }

@@ -936,6 +936,88 @@ test('切换应用主题保留连接和终端内容，监控跟随应用配色',
   expect(errors).toEqual([]);
 });
 
+test('分组路径不混淆相似前缀，旧名称原样可用，列表双击仍连接原主机', async ({ page }) => {
+  await start(page, 'library');
+  await page.evaluate(() => {
+    const api = (window as unknown as { __TAURI_INTERNALS__: { invoke: (name: string, args: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const invoke = api.invoke;
+    api.invoke = async (name, args) => {
+      const result = await invoke(name, args);
+      if (name !== 'hosts_list') return result;
+      return (result as object[]).map((profile, i) => ({ ...profile, group: ['华东/开发', '华东区/开发', '华东//历史'][i] }));
+    };
+  });
+  await page.getByLabel('刷新主机').click();
+  await page.getByLabel('列表视图').click();
+  await page.getByTitle('华东//历史', { exact: true }).click();
+  await expect(page.getByRole('button', { name: /^主机 / })).toHaveCount(1);
+  await expect(page.getByRole('button', { name: '主机 测试节点' })).toBeVisible();
+  await page.getByRole('button', { name: '全部主机' }).click();
+  await page.getByTitle('华东', { exact: true }).click();
+  await expect(page.getByRole('button', { name: /^主机 / })).toHaveCount(1);
+  await page.getByRole('button', { name: `主机 ${host.name}` }).dblclick();
+  await expect(page.getByRole('tab', { name: /已连接/ })).toBeVisible();
+  expect(await calls(page, 'hosts_save')).toHaveLength(0);
+  expect((await calls(page, 'ssh_connect_saved')).map(c => c.args.request?.hostId)).toEqual([host.id]);
+});
+
+test('主机拖到分组只预填，取消不写，确认后保留凭据，活动主机禁止移动', async ({ page }) => {
+  const errors = await start(page, 'library');
+  const card = page.getByRole('button', { name: '主机 数据仓库' });
+  const target = page.getByRole('button', { name: /开发环境.*1 台主机/ });
+  const drawer = page.getByRole('complementary', { name: '主机配置' });
+  await card.dragTo(target);
+  await expect(drawer.getByLabel('移至分组')).toHaveValue('开发环境');
+  await drawer.getByRole('button', { name: '取消' }).click();
+  expect(await calls(page, 'hosts_save')).toHaveLength(0);
+  await card.dragTo(target);
+  await drawer.getByRole('button', { name: '保存更改 1 台' }).click();
+  await expect(page.getByRole('button', { name: /开发环境.*2 台主机/ })).toBeVisible();
+  expect((await calls(page, 'hosts_save'))[0].args.request).toMatchObject({ id: 'database', group: '开发环境', credential: { type: 'keep' } });
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(0);
+  await (await selectHost(page)).getByText('连接终端').click();
+  await expect(page.getByRole('tab', { name: /已连接/ })).toBeVisible();
+  await page.getByRole('tab', { name: '工作区' }).click();
+  await page.getByRole('button', { name: `主机 ${host.name}` }).press('Shift+F10');
+  await expect(page.getByRole('menuitem', { name: '移动到分组' })).toBeDisabled();
+  expect(errors).toEqual([]);
+});
+
+test('主机多级分组按段筛选，父组包含下级，新建继承路径，批量移出不清凭据', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await page.getByRole('button', { name: '主机 数据仓库' }).press('Shift+F10');
+  await page.getByRole('menuitem', { name: '移动到分组' }).click();
+  const drawer = page.getByRole('complementary', { name: '主机配置' });
+  await drawer.getByLabel('移至分组').fill('生产环境/华东/数据库');
+  await drawer.getByRole('button', { name: '保存更改 1 台' }).click();
+  const cards = page.getByRole('button', { name: /^主机 / });
+  await page.getByRole('button', { name: /生产环境.*2 台主机/ }).click();
+  await expect(cards).toHaveCount(2);
+  await page.getByRole('button', { name: /华东.*1 台主机/ }).click();
+  await expect(cards).toHaveCount(1);
+  await page.getByRole('button', { name: /数据库.*1 台主机/ }).click();
+  await page.getByRole('button', { name: '新建主机' }).click();
+  await expect(page.getByLabel('分组', { exact: true })).toHaveValue('生产环境/华东/数据库');
+  await page.getByLabel('关闭主机面板').click();
+  await page.getByRole('navigation', { name: '分组路径' }).getByText('生产环境').click();
+  await expect(cards).toHaveCount(2);
+  await page.getByRole('button', { name: '导入与管理' }).click();
+  await drawer.getByText('批量编辑').click();
+  await drawer.getByLabel('筛选批量编辑主机').fill('生产环境');
+  await drawer.getByLabel(/全选可编辑主机/).check();
+  await drawer.getByLabel('移出分组').check();
+  await drawer.getByRole('button', { name: '保存更改 2 台' }).click();
+  await expect(cards).toHaveCount(3);
+  const writes = await calls(page, 'hosts_save');
+  expect(writes.map(c => c.args.request)).toMatchObject([
+    { id: 'database', group: '生产环境/华东/数据库', tags: ['数据'], credential: { type: 'keep' } },
+    { id: host.id, group: null, tags: ['服务'], credential: { type: 'keep' } },
+    { id: 'database', group: null, tags: ['数据'], credential: { type: 'keep' } },
+  ]);
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
 test('主机收藏置顶与图标在刷新后保留，筛选和删除不影响其他主机', async ({ page }) => {
   const errors = await start(page, 'library');
   const cards = page.getByRole('button', { name: /^主机 / });

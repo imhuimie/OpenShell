@@ -8,17 +8,19 @@ import './host-transfer.css';
 
 const maxSize = 1024 * 1024;
 
-export function HostTransfer({ hosts, openHostIds, update, dismiss }: {
+export function HostTransfer({ hosts, openHostIds, update, dismiss, move }: {
+  move?: { id: string; destination: string };
   hosts: HostProfile[];
   openHostIds: Set<string>;
   update: (profiles: HostProfile[]) => void;
   dismiss: (notice?: string) => void;
 }) {
-  const [mode, setMode] = useState('导入');
+  const [mode, setMode] = useState(move ? '批量编辑' : '导入');
   const [source, setSource] = useState('');
-  const [selected, setSelected] = useState(new Set<string>());
+  const [selected, setSelected] = useState(() => new Set(move ? [move.id] : []));
   const [filter, setFilter] = useState('');
-  const [group, setGroup] = useState('');
+  const [group, setGroup] = useState(move?.destination ?? '');
+  const [ungroup, setUngroup] = useState(false);
   const [tags, setTags] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -72,7 +74,7 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss }: {
     const requests = importing ? preview.entries.map((entry) => ({
       ...entry, id: null, group: entry.group ?? null, tags: entry.tags ?? [], authMethod: 'password', credential: { type: 'clear' },
     })) : chosen.map(({ id, name, host, port, username, authMethod, group: previous, tags: labels }) => ({
-      id, name, host, port, username, authMethod, group: group.trim() || previous || null,
+      id, name, host, port, username, authMethod, group: ungroup ? null : group.trim() || previous || null,
       tags: [...(labels ?? []), ...additions], credential: { type: 'keep' },
     }));
     const saved: HostProfile[] = [];
@@ -134,7 +136,9 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss }: {
           <a className="tool-button" download="openshell-hosts.json" href={`data:application/json;charset=utf-8,${encodeURIComponent(json)}`}>下载 JSON</a>
         </div> : <>
           <div className="drawer-section">
-            <label>移至分组<input maxLength={80} placeholder="留空保留原分组" value={group} onChange={(event) => setGroup(event.target.value)} /></label>
+            <label>移至分组<input autoFocus={!!move} list="host-group-paths" maxLength={80} disabled={ungroup} placeholder="留空保留原分组" value={group} onChange={(event) => setGroup(event.target.value)} /></label>
+            <p className="hint">{ungroup ? '保存后，所选主机将不再属于任何分组。' : '用 / 分隔层级，例如：生产环境/华东。'}</p>
+            <label><input type="checkbox" checked={ungroup} onChange={event => setUngroup(event.target.checked)} />移出分组</label>
             <label>追加标签<input maxLength={512} placeholder="用逗号分隔，保留原标签" value={tags} onChange={(event) => setTags(event.target.value)} /></label>
             <p className="hint">每台最多 12 个标签，每个最多 32 个字符。保留原凭据；已打开的主机不可选。</p>
           </div>
@@ -166,7 +170,7 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss }: {
         catch { setError('无法访问剪贴板，请手动复制。'); }
         finally { setBusy(false); }
       }}>复制 JSON</button> : <button className="button primary" type="button" onClick={() => void save()}
-        disabled={busy || (importing ? !preview.entries.length : !chosen.length || (!group.trim() && !additions.length))}>
+        disabled={busy || (importing ? !preview.entries.length : !chosen.length || (!ungroup && !group.trim() && !additions.length))}>
         {importing ? `确认导入 ${preview.entries.length} 台` : `保存更改 ${chosen.length} 台`}
       </button>}
     </div>
