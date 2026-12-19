@@ -57,6 +57,85 @@ fn root_capacity_is_optional_and_checked() {
 }
 
 #[test]
+fn inventory_is_opt_in_and_checks_local_mount_rows() {
+    let request: Request = serde_json::from_str(r#"{"type":"inventory"}"#).unwrap();
+    assert_eq!(request, Request::Inventory);
+    assert!(serde_json::from_str::<Request>(r#"{"type":"inventory","mount":"/"}"#).is_err());
+    assert!(!Request::Overview.command().unwrap().contains("df -lk"));
+    let mut bytes = OVERVIEW.to_vec();
+    bytes.extend_from_slice(
+        b"RootKiB: 100 50\nOS: \"Example Linux 9\"\nKernel: 6.5-x\n\
+        MountKiB: 123 3\t/\nMountKiB: 20 0\t/dev/shm\nMountKiB: 5 1\t/dev/shm\n\
+        MountKiB: 12 10\t/data disk\nMountKiB: 4 6\t/invalid\nMountKiB: 1 0\trelative\n\
+        MountKiB: 18446744073709551615 0\t/overflow\nMountsComplete\n",
+    );
+    let sample = serde_json::to_value(request.parse(&bytes, b"", 0).unwrap()).unwrap();
+    assert_eq!(sample["type"], "overview");
+    assert_eq!(sample["os_name"], "Example Linux 9");
+    assert_eq!(sample["kernel"], "6.5-x");
+    assert_eq!(
+        sample["filesystems"],
+        serde_json::json!([
+            {"mount":"/", "total_bytes":102400, "available_bytes":51200},
+            {"mount":"/dev/shm", "total_bytes":20480, "available_bytes":0},
+            {"mount":"/data disk", "total_bytes":12288, "available_bytes":10240}
+        ])
+    );
+    assert_eq!(sample["root_filesystem"]["available_bytes"], 51200);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_mount_listing_preserves_root_without_reporting_partial_inventory() {
+    for (exit, expected) in [(0, Some(1)), (124, None), (127, None)] {
+        let program = Request::Inventory
+            .command()
+            .unwrap()
+            .replace("timeout 2 df", "mount_probe");
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("df() {{ printf 'header\\nroot 100 30 70 30%% /\\n'; }}\nmount_probe() {{ printf 'ext4 100 70 /\\n'; if [ {exit} != 0 ]; then printf 'xfs 100 20 /data\\n'; fi; return {exit}; }}\n{program}"))
+            .output().unwrap();
+        let Response::Overview(sample) = Request::Inventory
+            .parse(
+                &output.stdout,
+                &output.stderr,
+                output.status.code().unwrap() as u32,
+            )
+            .unwrap()
+        else {
+            panic!("expected overview");
+        };
+        assert_eq!(sample.root_filesystem.unwrap().available_bytes, 70 * 1024);
+        assert_eq!(sample.filesystems.map(|mounts| mounts.len()), expected);
+    }
+}
+
+#[test]
+fn inventory_is_bounded_and_optional() {
+    for request in [Request::Overview, Request::Inventory] {
+        let Response::Overview(sample) = request.parse(OVERVIEW, b"", 0).unwrap() else {
+            panic!("expected overview");
+        };
+        assert_eq!(sample.os_name, None);
+        assert_eq!(sample.kernel, None);
+        assert_eq!(sample.filesystems, None);
+    }
+    let mut bytes = OVERVIEW.to_vec();
+    bytes.extend(format!("RootKiB: 1 0\nOS: {}\nKernel: bad\tname\n", "x".repeat(257)).bytes());
+    for i in 0..100 {
+        bytes.extend(format!("MountKiB: 10 3\t/{i}\n").bytes());
+    }
+    bytes.extend_from_slice(b"MountsComplete\n");
+    let Response::Overview(sample) = Request::Inventory.parse(&bytes, b"", 0).unwrap() else {
+        panic!("expected overview");
+    };
+    assert_eq!(sample.os_name, None);
+    assert_eq!(sample.kernel, None);
+    assert_eq!(sample.filesystems.unwrap().len(), 64);
+}
+
+#[test]
 fn overview_fields_and_cpu_difference_ignore_guest_double_count() {
     let Response::Overview(sample) = Request::Overview.parse(OVERVIEW, b"", 0).unwrap() else {
         panic!("expected overview");
@@ -331,6 +410,22 @@ fn real_linux_procfs_smoke() {
     assert!(overview.sampled_at_unix_seconds > 0);
     assert!(!overview.cpu_cores.is_empty());
     assert!(overview.memory.total_bytes >= overview.memory.available_bytes);
+    let Response::Overview(inventory) = collect(&Request::Inventory).unwrap() else {
+        panic!("expected inventory overview");
+    };
+    assert_eq!(
+        inventory.kernel.as_deref(),
+        Some(
+            std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .unwrap()
+                .trim()
+        )
+    );
+    if let (Some(root), Some(mounts)) = (inventory.root_filesystem, inventory.filesystems) {
+        assert_eq!(mounts[0].mount, "/");
+        assert_eq!(mounts[0].total_bytes, root.total_bytes);
+        assert_eq!(mounts[0].available_bytes, root.available_bytes);
+    }
     let Response::Processes(processes) = collect(&Request::Processes { limit: 2 }).unwrap() else {
         panic!("expected processes");
     };

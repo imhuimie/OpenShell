@@ -14,6 +14,7 @@ import { Icon } from './icons';
 import { SessionLogs } from './session-logs';
 import { SessionTab } from './session-tab';
 import { SplitDivider } from './split-divider';
+import { SystemSidebar, useSystemLayout, type SystemLayout } from './system-layout';
 import { WorkspaceTemplates } from './workspace-templates';
 import { Forwarding } from './forwarding';
 import { SettingsDialog, useDisplay } from './settings';
@@ -98,6 +99,7 @@ function App() {
   const [pair, setPair] = useState<{ first: string; second: string; axis: 'row' | 'column' } | null>(null);
   const [ratio, setRatio] = useState(50);
   const split = pair && (selected === pair.first || selected === pair.second) ? pair : null;
+  const systemLayout = useSystemLayout();
   const panes = useRef(new Map<string, Pick<SshWorkspace, 'close'>>());
   const draft = tabs.find((tab) => tab.draft);
   const showLibrary = selected === null || tabs.some((tab) => tab.id === selected && tab.draft);
@@ -329,7 +331,7 @@ function App() {
         tabButtons.current.get('hosts')?.focus();
       }} />
       {pair && <SplitDivider axis={pair.axis} visible={!!split} ratio={ratio} setRatio={setRatio} />}
-      {tabs.map((tab) => <SessionPane key={tab.id} appearance={appearance} tab={tab} active={selected === tab.id} panes={panes.current} updateTab={updateTab}
+      {tabs.map((tab) => <SessionPane key={tab.id} systemLayout={systemLayout} appearance={appearance} tab={tab} active={selected === tab.id} panes={panes.current} updateTab={updateTab}
         jumpSessions={jumpSessions.filter(jump => jump.sessionId !== tab.sessionId)}
         tabNumber={workspaceTabs.indexOf(tab.id) - 1} position={split?.first === tab.id ? 'first' : split?.second === tab.id ? 'second' : undefined}
         activate={() => setSelected(tab.id)} exitSplit={() => { setPair(null); setSelected(tab.id); }}
@@ -339,8 +341,9 @@ function App() {
   </main>;
 }
 
-function SessionPane({ appearance, tab, jumpSessions, tabNumber, active, position, activate, exitSplit, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable }: {
+function SessionPane({ systemLayout, appearance, tab, jumpSessions, tabNumber, active, position, activate, exitSplit, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable }: {
   appearance: Appearance;
+  systemLayout: SystemLayout;
   jumpSessions: (JumpSession & { number: number })[];
   tabNumber: number; position?: 'first' | 'second'; activate: () => void; exitSplit: () => void;
   tab: Tab; active: boolean; panes: Map<string, Pick<SshWorkspace, 'close'>>; updateTab: (id: string, status: Status, hostId?: string, jump?: JumpSession) => void;
@@ -382,12 +385,16 @@ function SessionPane({ appearance, tab, jumpSessions, tabNumber, active, positio
   const [finishedAt, setFinishedAt] = useState<number>();
   const [attempt, setAttempt] = useState(0);
   const [overflow, setOverflow] = useState(false);
-  const [hasHistory, setHasHistory] = useState(false);
+  const [lastSessionId, setLastSessionId] = useState<string | null>(null);
+  const hasHistory = lastSessionId !== null;
   const [method, setMethod] = useState<AuthMethod>(host?.authMethod ?? 'password');
   const useStored = host?.hasStoredCredential ?? false;
   const needsPassphrase = useStored && !!host?.needsPassphrase;
   const [secretVersion, setSecretVersion] = useState(0);
-  const [monitorSession, setMonitorSession] = useState<string | null>(null);
+  const [monitorOpen, setMonitorOpen] = useState(false);
+  const [sidebar, setSidebar] = useState<HTMLDivElement | null>(null);
+  const [detail, setDetail] = useState<HTMLDivElement | null>(null);
+  const expandSystem = useRef<HTMLButtonElement>(null);
   const [monitorExpanded, setMonitorExpanded] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(true);
   const [tool, setTool] = useState<'snippets' | 'session'>('snippets');
@@ -417,14 +424,14 @@ function SessionPane({ appearance, tab, jumpSessions, tabNumber, active, positio
       const now = performance.now();
       setFinishedAt(previous => previous ?? now);
     }
-    if (next.type === 'ready') { setHasHistory(true); setReconnect(false); setRecordLog(false); }
+    if (next.type === 'ready') { setLastSessionId(next.id); setReconnect(false); setRecordLog(false); }
     if (next.type === 'error' || next.type === 'cancelled' || next.type === 'hostKeyChanged') setRecordLog(false);
     if (next.type === 'preparing') {
       setSearchOpen(false);
       setReconnect(false);
       setValidation('');
-      setHasHistory(false);
-      setMonitorSession(null);
+      setLastSessionId(null);
+      setMonitorOpen(false);
       setMonitorExpanded(false);
     }
     if (next.type !== 'preparing' && next.type !== 'connecting' && next.type !== 'unknownHost') connection.current = null;
@@ -597,9 +604,16 @@ function SessionPane({ appearance, tab, jumpSessions, tabNumber, active, positio
 
   const showTransition = !hasHistory && (connecting || checkingFingerprint || connectionError || status.type === 'cancelled');
   const showTools = !position && !tab.draft && toolsOpen && !monitorExpanded && !showTransition;
-  const showMonitor = monitorSession && !position;
+  const showMonitor = monitorOpen && !position;
+  const canShowSystem = hasHistory && !position && !monitorExpanded;
+  const showSystem = canShowSystem && systemLayout.visible;
+  const monitorHost = (showSystem && sidebar) || (showMonitor && detail);
   return <section className={`session-pane${tab.draft ? ' session-draft' : ''}`} role={tab.draft ? undefined : 'tabpanel'} aria-labelledby={tab.draft ? undefined : `tab-${id}`} id={`panel-${id}`} hidden={!active && !position}
     data-position={position} onFocusCapture={() => { if (position && !active) activate(); }} onPointerDownCapture={() => { if (position && !active) activate(); }}>
+    {showSystem && <SystemSidebar layout={systemLayout} content={setSidebar} collapse={() => {
+      systemLayout.toggle();
+      requestAnimationFrame(() => (expandSystem.current ?? searchInput.current)?.focus());
+    }} />}
     {position && <div className="split-heading" data-active={active}>
       <small>标签 {tabNumber}</small>
       <strong title={activeAddress && `${activeAddress.username}@${addressLabel(activeAddress)}`}>{tab.alias ?? tab.title}</strong>
@@ -640,6 +654,7 @@ function SessionPane({ appearance, tab, jumpSessions, tabNumber, active, positio
             <button className="terminal-button" type="button" aria-label="下一处" title="下一处（Enter）" onClick={() => findOutput()}><Icon name="chevronDown" /></button>
             <button className="terminal-button" type="button" aria-label="关闭查找" title="关闭查找（Esc）" onClick={closeSearch}><Icon name="close" /></button>
           </div> : <>
+          {canShowSystem && !showSystem && <button ref={expandSystem} className="terminal-button system-toggle" type="button" aria-label="展开系统信息" title="展开系统信息" onClick={systemLayout.toggle}><Icon name="panel" /></button>}
           <span className={`status ${tone(status.type)}`} role="status"><span className="status-dot" />{labels[status.type]}</span>
           <span className="terminal-route" title={route}>{route}</span>
           <div className="terminal-actions">
@@ -677,10 +692,7 @@ function SessionPane({ appearance, tab, jumpSessions, tabNumber, active, positio
       </section>
       {showTools && <aside className="terminal-tools" aria-label="终端工具">
         <div className="terminal-tools-bar">
-          <button className="icon-button" type="button" aria-label="主机监控" title="主机监控" disabled={status.type !== 'ready'} aria-pressed={!!monitorSession} onClick={() => {
-            if (monitorSession) { setMonitorSession(null); setMonitorExpanded(false); }
-            else if (status.type === 'ready') setMonitorSession(status.id);
-          }}><Icon name="monitor" /></button>
+          <button className="icon-button" type="button" aria-label="主机监控" title="主机监控" disabled={status.type !== 'ready'} aria-pressed={monitorOpen} onClick={() => setMonitorOpen(!monitorOpen)}><Icon name="monitor" /></button>
           <button className="icon-button" type="button" aria-label="命令片段" title="命令片段" aria-pressed={tool === 'snippets'} onClick={() => setTool('snippets')}><Icon name="snippet" /></button>
           <button className="icon-button" type="button" aria-label="会话详情" title="会话详情" aria-pressed={tool === 'session'} onClick={() => setTool('session')}><Icon name="info" /></button>
           <button className="icon-button tools-dismiss" type="button" aria-label="关闭终端侧栏" title="关闭终端侧栏" onClick={() => setToolsOpen(false)}><Icon name="collapse" /></button>
@@ -697,19 +709,27 @@ function SessionPane({ appearance, tab, jumpSessions, tabNumber, active, positio
           {status.type === 'ready' && <button className="terminal-button" type="button" onClick={() => { void closeSession(); }}><Icon name="unlink" />断开连接</button>}
         </div>}
       </aside>}
-      {monitorSession && !position && <section className="session-monitor" aria-labelledby={`monitor-title-${id}`}>
+      {showMonitor && <section className="session-monitor" aria-labelledby={`monitor-title-${id}`}>
         <div className="session-monitor-bar">
           <h2 id={`monitor-title-${id}`}>主机监控</h2>
           <div className="dock-actions">
             <button className="button secondary small" type="button" aria-pressed={monitorExpanded} onClick={() => setMonitorExpanded((value) => !value)}>{monitorExpanded ? '还原监控' : '最大化监控'}</button>
-            <button className="button secondary small" type="button" onClick={() => { setMonitorSession(null); setMonitorExpanded(false); }}>关闭监控</button>
+            <button className="button secondary small" type="button" onClick={() => { setMonitorOpen(false); setMonitorExpanded(false); }}>关闭监控</button>
           </div>
         </div>
-        {active && <Suspense fallback={<p className="hint" role="status">正在加载主机监控…</p>}>
-          <MonitorPanel key={monitorSession} sessionId={monitorSession} connected={status.type === 'ready' && status.id === monitorSession} />
-        </Suspense>}
+        <div className="session-monitor-content" ref={setDetail} />
       </section>}
     </div>
+    {active && lastSessionId && activeAddress && (showSystem || showMonitor) && <Suspense fallback={
+      monitorHost && createPortal(<p className="hint" role="status">正在加载主机监控…</p>, monitorHost)
+    }>
+      <MonitorPanel key={lastSessionId} sessionId={lastSessionId} connected={status.type === 'ready' && status.id === lastSessionId}
+        sidebar={showSystem ? sidebar : null} detail={showMonitor ? detail : null} host={host?.name ?? activeAddress.host}
+        address={addressLabel(activeAddress)} jump={!!tab.jump} openDetail={() => {
+          setMonitorOpen(true);
+          if (systemLayout.narrow) systemLayout.toggle();
+        }} />
+    </Suspense>}
   </section>;
 }
 

@@ -4,7 +4,7 @@ const host = { id: 'saved-host', name: '杭州生产服务区 · 长名称主机
 const fingerprint = 'SHA256:fixture-fingerprint';
 const files = ['01-completed.txt', '02-check-target.txt', '03-retry.txt'];
 
-type Call = { command: string; args: { id?: string; request?: { hostId: string; confirmedFingerprint: string | null }; name?: string; conflict?: string } };
+type Call = { command: string; args: { id?: string; request?: { type?: string; hostId: string; confirmedFingerprint: string | null }; name?: string; conflict?: string } };
 
 async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'library' | 'authFailure' | 'interrupted' | 'changedKey' | 'exit') {
   const errors: Error[] = [];
@@ -37,11 +37,23 @@ async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'libra
           case 'session_logs_read': return '测试日志内容';
           case 'session_logs_delete': return;
           case 'keys_list': case 'known_hosts_list': return [];
-          case 'monitor_collect':
+          case 'diagnostic_run': return { status: 'replied', sampledAtMs: Date.now(), rttsMs: [11, 13], rttUpperBoundsMs: [], lossPercent: 0, target: host };
+          case 'monitor_collect': {
             if (scenario !== 'library') throw '测试环境未提供采样数据';
-            return { type: 'overview', sampled_at_unix_seconds: 100, uptime_millis: 12000, cpu_cores: [], cpu_total: {},
+            const request = args.request as unknown as { type: string };
+            const tick = calls.filter(c => c.command === command).length;
+            const base = { sampled_at_unix_seconds: 100 + tick, uptime_millis: tick * 1000 };
+            if (request.type === 'processes') return { ...base, type: 'processes', clock_ticks_per_second: 100, entries: [
+              { name: 'worker', pid: 1, start_time_ticks: 10, username: 'test', state: 'R', cpu_percent: 10, rss_bytes: 100, cpu_ticks: 20 },
+              { name: 'database', pid: 2, start_time_ticks: 20, username: 'test', state: 'S', cpu_percent: 5, rss_bytes: 200, cpu_ticks: 10 },
+            ] };
+            const traffic = { bytes: tick * 1024, packets: tick, errors: 0, dropped: 0 };
+            if (request.type === 'interfaces') return { ...base, type: 'interfaces', interfaces: [{ name: 'eth0', rx: traffic, tx: traffic }] };
+            return { ...base, type: 'overview', cpu_cores: [], cpu_total: { user: tick, idle: tick * 3 },
+              ...(request.type === 'inventory' ? { os_name: 'Fixture Linux', kernel: '6.1', filesystems: [{ mount: '/data', total_bytes: 4096, available_bytes: 1024 }] } : {}),
               memory: { total_bytes: 1024, available_bytes: 256, swap_total_bytes: 1024, swap_free_bytes: 512 },
               root_filesystem: { total_bytes: 1073741824, available_bytes: 0 }, load: { one: 1, five: 2, fifteen: 3 } };
+          }
           case 'monitor_cancel': return;
           case 'hosts_delete': return { cleanupPending: false };
           case 'hosts_save': {
@@ -564,11 +576,108 @@ test('暂停记录保留已有条目，清空后不记录新连接，恢复后�
   expect(errors).toEqual([]);
 });
 
+test('系统信息按窗口宽度停靠，支持调整、收起和恢复偏好', async ({ page }) => {
+  const errors = await start(page, 'library');
+  const connect = async () => (await selectHost(page)).getByText('连接终端').click();
+  await connect();
+  const sidebar = page.getByRole('complementary', { name: '系统信息' });
+  const expand = page.getByRole('button', { name: '展开系统信息' });
+  const wide = page.viewportSize()!.width >= 1000;
+  if (!wide) {
+    await expect(expand).toBeVisible();
+    expect(await calls(page, 'monitor_collect')).toHaveLength(0);
+    await expand.click();
+  }
+  await expect(sidebar).toHaveCSS('width', '240px');
+  await expect(sidebar).toContainText('Fixture Linux');
+  const divider = sidebar.getByRole('separator');
+  await divider.press('Home');
+  await expect(sidebar).toHaveCSS('width', '200px');
+  const box = (await divider.boundingBox())!;
+  await page.mouse.move(box.x + 4, box.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 84, box.y + 20);
+  await page.mouse.up();
+  await expect(sidebar).toHaveCSS('width', '280px');
+  await sidebar.getByRole('button', { name: '收起系统信息' }).click();
+  await expect(expand).toBeVisible();
+  await page.reload();
+  await connect();
+  await expect(expand).toBeVisible();
+  expect(await calls(page, 'monitor_collect')).toHaveLength(0);
+  await expand.click();
+  await expect(sidebar).toHaveCSS('width', '280px');
+  await expect(page.locator('.xterm-rows')).toContainText('普通输出');
+  expect(errors).toEqual([]);
+});
+
+test('系统信息共享采样、进程钻取与按需 Ping，关闭后停止采集', async ({ page }) => {
+  await page.clock.install();
+  const errors = await start(page, 'library');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const sidebar = page.locator('.system-sidebar');
+  const wide = page.viewportSize()!.width >= 1000;
+  if (!wide) await page.getByRole('button', { name: '展开系统信息' }).click();
+  await expect(sidebar).toContainText('/data');
+  await expect(sidebar.getByLabel('选择网卡')).toHaveValue('eth0');
+  const rows = sidebar.locator('button.ss-rank');
+  await expect(rows.first()).toContainText('worker');
+  await sidebar.getByRole('button', { name: 'RSS' }).click();
+  await expect(rows.first()).toContainText('database');
+  await expect(sidebar).toContainText('1 KiB/s', { timeout: 10000 });
+  await expect(sidebar.locator('.ss-gauge').first()).toContainText('25%');
+  await expect(sidebar).toContainText('Fixture Linux');
+  expect(await calls(page, 'diagnostic_run')).toHaveLength(0);
+  await sidebar.getByText('开始 Ping').click();
+  await expect(sidebar).toContainText('12 ms');
+  if (wide) {
+    await page.setViewportSize({ width: 1440, height: 980 });
+    await page.screenshot({ path: test.info().outputPath('system-sidebar.png') });
+  }
+  await sidebar.getByText('停止 Ping').click();
+  await rows.first().click();
+  await expect(page.getByRole('region', { name: '进程详情' })).toContainText('PID 2');
+  await page.locator('.mon-tabs').getByText('概览').click();
+  await expect(page.locator('.mon-trend-cpu strong')).toHaveText('25%');
+  const requests = await calls(page, 'monitor_collect');
+  expect(requests.filter(c => c.args.request?.type === 'inventory')).toHaveLength(1);
+  await page.getByText('关闭监控').click();
+  if (wide) await sidebar.getByRole('button', { name: '收起系统信息' }).click();
+  const stopped = await calls(page, 'monitor_collect');
+  await page.clock.fastForward(10000);
+  expect(await calls(page, 'monitor_collect')).toEqual(stopped);
+  expect(await calls(page, 'diagnostic_run')).toHaveLength(1);
+  expect(await calls(page, 'ssh_close')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
+test('断开保留过期样本，重连后使用新会话且重置 CPU 基线', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const sidebar = page.locator('.system-sidebar');
+  const narrow = page.viewportSize()!.width < 1000;
+  if (narrow) await page.getByRole('button', { name: '展开系统信息' }).click();
+  await expect(sidebar).toContainText('Fixture Linux');
+  await page.getByRole('button', { name: '会话详情' }).click();
+  await page.getByText('断开连接').click();
+  await expect(sidebar).toContainText('已过期');
+  await expect(sidebar).toContainText('Fixture Linux');
+  await expect(sidebar.getByText('开始 Ping')).toBeDisabled();
+  if (narrow) await sidebar.getByRole('button', { name: '收起系统信息' }).click();
+  await page.getByText('用已存凭据重连').click();
+  if (narrow) await page.getByRole('button', { name: '展开系统信息' }).click();
+  await expect(sidebar).toContainText('采样中');
+  const sessions = await calls(page, 'ssh_connect_saved');
+  expect(sessions).toHaveLength(2);
+  expect((await calls(page, 'monitor_collect')).at(-1)?.args.id).toBe(sessions[1].args.id);
+  expect(errors).toEqual([]);
+});
+
 test('概览展示根文件系统可用容量和 Swap 趋势，不将零容量当成缺失', async ({ page }) => {
   const errors = await start(page, 'library');
   await (await selectHost(page)).getByText('连接终端').click();
   await page.getByRole('button', { name: '主机监控' }).click();
-  await expect(page.getByText('0 B / 1 GiB', { exact: true })).toBeVisible();
+  await expect(page.locator('.mon-panel').getByText('0 B / 1 GiB', { exact: true })).toBeVisible();
   await expect(page.locator('.mon-trend-swap strong')).toHaveText('50%');
   expect(errors).toEqual([]);
 });
@@ -970,6 +1079,12 @@ test('已存主机经活动跳板核对目标指纹，复制与重连不降级�
   await transition.getByText('信任并重新连接').click();
   const target = page.getByRole('tab', { name: '数据仓库，已连接' });
   await expect(target).toBeVisible();
+  if (page.viewportSize()!.width >= 1000) {
+    await expect(page.getByRole('button', { name: '开始 Ping' })).toBeDisabled();
+    await expect(page.locator('.system-summary')).toContainText('数据仓库');
+    await expect(page.locator('.system-summary')).toContainText('Fixture Linux');
+    expect((await calls(page, 'monitor_collect')).at(-1)?.args.id).not.toBe(parent);
+  }
   await expect(page.getByRole('button', { name: '打开 SFTP' })).toHaveCount(0);
   const sessions = await calls(page, 'ssh_connect_saved');
   expect(sessions).toHaveLength(3);

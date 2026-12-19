@@ -1,53 +1,31 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react';
 import {
-  cpuUsage, endpoint, failureLabel, failureOf, isListener, ownsProcess, probeLabels, processKey, trafficRate,
-  type CheckResult, type DiagnosticRequest, type DiagnosticSample, type Interfaces, type Journal, type JournalQuery,
+  endpoint, failureLabel, failureOf, isListener, ownsProcess, probeLabels, processKey,
+  type CheckResult, type DiagnosticRequest, type DiagnosticSample, type Journal, type JournalQuery,
   type MonitorFailure, type MonitorRequest, type MonitorResult, type Overview, type PingResult, type ProcessEntry,
   type Processes, type ProcessIdentity, type Sampled, type SocketEntry, type Sockets, type TraceHop, type TraceResult,
 } from './monitor';
 import './monitor.css';
 
-type Snapshot<T> = { value?: T; error?: MonitorFailure; receivedAt?: number };
+import { createPortal } from 'react-dom';
+import { SystemSummary } from './SystemSummary';
+import { bytes, count, millis, percent, rate, shouldRetry, uptime, useSamples,
+  type Collect, type DiagnosticSnapshot, type InterfaceSample, type OverviewPoint, type OverviewSample, type Result, type Snapshot } from './monitor-samples';
 type Save<T> = Dispatch<SetStateAction<Snapshot<T>>>;
-type DiagnosticSnapshot<T> = { value?: T; error?: MonitorFailure; sampled_at_unix_seconds?: number; cancelled?: boolean };
 type TraceSnapshot = DiagnosticSnapshot<TraceResult> & { hops: TraceHop[]; hopsAt?: number };
-type Result<T> = { value: T } | { error: MonitorFailure };
 type Operation = { id: string; done: Promise<unknown> | null };
 
 const sections = [['overview', '概览'], ['processes', '进程'], ['journal', '系统日志'], ['network', '网络']] as const;
 type Section = typeof sections[number][0];
-const sampleInterval = 5_000;
+const staleAfter = 15_000;
 const busyRetryDelay = 1_000;
 const followInterval = 3_000;
-const chartSamples = 36;
 const maxJournalEntries = 500;
-const numberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 const clockFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
-const count = (number: number) => numberFormat.format(number);
-const percent = (number: number | null) => number === null ? '采样中' : `${count(number)}%`;
 const clock = (seconds: number) => clockFormat.format(seconds * 1000);
-const millis = (number: number | null | undefined) => number == null ? '—' : `${count(number)} ms`;
 const roundTrip = (value: number | null, upperBound: number | null | undefined) =>
   upperBound && upperBound > 0 ? `< ${millis(upperBound)}` : millis(value);
-const shouldRetry = (error: MonitorFailure) => error.kind === 'busy' || error.kind === 'timeout' || error.kind === 'transport';
-
-function bytes(value: number) {
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit++;
-  }
-  return `${count(value)} ${units[unit]}`;
-}
-
-function uptime(milliseconds: number) {
-  const minutes = Math.floor(milliseconds / 60_000);
-  const days = Math.floor(minutes / 1440);
-  return `${days ? `${days} 天 ` : ''}${Math.floor(minutes / 60) % 24} 小时 ${minutes % 60} 分`;
-}
-
 function useOperation(sessionId: string, connected: boolean) {
   const [running, setRunning] = useState<string | null>(null);
   const active = useRef<Operation | null>(null);
@@ -101,13 +79,19 @@ function useOperation(sessionId: string, connected: boolean) {
 
 function useCollection(sessionId: string, connected: boolean) {
   const { run, cancel, running } = useOperation(sessionId, connected);
-  const collect = useCallback(async <T extends MonitorResult,>(request: MonitorRequest & { type: T['type'] }) => {
+  const lastStart = useRef(-Infinity);
+  const collect: Collect = useCallback(async <T extends MonitorResult,>(request: MonitorRequest & { type: T['type'] | (T extends Overview ? 'inventory' : never) }) => {
     const fetch = async (operationId: string) => {
+      // The Rust remote lane enforces 750 ms between starts on the same endpoint.
+      lastStart.current = performance.now();
       const value = await invoke<T>('monitor_collect', { id: sessionId, operationId, request });
-      if (value.type !== request.type) throw { kind: 'invalid_output', message: '采集结果类型与请求不符。' };
+      if (value.type !== (request.type === 'inventory' ? 'overview' : request.type)) throw { kind: 'invalid_output', message: '采集结果类型与请求不符。' };
       return value;
     };
     return run(request.type, async (operationId, current) => {
+      const delay = lastStart.current + 780 - performance.now();
+      if (delay > 0) await new Promise<void>(resolve => window.setTimeout(resolve, delay));
+      if (!current()) throw { kind: 'cancelled' };
       try {
         return await fetch(operationId);
       } catch (error) {
@@ -121,25 +105,9 @@ function useCollection(sessionId: string, connected: boolean) {
   return { collect, cancel, running };
 }
 
-type Collect = ReturnType<typeof useCollection>['collect'];
 
 function saveResult<T>(save: Save<T>, result: Result<T> | undefined) {
   if (result) save((last) => 'value' in result ? { value: result.value } : { ...last, error: result.error });
-}
-
-function usePolling(enabled: boolean, cycle: number, collect: (current: () => boolean) => Promise<boolean>) {
-  useLayoutEffect(() => {
-    if (!enabled) return;
-    let active = true;
-    let timer: number | undefined;
-    async function poll() {
-      if (!active) return;
-      const again = await collect(() => active);
-      if (active && again) timer = window.setTimeout(() => void poll(), sampleInterval);
-    }
-    void poll();
-    return () => { active = false; window.clearTimeout(timer); };
-  }, [enabled, cycle, collect]);
 }
 
 const iconPaths = {
@@ -182,7 +150,7 @@ function SnapshotStatus({ sample, connected, busy, continuous = false }: {
   sample: Snapshot<Sampled>; connected: boolean; busy: boolean; continuous?: boolean;
 }) {
   const { value, error } = sample;
-  const stale = !!value && (!connected || !!error || (continuous && sample.receivedAt !== undefined && performance.now() - sample.receivedAt > sampleInterval * 3));
+  const stale = !!value && (!connected || !!error || (continuous && sample.receivedAt !== undefined && performance.now() - sample.receivedAt > staleAfter));
   return <div className="mon-observation">
     {value && <span>采样 <SampleClock seconds={value.sampled_at_unix_seconds} /></span>}
     {stale && <span className="mon-badge mon-warn">已过期</span>}
@@ -214,8 +182,6 @@ function Metrics({ values }: { values: [string, ReactNode][] }) {
   return <dl className="mon-metrics">{values.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>;
 }
 
-type OverviewPoint = { time: number; cpu: number | null; memory: number | null; swap: number | null };
-type OverviewSample = Overview & { cpu: number | null; cores: { id: number; use: number | null }[]; points: OverviewPoint[] };
 
 function Trend({ title, value, points, field }: { title: string; value: string; points: OverviewPoint[]; field: 'cpu' | 'memory' | 'swap' }) {
   const dots = points.filter((point) => point[field] !== null);
@@ -248,39 +214,14 @@ function Trend({ title, value, points, field }: { title: string; value: string; 
   </article>;
 }
 
-function OverviewSection({ sample, save, collect, busy, connected }: {
-  sample: Snapshot<OverviewSample>; save: Save<OverviewSample>; collect: Collect; busy: boolean; connected: boolean;
+function OverviewSection({ sample, refresh, busy, connected }: {
+  sample: Snapshot<OverviewSample>; refresh: () => void; busy: boolean; connected: boolean;
 }) {
-  const [cycle, setCycle] = useState(0);
-  const baseline = useRef<Overview | null>(null);
-  useLayoutEffect(() => { if (!connected) baseline.current = null; }, [connected]);
-  const poll = useCallback(async (current: () => boolean) => {
-    const result = await collect<Overview>({ type: 'overview' });
-    if (!current() || !result) return false;
-    if ('error' in result) {
-      baseline.current = null;
-      saveResult(save, result);
-      return shouldRetry(result.error);
-    }
-    const value = result.value;
-    const previous = baseline.current && value.uptime_millis > baseline.current.uptime_millis ? baseline.current : null;
-    const cpu = previous ? cpuUsage(previous.cpu_total, value.cpu_total) : null;
-    const oldCores = new Map(previous?.cpu_cores.map((core) => [core.id, core.times]));
-    const cores = value.cpu_cores.map(({ id, times }) => ({ id, use: oldCores.has(id) ? cpuUsage(oldCores.get(id)!, times) : null }));
-    const memory = value.memory.total_bytes > 0 ? (value.memory.total_bytes - value.memory.available_bytes) / value.memory.total_bytes * 100 : null;
-    const { swap_total_bytes, swap_free_bytes } = value.memory;
-    const swap = swap_total_bytes > 0 && swap_free_bytes <= swap_total_bytes ? (1 - swap_free_bytes / swap_total_bytes) * 100 : null;
-    baseline.current = value;
-    const receivedAt = performance.now();
-    save((last) => ({ receivedAt, value: { ...value, cpu, cores, points: [...(last.value?.points ?? []), { time: value.sampled_at_unix_seconds, cpu, memory, swap }].slice(-chartSamples) } }));
-    return true;
-  }, [collect, save]);
-  usePolling(connected, cycle, poll);
   const data = sample.value;
   const memoryRate = data?.points.at(-1)?.memory ?? null;
   return <>
     <Heading title="资源概览" observation={<SnapshotStatus sample={sample} busy={busy} connected={connected} continuous />}>
-      <Button icon="refresh" disabled={!connected || busy} onClick={() => setCycle((current) => current + 1)}>立即采样</Button>
+      <Button icon="refresh" disabled={!connected || busy} onClick={refresh}>立即采样</Button>
     </Heading>
     <SnapshotNotice sample={sample} connected={connected} />
     {data && <>
@@ -309,8 +250,8 @@ const processColumns = [['pid', 'PID'], ['name', '进程'], ['username', '用户
 type ProcessColumn = typeof processColumns[number][0];
 const username = (entry: ProcessEntry) => entry.username || `UID ${entry.uid}`;
 
-function ProcessSection({ sample, save, sockets, collect, busy, connected, selected, select, viewPorts }: {
-  sample: Snapshot<Processes>; save: Save<Processes>; sockets: Snapshot<Sockets>; collect: Collect; busy: boolean; connected: boolean;
+function ProcessSection({ sample, refresh, sockets, busy, connected, selected, select, viewPorts }: {
+  sample: Snapshot<Processes>; refresh: () => void; sockets: Snapshot<Sockets>; busy: boolean; connected: boolean;
   selected: ProcessIdentity | null; select: (value: ProcessIdentity | null) => void; viewPorts: (process: ProcessIdentity) => void;
 }) {
   const [search, setSearch] = useState('');
@@ -320,8 +261,6 @@ function ProcessSection({ sample, save, sockets, collect, busy, connected, selec
   const selectedKey = selected && processKey(selected);
   const showDetail = !!selectedKey && !!sample.value;
   useEffect(() => { if (showDetail) inspector.current?.focus(); }, [showDetail, selectedKey]);
-  const load = useCallback(async () => saveResult(save, await collect<Processes>({ type: 'processes', limit: 200 })), [collect, save]);
-  useEffect(() => { if (connected) void load(); }, [connected, load]);
   const query = search.trim().toLocaleLowerCase();
   const data = sample.value;
   const entries = data?.entries.filter((entry) => !query || [entry.pid, entry.name, username(entry), entry.uid, entry.state]
@@ -341,7 +280,7 @@ function ProcessSection({ sample, save, sockets, collect, busy, connected, selec
   return <>
     <Heading title="进程" observation={<SnapshotStatus sample={sample} busy={busy} connected={connected} />}>
       {data && <label className="mon-search"><Icon name="search" /><input ref={searchInput} type="search" aria-label="搜索进程" placeholder="PID、名称或用户" value={search} onChange={(event) => setSearch(event.target.value)} /></label>}
-      <Button icon="refresh" disabled={!connected || busy} onClick={() => void load()}>刷新进程</Button>
+      <Button icon="refresh" disabled={!connected || busy} onClick={refresh}>刷新进程</Button>
     </Heading>
     <SnapshotNotice sample={sample} connected={connected} />
     {data && <>
@@ -517,41 +456,13 @@ function JournalSection({ sample, save, collect, cancel, busy, connected }: {
 
 const networkViews = [['interfaces', '网卡流量'], ['sockets', '连接与监听'], ['diagnostics', '本机诊断']] as const;
 type NetworkView = typeof networkViews[number][0];
-type InterfaceSample = Interfaces & { rates: Map<string, { rx: number | null; tx: number | null }> };
-const rate = (value: number | null | undefined) => value == null ? '采样中' : `${bytes(value)}/s`;
-
-function InterfaceSection({ sample, save, collect, busy, connected }: {
-  sample: Snapshot<InterfaceSample>; save: Save<InterfaceSample>; collect: Collect; busy: boolean; connected: boolean;
+function InterfaceSection({ sample, refresh, busy, connected }: {
+  sample: Snapshot<InterfaceSample>; refresh: () => void; busy: boolean; connected: boolean;
 }) {
-  const [cycle, setCycle] = useState(0);
-  const baseline = useRef<Interfaces | null>(null);
-  useLayoutEffect(() => { if (!connected) baseline.current = null; }, [connected]);
-  const poll = useCallback(async (current: () => boolean) => {
-    const result = await collect<Interfaces>({ type: 'interfaces' });
-    if (!current() || !result) return false;
-    if ('error' in result) {
-      baseline.current = null;
-      saveResult(save, result);
-      return shouldRetry(result.error);
-    }
-    const value = result.value;
-    const last = baseline.current;
-    const seconds = last ? (value.uptime_millis - last.uptime_millis) / 1000 : 0;
-    const previous = new Map(last?.interfaces.map((entry) => [entry.name, entry]));
-    const rates: InterfaceSample['rates'] = new Map();
-    for (const entry of value.interfaces) {
-      const prior = previous.get(entry.name);
-      if (prior) rates.set(entry.name, { rx: trafficRate(prior.rx, entry.rx, seconds), tx: trafficRate(prior.tx, entry.tx, seconds) });
-    }
-    baseline.current = value;
-    save({ receivedAt: performance.now(), value: { ...value, rates } });
-    return true;
-  }, [collect, save]);
-  usePolling(connected, cycle, poll);
   const data = sample.value;
   return <>
     <Heading title="网卡流量" description="速率基于相邻采样 · 流量为网卡累计计数" observation={<SnapshotStatus sample={sample} connected={connected} busy={busy} continuous />}>
-      <Button icon="refresh" disabled={!connected || busy} onClick={() => setCycle((current) => current + 1)}>立即采样</Button>
+      <Button icon="refresh" disabled={!connected || busy} onClick={refresh}>立即采样</Button>
     </Heading>
     <SnapshotNotice sample={sample} connected={connected} />
     {data && (data.interfaces.length ? <DataTable label="网卡流量与计数" columns="interfaces"><thead><tr>
@@ -730,16 +641,18 @@ function DiagnosticSection({ sessionId, connected, check, saveCheck, ping, saveP
   </>;
 }
 
-function MonitorWorkspace({ sessionId, connected }: { sessionId: string; connected: boolean }) {
+type MonitorProps = {
+  sessionId: string; connected: boolean; sidebar: HTMLElement | null; detail: HTMLElement | null;
+  host: string; address: string; jump: boolean; openDetail: () => void;
+};
+
+export function MonitorPanel({ sessionId, connected, sidebar, detail, host, address, jump, openDetail }: MonitorProps) {
   const bodyId = useId();
   const [section, setSection] = useState<Section>('overview');
   const [networkView, setNetworkView] = useState<NetworkView>('interfaces');
   const [selected, setSelected] = useState<ProcessIdentity | null>(null);
   const [ownerFilter, setOwnerFilter] = useState<ProcessIdentity | null>(null);
-  const [overview, saveOverview] = useState<Snapshot<OverviewSample>>({});
-  const [processes, saveProcesses] = useState<Snapshot<Processes>>({});
   const [journal, saveJournal] = useState<Snapshot<JournalSample>>({});
-  const [interfaces, saveInterfaces] = useState<Snapshot<InterfaceSample>>({});
   const [sockets, saveSockets] = useState<Snapshot<Sockets>>({});
   const [check, saveCheck] = useState<DiagnosticSnapshot<CheckResult>>({});
   const [ping, savePing] = useState<DiagnosticSnapshot<PingResult>>({});
@@ -747,14 +660,60 @@ function MonitorWorkspace({ sessionId, connected }: { sessionId: string; connect
   const remote = useCollection(sessionId, connected);
   const local = useOperation(sessionId, connected);
   const scroll = useRef<HTMLDivElement>(null);
-  const common = { collect: remote.collect, busy: remote.running !== null, connected };
+  const target = detail ? section === 'network' ? networkView : section : null;
+  const manual = remote.running === 'journal' || remote.running === 'sockets';
+  const collect: Collect = useCallback(request => {
+    remote.cancel();
+    return remote.collect(request);
+  }, [remote.cancel, remote.collect]);
+  const common = { collect, busy: manual || (!!target && remote.running === target) || (target === 'overview' && remote.running === 'inventory'), connected };
+  const { overview, interfaces, processes, refresh } = useSamples(remote.collect, connected && !manual, !!sidebar, target);
+  const [repeat, setRepeat] = useState(false);
+  const pingActive = repeat && !!sidebar && connected && !jump;
+  const togglePing = () => {
+    if (pingActive) {
+      local.cancel();
+      savePing(last => ({ ...last, cancelled: true }));
+    }
+    setRepeat(!pingActive);
+  };
+  const { run, cancel } = local;
+  useEffect(() => {
+    if (!pingActive) {
+      setRepeat(false);
+      return;
+    }
+    let active = true;
+    let timer: number | undefined;
+    async function poll() {
+      const result = await run<PingResult>('ping', operationId => invoke('diagnostic_run', {
+        id: sessionId, operationId, request: 'ping', onHop: new Channel<TraceHop>(),
+      }));
+      if (!active || !result) return;
+      if ('error' in result) {
+        savePing(last => ({ ...last, error: result.error }));
+        setRepeat(false);
+        return;
+      }
+      savePing({ value: result.value, sampled_at_unix_seconds: result.value.sampledAtMs / 1000 });
+      if (['replied', 'no_response', 'timeout', 'rate_limited', 'busy'].includes(result.value.status)) timer = window.setTimeout(poll, 5000);
+      else setRepeat(false);
+    }
+    void poll();
+    return () => { active = false; window.clearTimeout(timer); cancel(); };
+  }, [pingActive, run, cancel, sessionId]);
+
+  useLayoutEffect(() => {
+    if (!detail && manual) remote.cancel();
+    if (!detail && !pingActive && local.running) local.cancel();
+  }, [detail, manual, remote.cancel, local.running, local.cancel, pingActive]);
 
   function cancelView() {
-    remote.cancel();
+    if (manual) remote.cancel();
     if (local.running === 'check') saveCheck((last) => ({ ...last, cancelled: true }));
-    if (local.running === 'ping') savePing((last) => ({ ...last, cancelled: true }));
+    if (local.running === 'ping' && !pingActive) savePing((last) => ({ ...last, cancelled: true }));
     if (local.running === 'trace') saveTrace((last) => ({ ...last, cancelled: true }));
-    local.cancel();
+    if (!pingActive) local.cancel();
     if (scroll.current) scroll.current.scrollTop = 0;
   }
 
@@ -770,29 +729,38 @@ function MonitorWorkspace({ sessionId, connected }: { sessionId: string; connect
     setNetworkView(next);
   }
 
-  return <div className="mon-panel">
+  return <>
+    {sidebar && createPortal(<SystemSummary {...{ host, address, jump, connected, overview, processes, interfaces, ping, pingActive, togglePing }}
+      pingDisabled={!connected || jump || (!pingActive && !!local.running)} retry={() => refresh()}
+      open={(next, process) => {
+        if (next === 'processes') setSelected(process ?? null);
+        if (next === 'interfaces' || next === 'diagnostics') {
+          switchSection('network');
+          switchNetwork(next);
+        } else switchSection(next);
+        openDetail();
+      }} />, sidebar)}
+    {detail && createPortal(<div className="mon-panel">
     <nav aria-label="监控视图" className="mon-tabs">{sections.map(([key, label]) =>
       <button key={key} type="button" aria-pressed={section === key} aria-controls={bodyId} onClick={() => switchSection(key)}><Icon name={key} />{label}</button>
     )}</nav>
     <div className="mon-body" ref={scroll} id={bodyId}>
-      {section === 'overview' && <OverviewSection {...common} sample={overview} save={saveOverview} />}
-      {section === 'processes' && <ProcessSection {...common} sample={processes} save={saveProcesses} sockets={sockets}
+      {section === 'overview' && <OverviewSection {...common} sample={overview} refresh={() => refresh('overview')} />}
+      {section === 'processes' && <ProcessSection {...common} sample={processes} refresh={() => refresh('processes')} sockets={sockets}
         selected={selected} select={setSelected} viewPorts={(process) => { setOwnerFilter(process); setNetworkView('sockets'); switchSection('network'); }} />}
       {section === 'journal' && <JournalSection {...common} sample={journal} save={saveJournal} cancel={remote.cancel} />}
       {section === 'network' && <>
         <nav aria-label="网络视图" className="mon-tabs mon-subtabs">{networkViews.map(([key, label]) =>
           <button key={key} type="button" aria-pressed={networkView === key} onClick={() => switchNetwork(key)}>{label}</button>
         )}</nav>
-        {networkView === 'interfaces' && <InterfaceSection {...common} sample={interfaces} save={saveInterfaces} />}
+        {networkView === 'interfaces' && <InterfaceSection {...common} sample={interfaces} refresh={() => refresh('interfaces')} />}
         {networkView === 'sockets' && <SocketSection {...common} sample={sockets} save={saveSockets} filter={ownerFilter} selectFilter={setOwnerFilter}
           openProcess={(process) => { setSelected(process); switchSection('processes'); }} />}
-        {networkView === 'diagnostics' && <DiagnosticSection {...local} sessionId={sessionId} connected={connected} check={check} saveCheck={saveCheck}
+        {networkView === 'diagnostics' && jump && <Empty>此会话经跳板连接，不从本机直接探测目标。</Empty>}
+        {networkView === 'diagnostics' && !jump && <DiagnosticSection {...local} running={pingActive ? 'ping' : local.running} cancel={pingActive ? togglePing : local.cancel} sessionId={sessionId} connected={connected} check={check} saveCheck={saveCheck}
           ping={ping} savePing={savePing} trace={trace} saveTrace={saveTrace} />}
       </>}
     </div>
-  </div>;
-}
-
-export function MonitorPanel({ sessionId, connected }: { sessionId: string; connected: boolean }) {
-  return <MonitorWorkspace key={sessionId} sessionId={sessionId} connected={connected} />;
+  </div>, detail)}
+  </>;
 }

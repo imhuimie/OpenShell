@@ -4,8 +4,8 @@ mod sockets;
 
 pub use journal::{Journal, JournalEntry};
 pub use procfs::{
-    Core, CpuTimes, Interface, InterfaceCounters, Interfaces, Load, Memory, Overview, Process,
-    Processes, RootFilesystem,
+    Core, CpuTimes, Filesystem, Interface, InterfaceCounters, Interfaces, Load, Memory, Overview,
+    Process, Processes, RootFilesystem,
 };
 use serde::{Deserialize, Serialize};
 pub use sockets::*;
@@ -22,6 +22,8 @@ const STATUS_MARKER: &str = "openshell-monitor-status:";
 pub enum Request {
     #[serde(deserialize_with = "deserialize_no_fields")]
     Overview,
+    #[serde(deserialize_with = "deserialize_no_fields")]
+    Inventory,
     Processes {
         #[serde(default = "default_process_limit")]
         limit: u16,
@@ -154,6 +156,7 @@ impl Request {
         self.validate()?;
         let command = match self {
             Self::Overview => procfs::OVERVIEW_COMMAND.to_owned(),
+            Self::Inventory => procfs::inventory_command(),
             Self::Processes { limit } => procfs::process_command(*limit),
             Self::Interfaces => procfs::INTERFACES_COMMAND.to_owned(),
             Self::Sockets => sockets::COMMAND.to_owned(),
@@ -253,7 +256,10 @@ impl Request {
         }
         let stdout = complete_text(stdout)?;
         match self {
-            Self::Overview => procfs::parse_overview(stdout).map(Response::Overview),
+            Self::Overview | Self::Inventory => {
+                procfs::parse_overview(stdout, matches!(self, Self::Inventory))
+                    .map(Response::Overview)
+            }
             Self::Processes { limit } => {
                 procfs::parse_processes(stdout, *limit).map(Response::Processes)
             }

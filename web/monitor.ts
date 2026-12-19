@@ -3,6 +3,9 @@ export type Sampled = { sampled_at_unix_seconds: number };
 export type CpuTimes = Record<'user' | 'nice' | 'system' | 'idle' | 'iowait' | 'irq' | 'softirq' | 'steal', number>;
 export type Overview = Sampled & {
   type: 'overview';
+  os_name: string | null;
+  kernel: string | null;
+  filesystems: { mount: string; total_bytes: number; available_bytes: number }[] | null;
   root_filesystem: { total_bytes: number; available_bytes: number } | null;
   uptime_millis: number;
   cpu_total: CpuTimes;
@@ -68,7 +71,7 @@ export type SocketEntry = {
 export type Sockets = Sampled & { type: 'sockets'; entries: SocketEntry[]; partial: boolean };
 export type MonitorResult = Overview | Processes | Journal | Interfaces | Sockets;
 export type MonitorRequest =
-  | { type: 'overview' | 'interfaces' | 'sockets' }
+  | { type: 'overview' | 'inventory' | 'interfaces' | 'sockets' }
   | { type: 'processes'; limit: 200 }
   | ({ type: 'journal'; limit: 100; after_cursor: string | null } & JournalQuery);
 

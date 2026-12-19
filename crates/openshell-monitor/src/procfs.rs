@@ -11,6 +11,32 @@ awk '$1 ~ /^(MemTotal|MemAvailable|SwapTotal|SwapFree):$/' /proc/meminfo &&
 awk '$1 ~ /^cpu[0-9]*$/' /proc/stat &&
 { df -Pk / 2>/dev/null | awk 'NR == 2 && $NF == "/" && $(NF-4) ~ /^[0-9]+$/ && $(NF-2) ~ /^[0-9]+$/ { print "RootKiB:", $(NF-4), $(NF-2) }'; }"#;
 
+const MAX_MOUNTS: usize = 64;
+
+pub(super) fn inventory_command() -> String {
+    const EXTRA: &str = r#" || exit "$?"
+release=/etc/os-release
+[ -r "$release" ] || release=/usr/lib/os-release
+head -c 16384 "$release" 2>/dev/null | awk '
+/^NAME=/ { name = substr($0, 6) }
+/^PRETTY_NAME=/ { name = substr($0, 13); exit }
+END { if (length(name) <= 256) print "OS:", name }'
+awk 'NR == 1 && length <= 256 { print "Kernel:", $0; exit }' /proc/sys/kernel/osrelease 2>/dev/null
+{ timeout 2 df -lk --output=fstype,size,avail,target -t tmpfs -t ext2 -t ext3 -t ext4 -t xfs -t btrfs -t zfs -t f2fs -t vfat -t exfat -t ntfs3 -t bcachefs 2>/dev/null && printf 'MountsComplete\n'; } | awk '
+$0 == "MountsComplete" { print; next }
+n >= __LIMIT__ || ($1 == "tmpfs" && $4 != "/dev/shm") { next }
+$2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 ~ /^\// && $4 != "/" {
+    total = $2; avail = $3
+    sub(/^[^[:space:]]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+/, "")
+    if (length <= 512 && !/[[:cntrl:]]/) {
+        printf "MountKiB: %s %s\t%s\n", total, avail, $0
+        ++n
+    }
+}'
+:"#;
+    OVERVIEW_COMMAND.to_owned() + &EXTRA.replace("__LIMIT__", &(MAX_MOUNTS - 1).to_string())
+}
+
 pub(super) const INTERFACES_COMMAND: &str = r#"date +%s && cat /proc/uptime /proc/net/dev"#;
 
 pub(super) fn process_command(limit: u16) -> String {
@@ -80,6 +106,32 @@ pub struct Overview {
     pub load: Load,
     pub memory: Memory,
     pub root_filesystem: Option<RootFilesystem>,
+    pub os_name: Option<String>,
+    pub kernel: Option<String>,
+    pub filesystems: Option<Vec<Filesystem>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Filesystem {
+    pub mount: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+impl Filesystem {
+    fn new(mount: &str, capacity: &RootFilesystem) -> Self {
+        Self {
+            mount: mount.to_owned(),
+            total_bytes: capacity.total_bytes,
+            available_bytes: capacity.available_bytes,
+        }
+    }
+}
+
+fn metadata(value: &str) -> Option<String> {
+    let value = value.trim().trim_matches(['\'', '"']);
+    (!value.is_empty() && value.len() <= 256 && !value.contains(char::is_control))
+        .then(|| value.to_owned())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,7 +322,7 @@ fn header(lines: &mut std::str::Lines<'_>) -> Result<(u64, u64), MonitorError> {
     Ok((sampled_at, uptime_millis))
 }
 
-pub(super) fn parse_overview(stdout: &str) -> Result<Overview, MonitorError> {
+pub(super) fn parse_overview(stdout: &str, inventory: bool) -> Result<Overview, MonitorError> {
     let mut lines = stdout.lines();
     let (sampled_at_unix_seconds, uptime_millis) = header(&mut lines)?;
     let reason = "Missing or invalid load average";
@@ -290,6 +342,11 @@ pub(super) fn parse_overview(stdout: &str) -> Result<Overview, MonitorError> {
     };
     let mut memory_bytes = [None; 4];
     let mut root_filesystem = None;
+    let mut os_name = None;
+    let mut kernel = None;
+    let mut filesystems = Vec::new();
+    let mut mounts_complete = false;
+    let mut mounts = HashSet::new();
     let mut cpu_total = None;
     let mut cpu_cores = Vec::new();
     let mut core_ids = HashSet::new();
@@ -298,6 +355,34 @@ pub(super) fn parse_overview(stdout: &str) -> Result<Overview, MonitorError> {
         let key = fields
             .next()
             .ok_or_else(|| MonitorError::invalid_output("Empty overview row"))?;
+        if inventory {
+            if line == "MountsComplete" {
+                mounts_complete = true;
+                continue;
+            }
+            if let Some(value) = line.strip_prefix("OS:") {
+                os_name = metadata(value);
+                continue;
+            }
+            if let Some(value) = line.strip_prefix("Kernel:") {
+                kernel = metadata(value);
+                continue;
+            }
+            if let Some(row) = line.strip_prefix("MountKiB:") {
+                if let Some((counts, mount)) = row.split_once('\t')
+                    && filesystems.len() < MAX_MOUNTS - 1
+                    && mount.starts_with('/')
+                    && mount != "/"
+                    && mount.len() <= 512
+                    && !mount.contains(char::is_control)
+                    && let Some(capacity) = root_capacity(counts.split_ascii_whitespace())
+                    && mounts.insert(mount)
+                {
+                    filesystems.push(Filesystem::new(mount, &capacity));
+                }
+                continue;
+            }
+        }
         if key == "RootKiB:" {
             root_filesystem = root_capacity(fields);
             continue;
@@ -367,7 +452,13 @@ pub(super) fn parse_overview(stdout: &str) -> Result<Overview, MonitorError> {
             "Required CPU counters are missing",
         ));
     };
+    if mounts_complete && let Some(root) = &root_filesystem {
+        filesystems.insert(0, Filesystem::new("/", root));
+    }
     Ok(Overview {
+        os_name,
+        kernel,
+        filesystems: mounts_complete.then_some(filesystems),
         sampled_at_unix_seconds,
         uptime_millis,
         cpu_total,
