@@ -562,6 +562,111 @@ test('自动重连遇指纹变更、安全错误或远程退出不再尝试', as
   expect(await calls(page, 'ssh_connect_saved')).toHaveLength(4);
 });
 
+async function recordKey(page: Page, label: string, key: string) {
+  const button = page.getByRole('button', { name: `录制${label}`, exact: true });
+  await button.click();
+  await button.press(key);
+}
+
+test('快捷键录制、冲突、搜索、单项和全部还原，兼容原命令面板偏好', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('openshell.commandKey', 'J'));
+  const errors = await start(page, 'switch');
+  await openSettings(page);
+  await page.getByText('快捷键', { exact: true }).click();
+  await expect(page.getByLabel('命令面板快捷键')).toHaveValue('J');
+  await recordKey(page, '查找当前终端', 'Control+Shift+j');
+  await expect(page.getByRole('alert')).toContainText('命令面板');
+  await recordKey(page, '查找当前终端', 'Control+c');
+  await expect(page.getByRole('alert')).toContainText('修饰键');
+  await recordKey(page, '查找当前终端', 'Escape');
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await page.getByLabel('搜索快捷键').fill('查找当前');
+  await expect(page.getByLabel('录制关闭当前终端')).toHaveCount(0);
+  await recordKey(page, '查找当前终端', 'Control+Shift+u');
+  await expect(page.getByLabel('录制查找当前终端')).toHaveText('Ctrl + Shift + U');
+  await page.getByLabel('恢复查找当前终端默认').click();
+  await expect(page.getByLabel('录制查找当前终端')).toHaveText('Ctrl + Shift + F');
+  await page.getByText('全部恢复默认').click();
+  await page.getByText('确认恢复').click();
+  await page.reload();
+  await expect(page.getByRole('button', { name: '命令面板', exact: true })).toHaveAttribute('aria-keyshortcuts', 'Control+Shift+P');
+  expect(errors).toEqual([]);
+});
+
+test('自定义终端快捷键隔离 SSH 输入、编辑框、分屏及关闭确认', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  await openSettings(page);
+  await page.getByText('快捷键', { exact: true }).click();
+  for (const [label, key] of [['查找当前终端','u'], ['清空滚动缓冲','l'], ['放大字号','b'], ['关闭当前终端','h'], ['下一个终端','g'], ['与下一终端左右分屏','d'], ['退出分屏','e'], ['工作区模板','y'], ['新建临时连接','o']] as const) {
+    await recordKey(page, label, `Control+Shift+${key}`);
+  }
+  await page.reload();
+  const search = page.getByLabel('查找主机或输入 SSH 地址');
+  await search.press('Control+Shift+o');
+  await expect(page.getByRole('complementary', { name: '新建 SSH 连接' })).toHaveCount(0);
+  await (await selectHost(page)).getByText('连接终端').click();
+  const input = page.getByLabel('SSH 终端输入').first();
+  await expect(page.locator('.xterm-rows')).toContainText('普通输出');
+  await input.press('Control+Shift+b');
+  await expect(page.locator('.xterm-rows')).toHaveCSS('font-size', '15px');
+  await input.press('Control+Shift+u');
+  await page.getByRole('textbox', { name: '查找终端输出' }).press('Escape');
+  await input.press('Control+Shift+l');
+  await expect(page.locator('.xterm-rows')).not.toContainText('普通输出');
+  await input.press('Control+Shift+y');
+  await expect(page.getByRole('dialog', { name: '工作区模板' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  const tabs = page.getByRole('tab', { name: /，已连接$/ });
+  await tabs.first().press('Shift+F10');
+  await page.getByRole('menuitem', { name: '复制会话' }).click();
+  await expect(tabs).toHaveCount(2);
+  await page.keyboard.press('Control+Shift+g');
+  await expect(tabs.first()).toHaveAttribute('aria-selected', 'true');
+  await input.press('Control+Shift+d');
+  await expect(page.locator('.session-pane[data-position]')).toHaveCount(2);
+  await input.press('Control+Shift+e');
+  await expect(page.locator('.session-pane[data-position]')).toHaveCount(0);
+  await input.press('Control+Shift+h');
+  await page.getByRole('dialog').getByText('取消').click();
+  expect(await calls(page, 'ssh_close')).toHaveLength(0);
+  await input.press('Control+Shift+h');
+  await page.getByRole('dialog').getByText('确认关闭').click();
+  await expect(tabs).toHaveCount(1);
+  expect(await calls(page, 'ssh_input')).toHaveLength(0);
+  expect(await calls(page, 'ssh_close')).toHaveLength(1);
+  await tabs.first().press('Control+Shift+o');
+  await expect(page.getByRole('complementary', { name: '新建 SSH 连接' })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('自定义快捷键写入失败保留原绑定，本地终端查找和缩放不发送字符', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  await openSettings(page);
+  await page.getByText('快捷键', { exact: true }).click();
+  await recordKey(page, '查找当前终端', 'Control+Shift+u');
+  await recordKey(page, '放大字号', 'Control+Shift+b');
+  await page.evaluate(() => {
+    const write = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key === 'openshell.shortcuts') throw new DOMException('full');
+      write.call(this, key, value);
+    };
+  });
+  await recordKey(page, '查找当前终端', 'Control+Shift+i');
+  await expect(page.getByRole('alert')).toContainText('原绑定保持不变');
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '应用菜单' }).click();
+  await page.getByRole('menuitem', { name: '新建本地终端' }).click();
+  await page.getByRole('button', { name: 'Bash', exact: true }).click();
+  const input = page.getByLabel('本地终端输入');
+  await input.press('Control+Shift+b');
+  await expect(page.locator('.xterm-rows')).toHaveCSS('font-size', '15px');
+  await input.press('Control+Shift+u');
+  await expect(page.getByRole('textbox', { name: '查找本地输出' })).toBeFocused();
+  expect(await calls(page, 'local_input')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
 test('自定义命令面板快捷键，清屏和已存凭据重连不重放输入', async ({ page }) => {
   const errors = await start(page, 'switch');
   await openSettings(page);

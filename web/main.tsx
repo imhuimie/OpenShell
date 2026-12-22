@@ -15,6 +15,7 @@ import { Icon } from './icons';
 import { SessionLogs } from './session-logs';
 import { SessionTab } from './session-tab';
 import { SplitDivider } from './split-divider';
+import { matchKey, shortcutName, type Bindings } from './shortcuts';
 import { SystemSidebar, useSystemLayout, type SystemLayout } from './system-layout';
 import { readTemplates, resolveTemplate, readyPanes, WorkspaceTemplates, type ResolvedLayout } from './workspace-templates';
 import { Recovery, RecoveryCard, OnlineDuration, type Retry } from './recovery';
@@ -331,24 +332,42 @@ function App() {
     hostActions.newHost(address && { host: address.host, port: address.port, username: address.username });
   } : undefined;
   const newHost = createHost ? () => createHost() : undefined;
-  const openShortcut = useEffectEvent((target: 'settings' | 'commands') => {
-    if (!blocked && !panel && !document.querySelector('dialog[open], .side-drawer:not(.host-summary):not([hidden]):not([hidden] *)')) setPanel(target);
+  const keys = display.bindings.keys;
+  const [closeId, setCloseId] = useState<string>();
+  const closingTab = visibleTabs.find(tab => tab.id === closeId);
+  const openShortcut = useEffectEvent((event: globalThis.KeyboardEvent) => {
+    if (event.isComposing || event.keyCode === 229 || event.defaultPrevented || event.altKey || blocked || panel ||
+      !(mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)) return;
+    const action = !event.shiftKey && event.key === ',' ? 'settings' : matchKey(event, mac, keys);
+    if (!action || ['increase', 'decrease', 'reset', 'focus', 'find', 'clear'].includes(action)) return;
+    const target = event.target instanceof Element ? event.target : null;
+    const terminal = target?.closest('.terminal-mount');
+    if (terminal && action === 'settings') return;
+    if (!terminal && action !== 'settings' && target?.closest('input, textarea, select, [contenteditable=true]')) return;
+    if (document.querySelector('dialog[open], [role=menu]:not([hidden]), .side-drawer:not(.host-summary):not([hidden]):not([hidden] *)')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.repeat) return;
+    if (action === 'settings' || action === 'commands' || action === 'templates') { setPanel(action); return; }
+    if (action === 'create') { openTab(); return; }
+    const available = visibleTabs.filter(tab => !removing.includes(tab.id));
+    if (!available.length) return;
+    const index = available.findIndex(tab => tab.id === selected);
+    if (action === 'previous' || action === 'next') {
+      const next = action === 'previous' ? (index < 0 ? available.length - 1 : index - 1) : index + 1;
+      setSelected(available[(next + available.length) % available.length]!.id);
+    } else if (action === 'close' && index >= 0 && !available[index]!.pinned) setCloseId(available[index]!.id);
+    else if (action === 'leave' && split) setLayout(null);
+    else if ((action === 'row' || action === 'column') && currentSession) {
+      const partner = [...available.slice(index + 1), ...available.slice(0, index)].find(tab => tab.status === 'ready');
+      if (partner) arrange(currentSession.id, partner.id, action);
+    }
   });
   useEffect(() => {
-    function shortcut(event: globalThis.KeyboardEvent) {
-      if (event.isComposing || event.defaultPrevented || event.altKey ||
-        (mac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey)) return;
-      const settings = !event.shiftKey && event.key === ',';
-      if (settings) {
-        if (event.target instanceof Element && event.target.closest('.terminal-mount, .xterm')) return;
-      } else if (!event.shiftKey || display.commandKey === 'off' || event.key.toUpperCase() !== display.commandKey) return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (!event.repeat) openShortcut(settings ? 'settings' : 'commands');
-    }
+    const shortcut = (event: globalThis.KeyboardEvent) => openShortcut(event);
     window.addEventListener('keydown', shortcut, true);
     return () => window.removeEventListener('keydown', shortcut, true);
-  }, [display.commandKey]);
+  }, []);
 
   const templatePanes = panel === 'commands' || panel === 'templates' ? visibleTabs.map(tab => ({
     ...tab, available: tab.status === 'ready' && !removing.includes(tab.id), viaJump: !!tab.jump,
@@ -416,6 +435,14 @@ function App() {
       <button type="button" className="chrome-button" aria-label="终端外观" disabled={blocked} aria-haspopup="dialog" title="终端外观" onClick={() => setPanel('appearance')}><Icon name="computer" /></button>
       <WindowControls />
     </header>
+    {closingTab && <WorkspaceDialog title="关闭当前终端" close={() => setCloseId(undefined)}>
+      <section className="tab-batch">
+        <h2>关闭「{closingTab.title}」？</h2>
+        <p>{closingTab.target} · {closingTab.local ? '将结束本地 Shell。' : '将断开 SSH、关联转发和依赖此跳板的会话。'}</p>
+        <footer><button className="button secondary" onClick={() => setCloseId(undefined)}>取消</button>
+          <button className="button destructive" disabled={closingTab.pinned} onClick={() => { setCloseId(undefined); void removeTab(closingTab.id); }}>确认关闭</button></footer>
+      </section>
+    </WorkspaceDialog>}
     {keepId && <WorkspaceDialog title="关闭其他标签" close={() => { if (!closingOthers) setKeepId(null); }}>
       <section className="tab-batch">
         <h2>{closingOthers ? '正在关闭其他标签…' : `关闭以下 ${targets.length} 个标签？`}</h2>
@@ -460,7 +487,7 @@ function App() {
       {split && !zoomed && (grid || split.axis === 'column') && <SplitDivider axis="column" label={grid ? '调整分屏行高' : '调整分屏比例'} ratio={height} setRatio={setHeight} />}
       {tabs.map(tab => {
         const pane = {
-          terminalKeys: display.value.terminalKeys, appearance, active: selected === tab.id, panes: panes.current,
+          terminalKeys: display.value.terminalKeys, keys, appearance, active: selected === tab.id, panes: panes.current,
           tabNumber: workspaceTabs.indexOf(tab.id) - 1, position: split && (!zoomed || selected === tab.id) ? positions[split.ids.indexOf(tab.id)] : undefined,
           zoomed, toggleZoom: () => {
             if (!split) return;
@@ -482,10 +509,10 @@ function App() {
   </main>;
 }
 
-function SessionPane({ systemLayout, terminalKeys, appearance: baseAppearance, tab, jumpSessions, tabNumber, active, position, zoomed, toggleZoom, activate, exitSplit, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable, saveAsHost }: {
+function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppearance, tab, jumpSessions, tabNumber, active, position, zoomed, toggleZoom, activate, exitSplit, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable, saveAsHost }: {
   saveAsHost?: (address: Address) => void;
   appearance: Appearance;
-  terminalKeys: boolean;
+  terminalKeys: boolean; keys: Bindings;
   systemLayout: SystemLayout;
   jumpSessions: (JumpSession & { number: number })[];
   tabNumber: number; position?: typeof positions[number]; zoomed: boolean; toggleZoom: () => void; activate: () => void; exitSplit: () => void;
@@ -555,7 +582,9 @@ function SessionPane({ systemLayout, terminalKeys, appearance: baseAppearance, t
   const formRef = useRef<HTMLFormElement>(null);
   const workspace = useRef<SshWorkspace | null>(null);
   const [focusMode, setFocusMode] = useState(false);
-  const { appearance, showSize, shortcut } = useTerminalView(baseAppearance, mac);
+  const { appearance, showSize, shortcut } = useTerminalView(baseAppearance, mac, keys);
+  const focusKey = terminalKeys && shortcutName('focus', keys, mac);
+  const findKey = shortcutName('find', keys, mac);
   function toggleFocus() {
     setFocusMode(value => !value);
     workspace.current?.focus();
@@ -809,8 +838,14 @@ function SessionPane({ systemLayout, terminalKeys, appearance: baseAppearance, t
           shortcut(event, position ? toggleZoom : toggleFocus);
           if (event.defaultPrevented) return;
         }
-        if (hasHistory && event.key.toLowerCase() === 'f' && !event.altKey &&
-          (mac ? event.metaKey && !event.ctrlKey && !event.shiftKey : event.ctrlKey && event.shiftKey && !event.metaKey)) {
+        const action = matchKey(event.nativeEvent, mac, keys);
+        if (action === 'clear' && hasHistory && active && !drawerVisible && terminalHost.current?.contains(event.target as Node)) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!event.repeat) workspace.current?.clearBuffer();
+          return;
+        }
+        if (hasHistory && action === 'find' && !(event.target as HTMLElement).closest('input,select,textarea:not(.xterm-helper-textarea),[contenteditable=true]')) {
           event.preventDefault();
           event.stopPropagation();
           openSearch();
@@ -845,16 +880,16 @@ function SessionPane({ systemLayout, terminalKeys, appearance: baseAppearance, t
           <span className="terminal-route" title={route}>{route}</span>
           <div className="terminal-actions">
             {!position && status.type === 'ready' && <button className="terminal-button focus-mode" type="button" aria-label="专注模式" aria-pressed={focused}
-              aria-keyshortcuts={terminalKeys ? `${mac ? 'Meta' : 'Control'}+Shift+M` : undefined}
-              title={`${focused ? '退出' : '进入'}专注模式${terminalKeys ? `（${mac ? '⌘⇧' : 'Ctrl+Shift+'}M）` : ''}`} onClick={toggleFocus}>
+              aria-keyshortcuts={terminalKeys ? shortcutName('focus', keys, mac, true) : undefined}
+              title={`${focused ? '退出' : '进入'}专注模式${focusKey ? `（${focusKey}）` : ''}`} onClick={toggleFocus}>
               <Icon name={focused ? 'restore' : 'focus'} size={16} />{focused && '退出专注'}
             </button>}
             {canRecover && status.type === 'ready' && <button type="button" className="terminal-button auto-retry" aria-label="自动重连" aria-pressed={automatic}
               title={`${automatic ? '关闭' : '开启'}本标签自动重连 · 仅网络中断时尝试，不恢复进程、日志或命令`}
               onClick={() => { recovery.enabled = !automatic; setAutomatic(!automatic); }}><Icon name="refresh" size={15} /><span>{automatic ? '自动重连开' : '自动重连关'}</span></button>}
             {status.type === 'ready' && !position && <button className="terminal-button" type="button" aria-label="命令输入" title="命令输入与智能补全" onClick={() => commandInput.current?.toggle()}><Icon name="terminal" size={16} /></button>}
-            {hasHistory && <button ref={searchButton} className="terminal-button" type="button" aria-label="查找终端输出" aria-keyshortcuts={mac ? 'Meta+F' : 'Control+Shift+F'}
-              title={`查找终端输出（${mac ? '⌘F' : 'Ctrl+Shift+F'}）`} onClick={openSearch}><Icon name="search" size={16} /></button>}
+            {hasHistory && <button ref={searchButton} className="terminal-button" type="button" aria-label="查找终端输出" aria-keyshortcuts={shortcutName('find', keys, mac, true)}
+              title={`查找终端输出${findKey ? `（${findKey}）` : ''}`} onClick={openSearch}><Icon name="search" size={16} /></button>}
             {!host && !tab.jump && !removing && status.type === 'ready' && <button className="terminal-button" type="button" disabled={!saveAsHost}
               title="仅预填地址、端口和用户名，不复制凭据" onClick={() => saveAsHost?.(status.address)}><Icon name="plus" size={15} />另存为主机</button>}
             {host && !tab.jump && status.type === 'ready' && <button ref={sftpButton} className="terminal-button" type="button" disabled={!filesAvailable}

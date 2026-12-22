@@ -5,24 +5,25 @@ import { SearchAddon } from '@xterm/addon-search';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { InputBuffer, setupClipboard } from './session';
 import { terminalOptions, useTerminalView, type Appearance } from './terminal-appearance';
+import { matchKey, shortcutName, type Bindings } from './shortcuts';
 import { Icon } from './icons';
 
 type LocalEvent = { type: 'output'; bytes: number[]; sequence: number } | { type: 'closed'; code: number | null } | { type: 'error' };
 type LocalProps = {
-  id: string; title: string; shell: string; mac: boolean; active: boolean; appearance: Appearance; terminalKeys: boolean;
+  id: string; title: string; shell: string; mac: boolean; active: boolean; appearance: Appearance; terminalKeys: boolean; keys: Bindings;
   panes: Map<string, { close: () => Promise<boolean> }>;
   update: (id: string, state: 'ready' | 'closed' | 'error' | 'closeFailed') => void;
   tabNumber: number; position?: string; zoomed: boolean; toggleZoom: () => void; activate: () => void; exitSplit: () => void;
 };
 
-export default function LocalPane({ id, title, shell, mac, active, appearance: base, terminalKeys, panes, update, tabNumber, position, zoomed, toggleZoom, activate, exitSplit }: LocalProps) {
+export default function LocalPane({ id, title, shell, mac, active, appearance: base, terminalKeys, keys, panes, update, tabNumber, position, zoomed, toggleZoom, activate, exitSplit }: LocalProps) {
   const mount = useRef<HTMLDivElement>(null);
   const terminal = useRef<Terminal | null>(null);
   const search = useRef<SearchAddon | null>(null);
   const [searching, setSearching] = useState(false);
   const [message, setMessage] = useState('正在启动…');
   const [overflow, setOverflow] = useState(false);
-  const { appearance, showSize, shortcut } = useTerminalView(base, mac);
+  const { appearance, showSize, shortcut } = useTerminalView(base, mac, keys);
   const options = useRef(appearance);
   const [minimal, setMinimal] = useState(false);
   const fit = useRef<() => void>(() => {});
@@ -151,8 +152,11 @@ export default function LocalPane({ id, title, shell, mac, active, appearance: b
     <section className="terminal-panel" aria-label="本地终端" onKeyDownCapture={event => {
       if (event.nativeEvent.isComposing || !active || !mount.current?.contains(event.target as Node)) return;
       if (terminalKeys) shortcut(event, position ? toggleZoom : () => setMinimal(value => !value));
-      if (event.key.toLowerCase() === 'f' && !event.altKey && (mac ? event.metaKey && !event.ctrlKey && !event.shiftKey : event.ctrlKey && event.shiftKey && !event.metaKey)) {
-        event.preventDefault(); event.stopPropagation(); setSearching(true);
+      const action = matchKey(event.nativeEvent, mac, keys);
+      if (action === 'find' || action === 'clear') {
+        event.preventDefault(); event.stopPropagation();
+        if (action === 'find') setSearching(true);
+        else if (!event.repeat) terminal.current?.clear();
       }
     }}>
       <div className="terminal-toolbar" data-minimal={minimal && !position && !message && !searching}>
@@ -164,7 +168,7 @@ export default function LocalPane({ id, title, shell, mac, active, appearance: b
           <span className="status" role="status">本机 · {message || '运行中'}</span>
           <div className="terminal-actions">
             {!position && <button className="terminal-button focus-mode" aria-pressed={minimal} aria-label="专注模式" onClick={() => { setMinimal(!minimal); terminal.current?.focus(); }}><Icon name={minimal ? 'restore' : 'focus'} /></button>}
-            {(!minimal || position) && <button className="terminal-button" aria-label="查找本地输出" onClick={() => setSearching(true)}><Icon name="search" /></button>}
+            {(!minimal || position) && <button className="terminal-button" aria-label="查找本地输出" aria-keyshortcuts={shortcutName('find', keys, mac, true)} onClick={() => setSearching(true)}><Icon name="search" /></button>}
             {(!minimal || position) && <button className="terminal-button" onClick={() => { terminal.current?.clear(); terminal.current?.focus(); }}>清屏</button>}
           </div>
         </>}

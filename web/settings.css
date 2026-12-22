@@ -39,6 +39,13 @@ button.setting-line { border-radius: 0 0 13px 13px; }
 .settings small { display: block; color: var(--muted); font-size: 13px; line-height: 1.6; }
 .setting-line small { margin-top: 4px; }
 .settings dl > div { font-size: 13px; padding: 10px 20px; }
+.shortcut-editor section { margin-top: 16px; }
+.shortcut-editor > small { padding-block: 10px; }
+.shortcut-row { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding: 8px 12px; font-size: 13px; }
+.shortcut-row + .shortcut-row { border-top: 1px solid var(--border); }
+.shortcut-row > span { flex: 1 1 115px; }
+.shortcut-row [aria-pressed=true] { outline: 2px solid var(--focus); }
+.shortcut-editor .field-error { position: sticky; top: 0; background: var(--panel); color: var(--text); border: 1px solid var(--border); padding: 8px; z-index: 1; }
 .settings kbd { display: block; font: 12px/1.5 monospace; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); padding: 2px 6px; }
 @media (max-height: 600px), (max-width: 800px) {
   .settings header { padding: 8px 12px 8px 18px; }

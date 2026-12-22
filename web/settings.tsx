@@ -3,6 +3,7 @@ import { WorkspaceDialog } from './command-palette';
 import type { useHostPreferences } from './host-preferences';
 import { Icon } from './icons';
 import { keepaliveOptions, readKeepalive, saveKeepalive, type Keepalive, timeoutOptions, readSetupTimeout, saveSetupTimeout, type SetupTimeout } from './keepalive';
+import { ShortcutEditor, useShortcuts } from './shortcuts';
 import './settings.css';
 
 const storageKey = 'openshell.interface';
@@ -37,20 +38,8 @@ export function useDisplay(terminal: boolean) {
       setUnsaved(false);
     } catch { setUnsaved(true); }
   }
-  const [commandKey, setCommandKey] = useState(() => {
-    try {
-      const key = localStorage.getItem('openshell.commandKey');
-      if (key === 'K' || key === 'J' || key === 'off') return key;
-    } catch { return 'P'; }
-    return 'P';
-  });
-  const [shortcutError, setShortcutError] = useState(false);
-  function bindCommand(key: string) {
-    setCommandKey(key);
-    try { localStorage.setItem('openshell.commandKey', key); setShortcutError(false); }
-    catch { setShortcutError(true); }
-  }
-  return { value, unsaved, change, commandKey, bindCommand, shortcutError };
+  const bindings = useShortcuts();
+  return { value, unsaved, change, bindings, commandKey: bindings.keys.commands };
 }
 
 function SettingsGroup({ title, children }: { title: string; children: ReactNode }) {
@@ -70,10 +59,6 @@ export function SettingsDialog({ display, preferences, mac, appearance, close }:
   const [timeoutError, setTimeoutError] = useState(false);
   const shortcuts = [
     ['打开应用设置', mac ? '⌘ ,' : 'Ctrl + ,'],
-    ['命令面板', display.commandKey === 'off' ? '已关闭' : `${mac ? '⌘ ⇧ ' : 'Ctrl + Shift + '}${display.commandKey}`], ['查找当前终端', mac ? '⌘ F' : 'Ctrl + Shift + F'],
-    ['放大 / 缩小当前终端字号', value.terminalKeys ? (mac ? '⌘ + / ⌘ −' : 'Ctrl + 加号 / 减号') : '已关闭'],
-    ['还原设置中的字号', value.terminalKeys ? (mac ? '⌘ 0' : 'Ctrl + 0') : '已关闭'],
-    ['专注模式 / 放大分屏', value.terminalKeys ? (mac ? '⌘ ⇧ M' : 'Ctrl + Shift + M') : '已关闭'],
     ['查找下一处 / 上一处', 'Enter / Shift + Enter'], ['聚焦终端的 SFTP 入口', 'Ctrl + Shift + F6'],
     ['聚焦标签后重命名', 'F2'], ['打开标签菜单', 'Shift + F10'], ['移动聚焦的标签', 'Ctrl + Shift + ← / →'],
     ['聚焦分隔条后调整 / 平分', '方向键 / Enter'], ['关闭当前面板', 'Esc'],
@@ -112,18 +97,16 @@ export function SettingsDialog({ display, preferences, mac, appearance, close }:
         </>}
         {section === '快捷键' && <>
           <SettingsGroup title="快捷键设置">
-            <label className="setting-line">命令面板快捷键<select value={display.commandKey} onChange={(event) => display.bindCommand(event.target.value)}>
-              {['P', 'K', 'J'].map(key => <option key={key} value={key}>{mac ? '⌘⇧' : 'Ctrl+Shift+'}{key}{key === 'P' ? '（默认）' : ''}</option>)}
+            <label className="setting-line">命令面板快捷键<select value={display.commandKey} onChange={(event) => display.bindings.bind('commands', event.target.value)}>
+              {[...new Set(['P', 'K', 'J', display.commandKey])].filter(key => key !== 'off').map(key => <option key={key} value={key}>{mac ? '⌘⇧' : 'Ctrl+Shift+'}{key}{key === 'P' ? '（默认）' : ''}</option>)}
               <option value="off">关闭</option>
             </select></label>
             <label className="setting-line"><span>终端视图快捷键<small>聚焦终端时可调整字号、切换专注或放大分屏，不更改默认外观。</small></span>
               <input type="checkbox" role="switch" aria-label="终端视图快捷键" checked={value.terminalKeys} onChange={event => change({ ...value, terminalKeys: event.target.checked })} />
             </label>
-            {(display.shortcutError || display.unsaved) && <div className="field-error" role="alert">有偏好未能保存，仅当前窗口有效。</div>}
+            {display.unsaved && <div className="field-error" role="alert">有偏好未能保存，仅当前窗口有效。</div>}
           </SettingsGroup>
-          <SettingsGroup title="快捷键一览">
-            <dl>{shortcuts.map(([label, keys]) => <div key={label}><dt>{label}</dt><dd><kbd>{keys}</kbd></dd></div>)}</dl>
-          </SettingsGroup>
+          <ShortcutEditor bindings={display.bindings} mac={mac} fixed={shortcuts} resetView={() => change({ ...value, terminalKeys: true })} />
         </>}
         {section === '连接' && <SettingsGroup title="SSH 连接">
           <label className="setting-line">SSH 连接超时<select value={setupTimeout} onChange={event => {

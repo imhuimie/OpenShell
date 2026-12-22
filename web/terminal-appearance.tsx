@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type KeyboardEvent } from 'react';
 import { WorkspaceDialog } from './command-palette';
+import { matchKey, type Bindings } from './shortcuts';
 import { Icon } from './icons';
 
 const fonts = {
@@ -33,7 +34,7 @@ export function loadAppearance(): Appearance {
   return defaults;
 }
 
-export function useTerminalView(base: Appearance, mac: boolean) {
+export function useTerminalView(base: Appearance, mac: boolean, keys: Bindings) {
   const [fontSize, setFontSize] = useState<number>();
   const [showSize, setShowSize] = useState(false);
   const appearance = useMemo(() => fontSize === undefined ? base : { ...base, size: fontSize }, [base, fontSize]);
@@ -44,18 +45,14 @@ export function useTerminalView(base: Appearance, mac: boolean) {
     return () => window.clearTimeout(timer);
   }, [showSize, appearance.size]);
   function shortcut(event: KeyboardEvent, focus?: () => void) {
-    if (event.nativeEvent.isComposing || event.altKey || !(mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)) return;
-    const focusKey = event.shiftKey && event.key.toLowerCase() === 'm';
-    const increase = event.key === '+' || (!event.shiftKey && event.key === '=');
-    const decrease = !event.shiftKey && event.key === '-';
-    const reset = !event.shiftKey && event.key === '0';
-    if (!(focusKey || increase || decrease || reset)) return;
+    const action = matchKey(event.nativeEvent, mac, keys);
+    if (action !== 'focus' && action !== 'increase' && action !== 'decrease' && action !== 'reset') return;
     event.preventDefault();
     event.stopPropagation();
-    if (focusKey) {
+    if (action === 'focus') {
       if (!event.repeat) focus?.();
     } else {
-      setFontSize(size => reset ? undefined : Math.min(maxFontSize, Math.max(minFontSize, (size ?? base.size) + (increase ? 1 : -1))));
+      setFontSize(size => action === 'reset' ? undefined : Math.min(maxFontSize, Math.max(minFontSize, (size ?? base.size) + (action === 'increase' ? 1 : -1))));
       setShowSize(true);
     }
   }
