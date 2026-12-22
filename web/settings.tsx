@@ -7,10 +7,10 @@ import './settings.css';
 
 const storageKey = 'openshell.interface';
 const themes = { mixed: '混合（默认）', system: '跟随系统', light: '浅色', dark: '深色' };
-type Display = { theme: keyof typeof themes; compact: boolean };
+type Display = { theme: keyof typeof themes; compact: boolean; terminalKeys: boolean };
 function loadDisplay(): Display {
-  const { mode, density } = document.documentElement.dataset;
-  return { theme: mode === 'light' || mode === 'dark' || mode === 'system' ? mode : 'mixed', compact: density === 'compact' };
+  const { mode, density, terminalKeys } = document.documentElement.dataset;
+  return { theme: mode === 'light' || mode === 'dark' || mode === 'system' ? mode : 'mixed', compact: density === 'compact', terminalKeys: terminalKeys !== 'off' };
 }
 
 export function useDisplay(terminal: boolean) {
@@ -71,6 +71,9 @@ export function SettingsDialog({ display, preferences, mac, appearance, close }:
   const shortcuts = [
     ['打开应用设置', mac ? '⌘ ,' : 'Ctrl + ,'],
     ['命令面板', display.commandKey === 'off' ? '已关闭' : `${mac ? '⌘ ⇧ ' : 'Ctrl + Shift + '}${display.commandKey}`], ['查找当前终端', mac ? '⌘ F' : 'Ctrl + Shift + F'],
+    ['放大 / 缩小当前终端字号', value.terminalKeys ? (mac ? '⌘ + / ⌘ −' : 'Ctrl + 加号 / 减号') : '已关闭'],
+    ['还原设置中的字号', value.terminalKeys ? (mac ? '⌘ 0' : 'Ctrl + 0') : '已关闭'],
+    ['专注模式 / 放大分屏', value.terminalKeys ? (mac ? '⌘ ⇧ M' : 'Ctrl + Shift + M') : '已关闭'],
     ['查找下一处 / 上一处', 'Enter / Shift + Enter'], ['聚焦终端的 SFTP 入口', 'Ctrl + Shift + F6'],
     ['聚焦标签后重命名', 'F2'], ['打开标签菜单', 'Shift + F10'], ['移动聚焦的标签', 'Ctrl + Shift + ← / →'],
     ['聚焦分隔条后调整 / 平分', '方向键 / Enter'], ['关闭当前面板', 'Esc'],
@@ -113,7 +116,10 @@ export function SettingsDialog({ display, preferences, mac, appearance, close }:
               {['P', 'K', 'J'].map(key => <option key={key} value={key}>{mac ? '⌘⇧' : 'Ctrl+Shift+'}{key}{key === 'P' ? '（默认）' : ''}</option>)}
               <option value="off">关闭</option>
             </select></label>
-            {display.shortcutError && <div className="field-error" role="alert">无法保存快捷键，仅当前窗口有效。</div>}
+            <label className="setting-line"><span>终端视图快捷键<small>聚焦终端时可调整字号、切换专注或放大分屏，不更改默认外观。</small></span>
+              <input type="checkbox" role="switch" aria-label="终端视图快捷键" checked={value.terminalKeys} onChange={event => change({ ...value, terminalKeys: event.target.checked })} />
+            </label>
+            {(display.shortcutError || display.unsaved) && <div className="field-error" role="alert">有偏好未能保存，仅当前窗口有效。</div>}
           </SettingsGroup>
           <SettingsGroup title="快捷键一览">
             <dl>{shortcuts.map(([label, keys]) => <div key={label}><dt>{label}</dt><dd><kbd>{keys}</kbd></dd></div>)}</dl>

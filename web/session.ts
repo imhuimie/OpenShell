@@ -51,7 +51,17 @@ const sameSize = (a: Size, b: Size) => a.cols === b.cols && a.rows === b.rows;
 const messageOf = (error: unknown, fallback: string) =>
   typeof error === 'string' ? error : error instanceof Error ? error.message : fallback;
 
-class InputBuffer {
+export function setupClipboard(terminal: Terminal, mac: boolean) {
+  terminal.attachCustomKeyEventHandler(event => {
+    if (event.isComposing || event.altKey) return true;
+    const key = event.key.toLowerCase();
+    if (mac) return !(event.metaKey && !event.ctrlKey && (key === 'c' || key === 'v'));
+    if (!event.ctrlKey || event.metaKey) return true;
+    return !(key === 'v' || (key === 'c' && (terminal.hasSelection() || event.shiftKey)));
+  });
+}
+
+export class InputBuffer {
   private readonly bytes = new Uint8Array(INPUT_CAPACITY);
   private start = 0;
   private length = 0;
@@ -162,14 +172,7 @@ export class SshWorkspace {
     this.terminal.parser.registerOscHandler(8, () => true);
     this.terminal.open(this.element);
     this.terminal.textarea?.setAttribute('aria-label', 'SSH 终端输入');
-    this.terminal.attachCustomKeyEventHandler((event) => {
-      if (event.isComposing || event.altKey) return true;
-      const key = event.key.toLowerCase();
-      if (this.mac) return !(event.metaKey && !event.ctrlKey && (key === 'c' || key === 'v'));
-      if (!event.ctrlKey || event.metaKey) return true;
-      if (key === 'v' || (key === 'c' && (this.terminal.hasSelection() || event.shiftKey))) return false;
-      return true;
-    });
+    setupClipboard(this.terminal, this.mac);
     this.terminal.onData((data) => this.queueInput(data, false));
     this.terminal.onBinary((data) => this.queueInput(data, true));
   }

@@ -21,7 +21,8 @@ export function WorkspaceDialog({ title, close, children }: { title: string; clo
 
 type Command = { icon: ComponentProps<typeof Icon>['name']; label: string; detail: string; keywords?: string; run: () => void };
 
-export function CommandPalette({ hosts, tabs, navigate, select, connect, appearance, settings, templates, close, newHost, snippets, preview, layouts }: {
+export function CommandPalette({ hosts, tabs, navigate, select, connect, appearance, settings, templates, close, newHost, snippets, preview, layouts, local }: {
+  local?: () => void;
   templates: (name?: string) => void;
   layouts: { name: string; slots: unknown[] }[];
   snippets: { id: string; name: string; group: string }[];
@@ -50,6 +51,7 @@ export function CommandPalette({ hosts, tabs, navigate, select, connect, appeara
   commands.unshift(...tabs.map((tab, i): Command => ({ icon: 'terminal', label: tab.title, detail: `标签 ${i + 1} · ${tab.state}`, run: () => select(tab.id) })));
   if (connect) for (const host of hosts) commands.push({ icon: 'server', label: `连接 ${host.name}`, detail: `${host.username}@${addressLabel(host)}`,
     keywords: [host.group, ...(host.tags ?? [])].join(' '), run: () => connect(host) });
+  if (local) commands.push({ icon: 'terminal', label: '新建本地终端', detail: '本机', keywords: 'Shell', run: local });
   if (newHost) commands.push({ icon: 'plus', label: '新建主机', detail: '主机库', run: newHost });
   for (const layout of layouts) commands.push({ icon: 'grid', label: layout.name, detail: `${layout.slots.length} 屏模板`, run: () => templates(layout.name) });
   for (const snippet of snippets) commands.push({ icon: 'snippet', label: snippet.name, detail: `预览片段${snippet.group ? ` · ${snippet.group}` : ''}`, run: () => preview(snippet.id) });

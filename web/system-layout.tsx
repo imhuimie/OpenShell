@@ -50,7 +50,7 @@ export function SystemSidebar({ layout, content, collapse }: {
   const dragOffset = useRef(0);
   return <aside className="system-sidebar" aria-label="系统信息" data-overlay={layout.narrow} style={{ width }}>
     <header>
-      <h2>系统信息</h2>
+      <h2><Icon name="monitor" size={17} />系统信息</h2>
       <button className="icon-button system-toggle" type="button" aria-label="收起系统信息" title="收起系统信息" onClick={collapse}><Icon name="collapse" /></button>
     </header>
     <div className="system-sidebar-content" ref={content} />

@@ -1,5 +1,5 @@
 # 接管｜2026-12-20
 
-main `03bf408` 已同步 GitHub，仅保留 main。本次更新：主机库按 / 分层、路径导航、拖动和右键移动、批量移出分组。入口 web/hosts.tsx、web/host-transfer-panel.tsx。复用原档案及批量编辑，确认才写；不改凭据、不自动连接。生产构建、三视口 66 项相关模拟回归通过。
+main 基于 `209ef3e` 整合按标签缩放、专注快捷键、左栏系统信息卡片及独立本地 Shell。入口 web/SystemSummary.tsx、web/local-pane.tsx、src-tauri/src/local.rs、crates/openshell-local。推送前复验生产构建、12 项三视口模拟和 3 项 Linux Bash PTY；上轮 102 项相关模拟、Windows GNU 工作区与 macOS PTY 类型检查通过。
 
-用户暂缓实机；v0.1.6 不含本轮及密钥、标签增强。配置继承尚未定义，勿按分组自动继承凭据或路由。SSH 与 SFTP 独立，未经另行授权不提交、推送或发布。
+用户暂缓实机。待验证 Windows ConPTY、WSL/Git Bash、macOS、长时间后台和进程树回收。SSH、SFTP、本地进程独立；未经授权不提交、推送或发布。

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState, type KeyboardEvent } from 'react';
 import { WorkspaceDialog } from './command-palette';
 import { Icon } from './icons';
 
@@ -15,6 +15,8 @@ const colors = {
   '暖琥珀': { background: '#211c18', foreground: '#ffd38c', selectionBackground: '#62462a' },
 };
 export type Appearance = { font: keyof typeof fonts; palette: keyof typeof colors; size: number; spacing: number };
+const minFontSize = 10;
+const maxFontSize = 24;
 const defaults: Appearance = { font: '自动等宽', palette: '经典绿', size: 14, spacing: 1.15 };
 const storageKey = 'openshell.terminal.appearance';
 const lineHeights = [1, 1.15, 1.3, 1.5];
@@ -24,11 +26,40 @@ export function loadAppearance(): Appearance {
     const value = JSON.parse(localStorage.getItem(storageKey) ?? 'null');
     if (value && typeof value.font === 'string' && Object.hasOwn(fonts, value.font) &&
       typeof value.palette === 'string' && Object.hasOwn(colors, value.palette) &&
-      Number.isInteger(value.size) && value.size >= 10 && value.size <= 24 && lineHeights.includes(value.spacing)) {
+      Number.isInteger(value.size) && value.size >= minFontSize && value.size <= maxFontSize && lineHeights.includes(value.spacing)) {
       return { font: value.font, palette: value.palette, size: value.size, spacing: value.spacing };
     }
   } catch { return defaults; }
   return defaults;
+}
+
+export function useTerminalView(base: Appearance, mac: boolean) {
+  const [fontSize, setFontSize] = useState<number>();
+  const [showSize, setShowSize] = useState(false);
+  const appearance = useMemo(() => fontSize === undefined ? base : { ...base, size: fontSize }, [base, fontSize]);
+  useEffect(() => { setFontSize(undefined); }, [base]);
+  useEffect(() => {
+    if (!showSize) return;
+    const timer = window.setTimeout(() => setShowSize(false), 1100);
+    return () => window.clearTimeout(timer);
+  }, [showSize, appearance.size]);
+  function shortcut(event: KeyboardEvent, focus?: () => void) {
+    if (event.nativeEvent.isComposing || event.altKey || !(mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)) return;
+    const focusKey = event.shiftKey && event.key.toLowerCase() === 'm';
+    const increase = event.key === '+' || (!event.shiftKey && event.key === '=');
+    const decrease = !event.shiftKey && event.key === '-';
+    const reset = !event.shiftKey && event.key === '0';
+    if (!(focusKey || increase || decrease || reset)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (focusKey) {
+      if (!event.repeat) focus?.();
+    } else {
+      setFontSize(size => reset ? undefined : Math.min(maxFontSize, Math.max(minFontSize, (size ?? base.size) + (increase ? 1 : -1))));
+      setShowSize(true);
+    }
+  }
+  return { appearance, showSize, shortcut };
 }
 
 export function terminalOptions(value: Appearance) {
@@ -63,7 +94,7 @@ export function AppearanceDialog({ value, apply, close }: { value: Appearance; a
       <label>字体<select value={draft.font} onChange={(e) => setDraft({ ...draft, font: e.target.value as Appearance['font'] })}>
         {Object.keys(fonts).map((name) => <option key={name}>{name}</option>)}
       </select></label>
-      <label>字号 · {draft.size} px<input type="range" min="10" max="24" value={draft.size} onChange={(e) => setDraft({ ...draft, size: e.target.valueAsNumber })} /></label>
+      <label>字号 · {draft.size} px<input type="range" min={minFontSize} max={maxFontSize} value={draft.size} onChange={(e) => setDraft({ ...draft, size: e.target.valueAsNumber })} /></label>
       <label>配色<select value={draft.palette} onChange={(e) => setDraft({ ...draft, palette: e.target.value as Appearance['palette'] })}>
         {Object.keys(colors).map((name) => <option key={name}>{name}</option>)}
       </select></label>

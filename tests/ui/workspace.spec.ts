@@ -70,6 +70,15 @@ async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'libra
             const request = args.request as unknown as { id: string | null; credential: { type: string } };
             return { profile: { ...request, id: request.id ?? 'created', hasStoredCredential: request.credential.type !== 'clear' }, cleanupPending: false };
           }
+          case 'local_start': {
+            const emit = callbacks.get(args.onEvent.id)!;
+            let index = 0;
+            const send = (message: unknown) => emit({ index: index++, message });
+            channels.push(send);
+            send({ type: 'output', sequence: 1, bytes: Array.from(new TextEncoder().encode('本地测试输出')) });
+            return;
+          }
+          case 'local_ack': case 'local_input': case 'local_resize': case 'local_close': return;
           case 'ssh_connect':
           case 'ssh_connect_saved': {
             const emit = callbacks.get(args.onEvent.id)!;
@@ -842,6 +851,27 @@ test('系统信息在最小栏宽展示各核使用率和资源趋势，不额�
   expect(errors).toEqual([]);
 });
 
+test('系统信息在浅深主题与各栏宽无横向溢出，磁盘满载可辨识', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const sidebar = page.locator('.system-sidebar');
+  if (page.viewportSize()!.width < 1000) await page.getByRole('button', { name: '展开系统信息' }).click();
+  await expect(sidebar).toContainText('Fixture Linux');
+  await expect(sidebar.getByRole('meter', { name: '/', exact: true })).toHaveAttribute('aria-valuenow', '100');
+  await expect(sidebar.locator('.ss-warn').filter({ hasText: '高 100%' })).toContainText('0 B / 1 GiB');
+  const divider = sidebar.getByRole('separator');
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+    for (const key of ['Home', 'Enter', 'End']) {
+      await divider.press(key);
+      expect(await sidebar.locator('.system-sidebar-content, .system-summary section, .ss-gauge, .ss-rank').evaluateAll(nodes =>
+        nodes.filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.className))).toEqual([]);
+    }
+  }
+  expect(await calls(page, 'diagnostic_run')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
 test('系统信息共享采样、进程钻取与按需 Ping，关闭后停止采集', async ({ page }) => {
   await page.clock.install();
   const errors = await start(page, 'library');
@@ -1361,6 +1391,14 @@ test('两个已连接终端分屏时输入、缩放和关闭相互隔离', async
   await expect(page.getByRole('textbox', { name: 'SSH 终端输入' })).toHaveCount(2);
   await expect(divider).toHaveAttribute('aria-orientation', 'vertical');
   await expect(second.getByRole('textbox', { name: 'SSH 终端输入' })).toBeFocused();
+  await page.keyboard.press('Control+Shift+m');
+  await expect(second.getByRole('button', { name: '还原分屏' })).toBeVisible();
+  await expect(first).toBeHidden();
+  await page.keyboard.press('Control+Shift+m');
+  await expect(first).toBeVisible();
+  await page.keyboard.press('Control+=');
+  await expect(second.locator('.xterm-rows')).toHaveCSS('font-size', '15px');
+  await expect(first.locator('.xterm-rows')).toHaveCSS('font-size', '14px');
   await page.keyboard.press('a');
   await first.locator('.xterm-screen').click();
   await expect(tabs.last()).toHaveAttribute('aria-selected', 'true');
@@ -1656,6 +1694,139 @@ test('命令面板搜索主机、切换工作区和会话，不向 SSH 发送快
   await expect(terminal).toBeFocused();
   expect(await calls(page, 'ssh_connect_saved')).toHaveLength(1);
   expect(await calls(page, 'ssh_input')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
+test('命令面板选择本地 Shell 后才启动，关闭只结束当前本机进程', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  await page.keyboard.press('Control+Shift+p');
+  await page.getByRole('combobox', { name: '搜索命令、标签和主机' }).fill('新建本地终端');
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('dialog', { name: '新建本地终端' })).toBeVisible();
+  expect(await calls(page, 'local_start')).toHaveLength(0);
+  await page.getByRole('button', { name: 'Bash', exact: true }).click();
+  const local = page.getByRole('tab', { name: /本地 · Bash，本机运行中/ });
+  await local.press('Shift+F10');
+  await page.getByRole('menuitem', { name: '复制会话' }).click();
+  await expect(local).toHaveCount(2);
+  const starts = await calls(page, 'local_start');
+  expect(starts[0].args.id).not.toEqual(starts[1].args.id);
+  await local.first().press('Delete');
+  await expect(local).toHaveCount(1);
+  expect((await calls(page, 'local_close')).map(call => call.args.id)).toEqual([starts[0].args.id]);
+  expect(await calls(page, 'ssh_close')).toHaveLength(0);
+  expect(await calls(page, 'ssh_connect')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
+test('本地终端独立输入、缩放与退出，混合分屏不串到 SSH', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await page.getByRole('button', { name: '应用菜单' }).click();
+  await page.getByRole('menuitem', { name: '新建本地终端' }).click();
+  expect(await calls(page, 'local_start')).toHaveLength(0);
+  await page.getByRole('button', { name: 'Bash', exact: true }).click();
+  const local = page.getByRole('region', { name: '本地终端', exact: true });
+  await expect(local.locator('.xterm-rows')).toContainText('本地测试输出');
+  const id = (await calls(page, 'local_start'))[0].args.id;
+  await expect.poll(async () => (await calls(page, 'local_ack')).length).toBe(1);
+  await page.getByLabel('本地终端输入').press('x');
+  await expect.poll(async () => (await calls(page, 'local_input')).map(c => c.args)).toEqual([{ id, bytes: [120] }]);
+  await page.keyboard.press('Control+=');
+  await expect(local.locator('.xterm-rows')).toHaveCSS('font-size', '15px');
+  expect(await calls(page, 'monitor_collect')).toHaveLength(0);
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(0);
+  await page.getByRole('tab', { name: '工作区' }).click();
+  await (await selectHost(page)).getByText('连接终端').click();
+  await expect(page.getByLabel('SSH 终端输入')).toBeVisible();
+  await page.getByRole('tab', { name: /本地 · Bash/ }).press('Shift+F10');
+  await page.getByRole('menuitem', { name: '与当前终端左右分屏' }).click();
+  await expect(page.getByLabel('本地终端输入')).toBeFocused();
+  await expect.poll(async () => (await calls(page, 'local_resize')).length).toBeGreaterThan(0);
+  await page.keyboard.press('Control+Shift+f');
+  await local.getByRole('textbox', { name: '查找本地输出' }).fill('测试');
+  await page.keyboard.press('Escape');
+  expect(await calls(page, 'ssh_input')).toHaveLength(0);
+  await page.evaluate(() => (window as unknown as { channels: ((message: unknown) => void)[] }).channels[0]({ type: 'closed', code: 7 }));
+  await expect(page.getByRole('separator', { name: '调整分屏比例' })).toHaveCount(0);
+  await page.getByRole('tab', { name: /本地 · Bash/ }).click();
+  await expect(local).toContainText('退出码 7');
+  await expect(local.locator('.xterm-rows')).toContainText('本地测试输出');
+  expect(await calls(page, 'ssh_close')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
+test('专注模式恢复原有工具和监控，不抢占查找、输入法或远端 Esc', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const input = page.getByLabel('SSH 终端输入');
+  const focus = page.getByRole('button', { name: '专注模式', exact: true });
+  await expect(focus).toBeInViewport({ ratio: 1 });
+  await page.getByRole('button', { name: '主机监控', exact: true }).click();
+  await expect(page.locator('.session-monitor')).toBeVisible();
+  await input.press('Control+Shift+m');
+  await expect(focus).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.system-sidebar, .terminal-tools, .session-monitor')).toHaveCount(0);
+  await expect(input).toBeFocused();
+  await input.press('Control+Shift+f');
+  const search = page.getByRole('textbox', { name: '查找终端输出' });
+  await search.press('Control+Shift+m');
+  await search.press('Escape');
+  await input.dispatchEvent('keydown', { key: 'M', ctrlKey: true, shiftKey: true, isComposing: true });
+  await expect(focus).toHaveAttribute('aria-pressed', 'true');
+  await focus.click();
+  await expect(input).toBeFocused();
+  await expect(page.locator('.session-monitor')).toBeVisible();
+  await expect(page.locator('.terminal-tools')).toBeVisible();
+  await expect(page.locator('.system-sidebar')).toHaveCount(page.viewportSize()!.width >= 1000 ? 1 : 0);
+  expect(await calls(page, 'ssh_input')).toHaveLength(0);
+  await input.press('Escape');
+  await expect.poll(async () => (await calls(page, 'ssh_input')).length).toBe(1);
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(1);
+  expect(errors).toEqual([]);
+});
+
+test('关闭终端视图快捷键在重载后生效，仍可用按钮切换专注模式', async ({ page }) => {
+  await start(page, 'switch');
+  await openSettings(page);
+  await page.getByText('快捷键', { exact: true }).click();
+  await page.getByRole('switch', { name: '终端视图快捷键' }).uncheck();
+  await page.reload();
+  await (await selectHost(page)).getByText('连接终端').click();
+  const focus = page.getByRole('button', { name: '专注模式', exact: true });
+  await expect(focus).not.toHaveAttribute('aria-keyshortcuts');
+  await page.getByLabel('SSH 终端输入').press('Control+Shift+m');
+  await expect(focus).toHaveAttribute('aria-pressed', 'false');
+  await focus.click();
+  await expect(focus).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('终端快捷缩放只影响当前标签，遵守上下限并还原已保存字号', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('openshell.terminal.appearance', JSON.stringify({ font: 'Menlo', palette: '经典绿', size: 17, spacing: 1.15 })));
+  const errors = await start(page, 'switch');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const input = page.locator('.terminal-mount:visible textarea');
+  const rows = page.locator('.terminal-mount:visible .xterm-rows');
+  await expect(rows).toHaveCSS('font-size', '17px');
+  const before = (await calls(page, 'ssh_resize')).length;
+  await input.press('Control+=');
+  await expect(rows).toHaveCSS('font-size', '18px');
+  await expect.poll(async () => (await calls(page, 'ssh_resize')).length).toBeGreaterThan(before);
+  const tabs = page.locator('.remote-tab [role=tab]');
+  await tabs.first().press('Shift+F10');
+  await page.getByRole('menuitem', { name: '复制会话' }).click();
+  await expect(tabs.nth(1)).toHaveAccessibleName(/已连接/);
+  await expect(rows).toHaveCSS('font-size', '17px');
+  await tabs.first().click();
+  await expect(rows).toHaveCSS('font-size', '18px');
+  for (let n = 0; n < 8; n++) await page.keyboard.press('Control+=');
+  await expect(rows).toHaveCSS('font-size', '24px');
+  for (let n = 0; n < 16; n++) await page.keyboard.press('Control+-');
+  await expect(rows).toHaveCSS('font-size', '10px');
+  await input.press('Control+0');
+  await expect(rows).toHaveCSS('font-size', '17px');
+  await expect(rows).toContainText('普通输出');
+  expect(await calls(page, 'ssh_input')).toHaveLength(0);
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(2);
   expect(errors).toEqual([]);
 });
 

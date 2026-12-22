@@ -2,10 +2,10 @@ import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from
 import { Icon } from './icons';
 import './app-menu.css';
 
-export function AppMenu({ mac, commandKey, blocked, navigate, newHost, connect, panel, collapsed, toggleNav }: {
+export function AppMenu({ mac, commandKey, blocked, navigate, newHost, connect, local, panel, collapsed, toggleNav }: {
   mac: boolean; commandKey: string; blocked: boolean;
   navigate: (target: 'hosts' | 'sftp') => void;
-  newHost?: () => void; connect?: () => void;
+  newHost?: () => void; connect?: () => void; local?: () => void;
   panel: (target: 'commands' | 'appearance' | 'settings') => void;
   collapsed: boolean; toggleNav?: () => void;
 }) {
@@ -83,6 +83,7 @@ export function AppMenu({ mac, commandKey, blocked, navigate, newHost, connect, 
       </button>
       <div role="separator" />
       <button type="button" role="menuitem" tabIndex={-1} disabled={!newHost} onClick={choose(newHost)}><Icon name="plus" />新建主机</button>
+      <button type="button" role="menuitem" tabIndex={-1} disabled={!local} aria-haspopup="dialog" onClick={choose(local)}><Icon name="computer" />新建本地终端</button>
       <button type="button" role="menuitem" tabIndex={-1} disabled={!connect} onClick={choose(connect)}><Icon name="terminal" />新建临时连接</button>
       <div role="separator" />
       <button type="button" role="menuitem" tabIndex={-1} aria-haspopup="dialog" onClick={choose(() => panel('commands'))}><Icon name="search" />命令面板

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Icon } from './icons';
 import { failureLabel, probeLabels, processKey, type PingResult, type Processes, type ProcessIdentity, type Sampled } from './monitor';
 import { bytes, millis, percent, rate, uptime, type DiagnosticSnapshot, type InterfaceSample, type OverviewSample, type Snapshot } from './monitor-samples';
 import './system-summary.css';
@@ -25,18 +26,23 @@ function useHistory<T>(sample: T | undefined) {
 type Series = (number | null | undefined)[];
 function Trend({ label, primary, secondary = [], scale }: { label: string; primary: Series; secondary?: Series; scale?: number }) {
   const peak = scale ?? (Math.max(0, ...[...primary, ...secondary].map(value => value ?? 0)) || 1);
-  function line(values: Series) {
-    return values.map((value, index) => {
+  function curve(values: Series, kind: 'ss-receive' | 'ss-send') {
+    const last = values.at(-1);
+    const y = (value: number) => 41 - 37 * value / peak;
+    const line = values.map((value, index) => {
       if (value == null) return '';
-      const x = 2 + (capacity - values.length + index) * 6;
-      const y = 42 - 39 * value / peak;
-      return values[index - 1] == null ? `M${x} ${y}h0` : `L${x} ${y}`;
+      const x = 4 + (capacity - values.length + index) * 6;
+      return values[index - 1] == null ? `M${x} ${y(value)}h0` : `L${x} ${y(value)}`;
     }).join(' ');
+    return <g className={kind}>
+      <path d={line} strokeDasharray={kind === 'ss-send' ? '4 3' : undefined} />
+      {last != null && <circle cx="214" cy={y(last)} r="2.3" fill="currentColor" />}
+    </g>;
   }
-  return <svg className="ss-trend" role="img" aria-label={label} viewBox="0 0 214 44" preserveAspectRatio="none">
-    <path className="ss-grid" d="M0 11H214M0 22H214M0 33H214" />
-    <path className="ss-receive" d={line(primary)} />
-    {secondary.length > 0 && <path className="ss-send" d={line(secondary)} strokeDasharray="4 2" />}
+  return <svg className="ss-trend" role="img" aria-label={label} viewBox="0 0 218 45" preserveAspectRatio="none">
+    <path className="ss-grid" d="M0 13H218M0 22H218M0 31H218M40 0V45M85 0V45M130 0V45M175 0V45" />
+    {curve(primary, 'ss-receive')}
+    {secondary.length > 0 && curve(secondary, 'ss-send')}
   </svg>;
 }
 
@@ -50,19 +56,19 @@ function SampleStatus({ sample, connected, retry }: { sample: Snapshot<Sampled>;
   </div>;
 }
 
-function Gauge({ label, usage, detail, empty = '—' }: { label: string; usage: number | null; detail?: string; empty?: string }) {
+function Gauge({ label, usage, detail, empty = '—', metric = 'cpu' }: { label: string; usage: number | null; detail?: string; empty?: string; metric?: 'cpu' | 'memory' | 'swap' | 'disk' }) {
   const warning = usage !== null && usage >= 90;
-  return <div className={warning ? 'ss-gauge ss-warn' : 'ss-gauge'}>
+  return <div className={warning ? 'ss-gauge ss-warn' : 'ss-gauge'} data-metric={metric}>
     <div className="ss-row"><b className="ss-clip" title={label}>{label}</b>{detail && <span>{detail}</span>}
       <strong>{warning && '高 '}{usage === null ? empty : percent(usage)}</strong></div>
-    {usage !== null && <div className="ss-track"><div style={{ width: `${usage}%` }} /></div>}
+    {usage !== null && <div className="ss-track" role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={usage} aria-valuetext={percent(usage)}><div style={{ width: `${usage}%` }} /></div>}
   </div>;
 }
 
-function Storage({ label, total, free, disk = false }: { label: string; total: number; free: number; disk?: boolean }) {
+function Storage({ label, total, free, metric = 'disk' }: { label: string; total: number; free: number; metric?: 'memory' | 'swap' | 'disk' }) {
   const valid = total > 0 && free >= 0 && free <= total;
-  return <Gauge label={label} usage={valid ? (total - free) / total * 100 : null}
-    detail={valid ? `${bytes(disk ? free : total - free)} / ${bytes(total)}` : undefined} empty="不可用" />;
+  return <Gauge label={label} metric={metric} usage={valid ? (total - free) / total * 100 : null}
+    detail={valid ? `${bytes(metric === 'disk' ? free : total - free)} / ${bytes(total)}` : undefined} empty="不可用" />;
 }
 
 const metrics = { cpu: 'CPU', memory: '内存', swap: 'Swap' } as const;
@@ -98,8 +104,8 @@ function Ranking({ processes, open }: Pick<Props, 'processes' | 'open'>) {
   const data = processes.value;
   const rows = data?.entries.slice().sort((a, b) => (b[sort] ?? -1) - (a[sort] ?? -1) || a.pid - b.pid).slice(0, 5);
   return <>
-    <div className="ss-rank">
-      <button type="button" className="ss-heading" onClick={() => open('processes')}>进程 Top 5</button>
+    <div className="ss-rank ss-rank-head">
+      <button type="button" className="ss-heading" onClick={() => open('processes')}><Icon name="list" size={15} />进程 Top 5</button>
       <button type="button" title="按进程启动以来的平均 CPU 占用率降序" aria-pressed={sort === 'cpu_percent'} onClick={() => setSort('cpu_percent')}>平均 CPU</button>
       <button type="button" title="按常驻内存降序" aria-pressed={sort === 'rss_bytes'} onClick={() => setSort('rss_bytes')}>RSS</button>
     </div>
@@ -122,7 +128,7 @@ function Network({ interfaces, open, connected }: Pick<Props, 'interfaces' | 'op
   const speed = (value?: number | null) => value == null && (!connected || interfaces.error) ? '—' : rate(value);
   return <>
     <div className="ss-row">
-      <button type="button" className="ss-heading" onClick={() => open('interfaces')}>网络流量 ›</button>
+      <button type="button" className="ss-heading" onClick={() => open('interfaces')}><Icon name="traffic" size={15} />网络流量<Icon name="chevronRight" size={12} /></button>
       {name && <select aria-label="选择网卡" value={name} title={name} onChange={event => setSelected(event.target.value)}>
         {names.map(item => <option key={item}>{item}</option>)}
       </select>}
@@ -145,7 +151,7 @@ function Ping({ ping, pingActive, pingDisabled, jump, connected, togglePing, ope
   const current = bounds.length ? (exact.length ? '—' : `<${millis(bounds.at(-1))}`) : millis(exact.at(-1));
   return <>
     <div className="ss-row">
-      <button type="button" className="ss-heading" onClick={() => open('diagnostics')}>本地 ICMP ›</button>
+      <button type="button" className="ss-heading" onClick={() => open('diagnostics')}><Icon name="activity" size={15} />本地 ICMP<Icon name="chevronRight" size={12} /></button>
       <button type="button" className="ss-action" onClick={togglePing} disabled={jump || !connected || (!pingActive && pingDisabled)}>{pingActive ? '停止 Ping' : '开始 Ping'}</button>
     </div>
     {jump ? <div>跳板连接不支持本地 Ping</div> : <>
@@ -179,10 +185,11 @@ export function SystemSummary(props: Props) {
     catch { setCopy('复制失败'); }
   }
   return <div className="system-summary">
-    <section>
-      <div className="ss-row"><strong className="ss-clip" title={host}>{host}</strong>
-        <span className={connected ? 'ss-online' : 'ss-warn'}>{connected ? '已连接' : '已断开'} · {jump ? '跳板' : '直连'}</span></div>
-      <div className="ss-row"><span className="ss-address">{address}</span><button type="button" aria-label="复制主机地址" aria-live="polite" onClick={copyAddress} onBlur={() => setCopy('复制')}>{copy}</button></div>
+    <section className="ss-host">
+      <div className="ss-row ss-identity"><strong className="ss-clip" title={host}>{host}</strong>
+        <span className={`ss-connection ${connected ? 'ss-online' : 'ss-warn'}`}>{connected ? '已连接' : '已断开'} · {jump ? '跳板' : '直连'}</span></div>
+      <div className="ss-row ss-endpoint"><span className="ss-address">{address}</span><button type="button" aria-label="复制主机地址" title="复制主机地址" onClick={copyAddress} onBlur={() => setCopy('复制')}><Icon name={copy === '已复制' ? 'check' : 'copy'} size={14} /></button></div>
+      {copy !== '复制' && <span role="status">{copy}</span>}
       <SampleStatus sample={overview} {...status} />
       {data && <>
         <div className="ss-row"><span>系统</span><b className="ss-clip" title={data.os_name ?? undefined}>{data.os_name || '—'}</b></div>
@@ -192,12 +199,12 @@ export function SystemSummary(props: Props) {
       </>}
     </section>
     <section>
-      <div className="ss-row"><button type="button" className="ss-heading" onClick={() => open('overview')}>资源概览 ›</button>
+      <div className="ss-row"><button type="button" className="ss-heading" onClick={() => open('overview')}><Icon name="server" size={15} />资源概览<Icon name="chevronRight" size={12} /></button>
         {data && <time title="远端采样时间">{clock.format(data.sampled_at_unix_seconds * 1000)}</time>}</div>
       {memory && data && <>
         <Gauge label="CPU" detail={data.cpu_cores.length ? `${data.cpu_cores.length} 核` : undefined} usage={data.cpu} empty={connected && !overview.error ? '采样中' : '—'} />
-        <Storage label="内存" total={memory.total_bytes} free={memory.available_bytes} />
-        {memory.swap_total_bytes === 0 ? <Gauge label="Swap" usage={null} empty="未配置" /> : <Storage label="Swap" total={memory.swap_total_bytes} free={memory.swap_free_bytes} />}
+        <Storage metric="memory" label="内存" total={memory.total_bytes} free={memory.available_bytes} />
+        {memory.swap_total_bytes === 0 ? <Gauge label="Swap" usage={null} empty="未配置" /> : <Storage metric="swap" label="Swap" total={memory.swap_total_bytes} free={memory.swap_free_bytes} />}
         <ResourceTrends data={data} live={connected && !overview.error} />
       </>}
     </section>
@@ -205,11 +212,11 @@ export function SystemSummary(props: Props) {
     <section><Network {...props} /><SampleStatus sample={interfaces} {...status} /></section>
     <section><Ping {...props} /></section>
     <section>
-      <div className="ss-row"><strong>磁盘</strong><span>可用 / 总量 · 使用率</span></div>
+      <div className="ss-row"><strong className="ss-heading"><Icon name="database" size={15} />磁盘</strong><span className="ss-caption">可用 / 总量 · 使用率</span></div>
       {data && !data.filesystems && <div className="ss-warn">挂载列表不可用</div>}
       {data && !mounts.length && !root && data.filesystems && <div>未发现挂载点</div>}
-      {root && !mounts.some(item => item.mount === '/') && <Storage disk label="/" total={root.total_bytes} free={root.available_bytes} />}
-      {mounts.map((item, index) => <Storage disk key={`${item.mount}:${index}`} label={item.mount} total={item.total_bytes} free={item.available_bytes} />)}
+      {root && !mounts.some(item => item.mount === '/') && <Storage label="/" total={root.total_bytes} free={root.available_bytes} />}
+      {mounts.map((item, index) => <Storage key={`${item.mount}:${index}`} label={item.mount} total={item.total_bytes} free={item.available_bytes} />)}
     </section>
   </div>;
 }

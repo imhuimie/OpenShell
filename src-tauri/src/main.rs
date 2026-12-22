@@ -5,6 +5,7 @@ mod hosts;
 #[cfg(any(all(windows, not(debug_assertions)), test))]
 mod install_data;
 mod keys;
+mod local;
 mod monitor;
 mod operations;
 mod session_logs;
@@ -47,12 +48,23 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .manage(openshell_local::Terminals::default())
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && payload.event() == tauri::webview::PageLoadEvent::Started
+            {
+                webview.state::<openshell_local::Terminals>().shutdown();
+            }
+        })
         .manage(sftp::Connections::default())
         .manage(sftp::Copies::default())
         .manage(sftp_local::LocalRoots::default())
         .manage(sftp_delete::DeletePlans::default())
         .manage(sftp_drop::Drops::default())
         .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<openshell_local::Terminals>().shutdown();
+            }
             if let tauri::WindowEvent::DragDrop(event) = event {
                 sftp_drop::on_drag(window, event);
             }
@@ -70,6 +82,11 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            local::local_start,
+            local::local_input,
+            local::local_resize,
+            local::local_ack,
+            local::local_close,
             bridge::ssh_connect,
             bridge::ssh_connect_saved,
             bridge::known_hosts_list,

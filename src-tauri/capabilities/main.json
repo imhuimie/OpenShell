@@ -1,8 +1,13 @@
 {
   "identifier": "main",
-  "description": "SSH, SFTP, profiles, and read-only diagnostics for the local openshell window",
+  "description": "Local terminals, SSH, SFTP, profiles, and read-only diagnostics for the local openshell window",
   "windows": ["main"],
   "permissions": [
+    "allow-local-start",
+    "allow-local-input",
+    "allow-local-resize",
+    "allow-local-ack",
+    "allow-local-close",
     "allow-ssh-connect",
     "allow-ssh-connect-saved",
     "allow-hosts-list",

@@ -119,6 +119,14 @@ button:disabled { cursor: not-allowed; }
 .tab-menu [role=separator] { margin: 4px; border-top: 1px solid var(--border); }
 .tab-menu button:disabled { opacity: .45; cursor: not-allowed; }
 .tab-menu button:focus-visible { outline-offset: -2px; }
+.local-pane .terminal-toolbar { flex-wrap: wrap; }
+.local-pane .terminal-toolbar[data-minimal=true] { position: absolute; right: 8px; top: 4px; z-index: 1; background: transparent; padding: 0; }
+.local-pane .terminal-toolbar[data-minimal=true] .status { display: none; }
+.local-pane .terminal-panel { flex: 1; }
+.local-choices { display: grid; padding: 0 16px 16px; gap: 6px; }
+.local-choices button { justify-content: start; gap: 9px; }
+.local-choices h2 { font-size: 16px; }
+.local-choices small { color: var(--muted); margin-bottom: 8px; }
 .tab-batch { overflow-wrap: anywhere; }
 .tab-batch h2 { margin: 18px 20px 0; font-size: 16px; }
 .tab-batch ul { margin: 14px 20px 0; padding: 0; list-style: none; max-height: 35vh; overflow: auto; }
@@ -575,7 +583,8 @@ label .address-entry { margin-top: 4px; }
 .status.wait { color: #f4d59a; background: #3c3228; }
 .status.bad { color: #ffb9c4; background: #422b36; }
 .terminal-body { position: relative; flex: 1; min-height: 0; }
-.terminal-button.auto-retry[aria-pressed=true] { color: #82efbb; background: #173737; }
+.terminal-size { position: absolute; z-index: 1; top: 8px; right: 14px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 12px; background: var(--surface); color: var(--text); pointer-events: none; }
+.terminal-button.focus-mode[aria-pressed=true], .terminal-button.auto-retry[aria-pressed=true] { color: #82efbb; background: #173737; }
 .recovery-card { position: absolute; inset: 0; z-index: 2; overflow: auto; display: flex; flex-direction: column; align-items: center; justify-content: safe center; gap: 8px; padding: 8px; color: var(--text); background: var(--surface); text-align: center; font-size: 13px; }
 .recovery-card small { color: var(--muted); }
 .recovery-card > div { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
@@ -645,9 +654,10 @@ label .address-entry { margin-top: 4px; }
 }
 .system-sidebar[data-overlay=true] { position: absolute; inset: 0 auto 0 0; z-index: 2; box-shadow: 4px 0 18px #0005; }
 .system-sidebar > header { display: flex; align-items: center; justify-content: space-between; padding: 2px 8px 2px 12px; border-bottom: 1px solid var(--border); }
-.system-sidebar h2 { margin: 0; font-size: 13px; }
+.system-sidebar h2 { display: flex; align-items: center; gap: 7px; margin: 0; font-size: 13px; }
+.system-sidebar h2 svg { color: var(--accent); }
 .system-toggle svg { transform: scaleX(-1); }
-.system-sidebar-content { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; }
+.system-sidebar-content { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
 .system-divider { position: absolute; inset: 0 -4px 0 auto; width: 8px; z-index: 1; cursor: col-resize; touch-action: none; user-select: none; }
 .system-divider:is(:hover,:focus-visible,:active) { background: #4c91c6; outline-offset: -2px; }
 .session-pane:has(.system-toggle) :is(.terminal-toolbar, .terminal-actions) { flex-wrap: wrap; }

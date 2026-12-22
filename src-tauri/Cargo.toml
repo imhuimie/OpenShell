@@ -12,6 +12,7 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+openshell-local = { path = "../crates/openshell-local" }
 openshell-diagnostics = { path = "../crates/openshell-diagnostics" }
 openshell-monitor = { path = "../crates/openshell-monitor" }
 openshell-ssh = { path = "../crates/openshell-ssh" }

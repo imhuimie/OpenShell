@@ -2,6 +2,7 @@
 members = [
     "crates/openshell-diagnostics",
     "crates/openshell-monitor",
+    "crates/openshell-local",
     "crates/openshell-ssh",
     "src-tauri",
 ]
