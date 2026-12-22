@@ -16,7 +16,7 @@ import { SessionLogs } from './session-logs';
 import { SessionTab } from './session-tab';
 import { SplitDivider } from './split-divider';
 import { SystemSidebar, useSystemLayout, type SystemLayout } from './system-layout';
-import { readTemplates, WorkspaceTemplates } from './workspace-templates';
+import { readTemplates, resolveTemplate, readyPanes, WorkspaceTemplates, type ResolvedLayout } from './workspace-templates';
 import { Recovery, RecoveryCard, OnlineDuration, type Retry } from './recovery';
 import { keepaliveOptions } from './keepalive';
 import { Forwarding } from './forwarding';
@@ -74,7 +74,7 @@ function endMessage(status: Status) {
   return '';
 }
 
-type Tab = { id: string; local?: Shell; pinned?: boolean; recoveryLabel?: string; sessionId?: string; jump?: JumpSession; title: string; alias?: string; host?: HostProfile; initial?: Partial<Address>; status: Status['type']; draft?: boolean; returnTo?: string | null };
+type Tab = { id: string; color?: number; local?: Shell; pinned?: boolean; recoveryLabel?: string; sessionId?: string; jump?: JumpSession; title: string; alias?: string; host?: HostProfile; initial?: Partial<Address>; status: Status['type']; draft?: boolean; returnTo?: string | null };
 
 function tone(status: Status['type']) {
   if (status === 'ready') return 'good';
@@ -133,7 +133,7 @@ function App() {
   const sftp = useRef<SftpWorkspaceHandle>(null);
   const tabButtons = useRef(new Map<string, HTMLButtonElement>());
   const [editingHost, setEditingHost] = useState(false);
-  const [hostActions, setHostActions] = useState<{ newHost: () => void } | null>(null);
+  const [hostActions, setHostActions] = useState<{ newHost: (address?: Address) => void } | null>(null);
   const [view, setView] = useState<LibraryView>('hosts');
   const [navCollapsed, setNavCollapsed] = useState(false);
   const [draftMount, setDraftMount] = useState<HTMLDivElement | null>(null);
@@ -169,15 +169,22 @@ function App() {
     tabButtons.current.get('sftp')?.focus();
   }
 
+  function connectBatch(profiles: HostProfile[]) {
+    if (!desktop || draft || profiles.length > MAX_TABS - tabs.length || profiles.some(host => !host.hasStoredCredential || host.needsPassphrase)) return;
+    for (const host of profiles) openTab(host, undefined, storedConnection(host));
+  }
+
+  function storedConnection(host: HostProfile): SavedConnection {
+    return { type: 'saved', address: host, hostId: host.id, authMethod: host.authMethod, recordLog: false, loadAuth: async () => null };
+  }
+
   function openTab(host?: HostProfile, initial?: Partial<Address>, intent?: SavedConnection | 'options', jump?: JumpSession) {
     if (!desktop || (editingHost && intent === undefined)) return;
     if (draft) { setSelected(draft.id); return; }
     if (tabs.length >= MAX_TABS) return;
     const id = crypto.randomUUID();
     const prepared: SavedConnection | undefined = typeof intent === 'object' ? intent
-      : intent !== 'options' && host?.hasStoredCredential && !host.needsPassphrase ? {
-        type: 'saved', address: host, hostId: host.id, authMethod: host.authMethod, recordLog: false, loadAuth: async () => null,
-      } : undefined;
+      : intent !== 'options' && host?.hasStoredCredential && !host.needsPassphrase ? storedConnection(host) : undefined;
     if (prepared) {
       preparedConnections.current.set(id, prepared);
       void loadTerminal().catch(() => {});
@@ -318,8 +325,12 @@ function App() {
   const chooseLocal = desktop && !editingHost && !draft && tabs.length < MAX_TABS ? () => setPanel('local') : undefined;
   const [firstTemplate, setFirstTemplate] = useState<string>();
   const [previewId, setPreviewId] = useState<string>();
-  const newHost = hostActions ? () => { navigate('hosts'); hostActions.newHost(); } : undefined;
   const blocked = !!draft || editingHost;
+  const createHost = hostActions && !blocked ? (address?: Address) => {
+    navigate('hosts');
+    hostActions.newHost(address && { host: address.host, port: address.port, username: address.username });
+  } : undefined;
+  const newHost = createHost ? () => createHost() : undefined;
   const openShortcut = useEffectEvent((target: 'settings' | 'commands') => {
     if (!blocked && !panel && !document.querySelector('dialog[open], .side-drawer:not(.host-summary):not([hidden]):not([hidden] *)')) setPanel(target);
   });
@@ -339,6 +350,30 @@ function App() {
     return () => window.removeEventListener('keydown', shortcut, true);
   }, [display.commandKey]);
 
+  const templatePanes = panel === 'commands' || panel === 'templates' ? visibleTabs.map(tab => ({
+    ...tab, available: tab.status === 'ready' && !removing.includes(tab.id), viaJump: !!tab.jump,
+  })) : [];
+  const templateLayout = split ?? (selected && templatePanes.some(p => p.id === selected) ? { ids: [selected], axis: 'row' as const } : null);
+  function applyWorkspace({ ids, axis, width, height, labels }: ResolvedLayout) {
+    setTabs(current => current.map(tab => {
+      const slot = labels.get(tab.id);
+      return slot ? { ...tab, alias: slot.alias, color: slot.color } : tab;
+    }));
+    setLayout(ids.length > 1 ? { ids, axis } : null);
+    setWidth(width);
+    setHeight(height);
+    setSelected(ids[0]!);
+  }
+  function workspaceCommands() {
+    const ready = readyPanes(templatePanes, hosts);
+    return readTemplates().map(template => {
+      const { items, resolved } = resolveTemplate(template, ready);
+      const switchTo = resolved && items.every(({ pane, slot }) => !pane?.viaJump && pane?.alias === slot.alias &&
+        ready.filter(p => p.host?.id === slot.hostId && p.alias === slot.alias).length === 1)
+        ? () => applyWorkspace(resolved) : undefined;
+      return { ...template, switchTo };
+    });
+  }
   const homeTab = showSftp ? 'sftp' : 'hosts';
   return <main className={`application${showLibrary || showSftp ? '' : ' terminal-mode'}${navCollapsed ? ' nav-collapsed' : ''}`}>
     <header className="session-chrome" aria-label="OpenShell">
@@ -369,7 +404,8 @@ function App() {
           closeOthers={!blocked && !removing.length && otherTabs(tab.id).length ? () => setKeepId(tab.id) : undefined}
           left={!!visibleTabs[index - 1]?.pinned === !!tab.pinned ? visibleTabs[index - 1]?.id : undefined}
           right={!!visibleTabs[index + 1]?.pinned === !!tab.pinned ? visibleTabs[index + 1]?.id : undefined} move={(to) => moveTab(tab.id, to)}
-          rename={(alias) => setTabs((current) => current.map((entry) => entry.id === tab.id ? { ...entry, alias: alias || undefined } : entry))}
+          color={tab.color} alias={tab.alias}
+          rename={(alias, color) => setTabs(current => current.map(entry => entry.id === tab.id ? { ...entry, alias: alias || undefined, color } : entry))}
           canCopy={desktop && !blocked && tabs.length < MAX_TABS && !removing.includes(tab.id)} copy={() => tab.local ? openLocal(tab.local) : openTab(tab.host, tab.initial, tab.jump ? 'options' : undefined, tab.jump)}
           select={() => setSelected(tab.id)} navigate={(event) => tabNavigation(event, index + 2)} close={() => { void removeTab(tab.id); }} />)}
       </div>
@@ -395,17 +431,10 @@ function App() {
     {panel === 'commands' && <CommandPalette hosts={hosts} tabs={visibleTabs.filter(tab => !removing.includes(tab.id))}
       navigate={(next) => { navigate(next); tabButtons.current.get(next === 'sftp' ? 'sftp' : 'hosts')?.focus(); }} select={setSelected}
       newHost={newHost} local={chooseLocal} snippets={snippetStore.snippets} preview={id => { navigate('snippets'); setPreviewId(id); }}
-      layouts={readTemplates()} templates={name => { setFirstTemplate(name); setPanel('templates'); }} connect={desktop && tabs.length < MAX_TABS ? openTab : undefined} settings={() => setPanel('settings')} appearance={() => setPanel('appearance')} close={() => setPanel(null)} />}
-    {panel === 'templates' && <WorkspaceTemplates first={firstTemplate} hosts={hosts} layout={layout} width={width} height={height} close={() => { setFirstTemplate(undefined); setPanel(null); }}
-      panes={visibleTabs.map(tab => ({ ...tab, available: tab.status === 'ready' && !removing.includes(tab.id) }))}
-      connect={desktop && tabs.length < MAX_TABS ? host => openTab(host, undefined, 'options') : undefined}
-      apply={(layout, width, height, aliases) => {
-        setTabs(current => current.map(tab => aliases.has(tab.id) ? { ...tab, alias: aliases.get(tab.id) } : tab));
-        setLayout(layout);
-        setWidth(width);
-        setHeight(height);
-        setSelected(layout.ids[0]!);
-      }} />}
+      layouts={workspaceCommands()} templates={name => { setFirstTemplate(name); setPanel('templates'); }} connect={desktop && tabs.length < MAX_TABS ? openTab : undefined} settings={() => setPanel('settings')} appearance={() => setPanel('appearance')} close={() => setPanel(null)} />}
+    {panel === 'templates' && <WorkspaceTemplates first={firstTemplate} hosts={hosts} layout={templateLayout} width={width} height={height} close={() => { setFirstTemplate(undefined); setPanel(null); }}
+      panes={templatePanes} apply={applyWorkspace}
+      connect={desktop && tabs.length < MAX_TABS ? host => openTab(host, undefined, 'options') : undefined} />}
     {panel === 'local' && <WorkspaceDialog title="新建本地终端" close={() => setPanel(null)}>
       <section className="local-choices"><h2>新建本地终端</h2>
         <small>在本机主目录启动已安装的 Shell，使用当前系统账号，不连接远程主机。关闭标签会结束 Shell。</small>
@@ -420,7 +449,7 @@ function App() {
           forwarding={showLibrary && <Forwarding hosts={() => navigate('hosts')} sessions={visibleTabs.flatMap((tab, i) => tab.sessionId && !removing.includes(tab.id)
             ? [{ id: tab.sessionId, label: `标签 ${i + 1} · ${tab.title} · ${tab.target}` }] : [])} />}
           openManual={(initial) => openTab(undefined, initial)} openHost={(host, intent) => openTab(host, undefined, intent)} openFiles={openFiles} selectedHostId={draft?.host?.id} connecting={!!draft}
-          openHostIds={new Set(tabs.flatMap((tab) => tab.host ? [tab.host.id] : []))} atCapacity={tabs.length >= MAX_TABS} />
+          openHostIds={new Set(tabs.flatMap((tab) => tab.host ? [tab.host.id] : []))} slots={MAX_TABS - tabs.length} connectBatch={connectBatch} />
         <div ref={setDraftMount} className="draft-slot" />
       </div>
       <SftpWorkspace ref={sftp} active={showSftp} desktop={desktop} openHosts={() => {
@@ -446,13 +475,15 @@ function App() {
         return <SessionPane key={tab.id} {...pane} systemLayout={systemLayout} tab={tab} updateTab={updateTab}
           jumpSessions={jumpSessions.filter(jump => jump.sessionId !== tab.sessionId)}
           draftMount={draftMount} takePreparedConnection={takePreparedConnection} snippets={snippetStore.snippets} onManageSnippets={() => navigate('snippets')}
+          saveAsHost={createHost}
           openFiles={openFiles} filesAvailable={!draft && !editingHost} closeTab={() => { void removeTab(tab.id); }} removing={removing.includes(tab.id)} />;
       })}
     </section>
   </main>;
 }
 
-function SessionPane({ systemLayout, terminalKeys, appearance: baseAppearance, tab, jumpSessions, tabNumber, active, position, zoomed, toggleZoom, activate, exitSplit, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable }: {
+function SessionPane({ systemLayout, terminalKeys, appearance: baseAppearance, tab, jumpSessions, tabNumber, active, position, zoomed, toggleZoom, activate, exitSplit, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable, saveAsHost }: {
+  saveAsHost?: (address: Address) => void;
   appearance: Appearance;
   terminalKeys: boolean;
   systemLayout: SystemLayout;
@@ -633,7 +664,7 @@ function SessionPane({ systemLayout, terminalKeys, appearance: baseAppearance, t
     const next = takePreparedConnection(id);
     if (next) void startConnection(next);
   });
-  useEffect(() => { if (active) startPrepared(); }, [active]);
+  useEffect(() => { startPrepared(); }, [id]);
   useEffect(() => { workspace.current?.setActive(active); }, [active]);
 
   const checkingFingerprint = status.type === 'unknownHost';
@@ -824,6 +855,8 @@ function SessionPane({ systemLayout, terminalKeys, appearance: baseAppearance, t
             {status.type === 'ready' && !position && <button className="terminal-button" type="button" aria-label="命令输入" title="命令输入与智能补全" onClick={() => commandInput.current?.toggle()}><Icon name="terminal" size={16} /></button>}
             {hasHistory && <button ref={searchButton} className="terminal-button" type="button" aria-label="查找终端输出" aria-keyshortcuts={mac ? 'Meta+F' : 'Control+Shift+F'}
               title={`查找终端输出（${mac ? '⌘F' : 'Ctrl+Shift+F'}）`} onClick={openSearch}><Icon name="search" size={16} /></button>}
+            {!host && !tab.jump && !removing && status.type === 'ready' && <button className="terminal-button" type="button" disabled={!saveAsHost}
+              title="仅预填地址、端口和用户名，不复制凭据" onClick={() => saveAsHost?.(status.address)}><Icon name="plus" size={15} />另存为主机</button>}
             {host && !tab.jump && status.type === 'ready' && <button ref={sftpButton} className="terminal-button" type="button" disabled={!filesAvailable}
               aria-keyshortcuts="Control+Shift+F6" title="打开 SFTP（Ctrl+Shift+F6 聚焦）" onClick={() => openFiles(host)}><Icon name="folder" size={15} />打开 SFTP</button>}
             {!busy && !checkingFingerprint && !removing && <button className="terminal-button reconnect-action" type="button" onClick={() => setReconnect(true)}>重新连接</button>}

@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEven
 import { createPortal } from 'react-dom';
 import { WorkspaceDialog } from './command-palette';
 import { Icon } from './icons';
+import { shades } from './host-preferences';
 
 type TabProps = {
   id: string; title: string; target: string; state: string; tone: string; selected: boolean;
@@ -9,11 +10,11 @@ type TabProps = {
   pinned: boolean; togglePin: () => void; closeOthers?: () => void;
   split?: (axis: 'row' | 'column') => void;
   addPane?: () => void;
-  left?: string; right?: string; move: (to: string) => void; rename: (title: string) => void;
+  left?: string; right?: string; move: (to: string) => void; color?: number; alias?: string; rename: (title: string, color?: number) => void;
   select: () => void; copy: () => void; close: () => void; navigate: (event: KeyboardEvent<HTMLButtonElement>) => void;
 };
 
-export function SessionTab({ id, title, target, state, tone, selected, buttons, closing, canCopy, pinned, togglePin, closeOthers, split, addPane, left, right, move, rename, select, copy, close, navigate }: TabProps) {
+export function SessionTab({ id, title, alias, color, target, state, tone, selected, buttons, closing, canCopy, pinned, togglePin, closeOthers, split, addPane, left, right, move, rename, select, copy, close, navigate }: TabProps) {
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [editing, setEditing] = useState(false);
   const popup = useRef<HTMLDivElement>(null);
@@ -97,6 +98,7 @@ export function SessionTab({ id, title, target, state, tone, selected, buttons, 
         clearMarker();
         if (to) move(to);
       }} onClick={(event) => { if (!event.detail || !dragging.current) select(); }}>
+      {color !== undefined && <span className="item-icon tab-mark" data-color={color} title={`标签颜色：${shades[color]}`} />}
       <span className="tab-title">{title}</span><Icon name={tone === 'wait' ? 'clock' : tone === 'bad' ? 'info' : tone === 'neutral' ? 'unlink' : 'terminal'} size={16} />
     </button>
     {menu && createPortal(<div className="menu-popover tab-menu" role="menu" aria-label={`${title} 的标签操作`} ref={popup}
@@ -131,11 +133,16 @@ export function SessionTab({ id, title, target, state, tone, selected, buttons, 
     {editing && createPortal(<WorkspaceDialog title="重命名标签" close={() => setEditing(false)}>
       <form className="tab-rename" onSubmit={(event) => {
         event.preventDefault();
-        rename(String(new FormData(event.currentTarget).get('alias')).trim());
+        const data = new FormData(event.currentTarget);
+        const value = String(data.get('alias')).trim();
+        rename(!alias && value === title ? '' : value, data.get('color') ? Number(data.get('color')) : undefined);
         setEditing(false);
       }}>
         <label>标签名称<input name="alias" maxLength={64} autoComplete="off" defaultValue={title} onFocus={(event) => event.target.select()} placeholder="留空恢复默认名称" /></label>
-        <small>{target} · 仅本标签生效，留空恢复默认名称。</small>
+        <label>标签颜色<select name="color" defaultValue={color ?? ''}>
+          <option value="">无标记</option>{shades.map((shade, index) => <option key={shade} value={index}>{shade}</option>)}
+        </select></label>
+        <small>{target} · 仅本标签生效，名称留空恢复默认。颜色不代表连接状态。</small>
         <footer><button type="button" className="button" onClick={() => setEditing(false)}>取消</button><button type="submit" className="button primary">保存</button></footer>
       </form>
     </WorkspaceDialog>, document.body)}

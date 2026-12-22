@@ -3,6 +3,7 @@ import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type
 import { createPortal } from 'react-dom';
 import { DismissibleDrawer } from './drawer';
 import { HostTransfer } from './host-transfer-panel';
+import { staticHost } from './host-transfer';
 import { hostKeepalive, keepaliveOptions, readKeepalive, saveHostKeepalive, type Keepalive, timeoutOptions, readSetupTimeout, saveSetupTimeout, type SetupTimeout } from './keepalive';
 import { clearDirectory, defaultDirectory, saveDirectory } from './sftp-directory';
 import { Icon } from './icons';
@@ -27,7 +28,18 @@ export function addressFrom(fields: FormData): Address {
   return { host, port, username };
 }
 
-export function addressLabel({ host, port }: Address) {
+export function quickAddress(input: string) {
+  const value = input.trim().replace(/^ssh:\/\//i, '');
+  const match = /^(?:([a-z\d_][a-z\d_.-]{0,254})@)?([^@\s]+)$/i.exec(value);
+  if (!match) return;
+  const [, username, target] = match;
+  const withPort = /^(\[[^\]]+\]|[^:]+):(\d{1,5})$/.exec(target!);
+  const port = withPort ? Number(withPort[2]) : 22;
+  const host = staticHost(withPort?.[1] ?? target!);
+  if (host && port >= 1 && port <= 65535) return { host, port, username };
+}
+
+export function addressLabel({ host, port }: Pick<Address, 'host' | 'port'>) {
   return `${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${port}`;
 }
 
@@ -51,11 +63,13 @@ function groupPaths(name: string) {
   return parts.map((_, i) => parts.slice(0, i + 1).join('/'));
 }
 
-type EditorState = { type: 'transfer'; profile?: never; move?: { id: string; destination: string } } | { type: 'edit'; profile?: HostProfile; copy?: HostProfile } | { type: 'delete'; profile: HostProfile } | { type: 'badge'; profile: HostProfile };
+type EditorState = { type: 'transfer'; profile?: never; move?: { id: string; destination: string } } | { type: 'edit'; profile?: HostProfile; copy?: HostProfile; address?: Address } | { type: 'delete'; profile: HostProfile } | { type: 'badge'; profile: HostProfile };
 type HostMenu = { id: string; x: number; y: number; trigger: HTMLElement };
 
-export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, navigate, snippets, logs, forwarding, openHost, openFiles, openManual, openHostIds, selectedHostId, atCapacity, connecting, onEditorChange }: {
-  ref?: React.Ref<{ newHost: () => void } | null>;
+export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, navigate, snippets, logs, forwarding, openHost, openFiles, openManual, openHostIds, selectedHostId, slots, connectBatch, connecting, onEditorChange }: {
+  ref?: React.Ref<{ newHost: (address?: Address) => void } | null>;
+  slots: number;
+  connectBatch: (profiles: HostProfile[]) => void;
   preferences: ReturnType<typeof useHostPreferences>;
   hosts: HostProfile[];
   setHosts: React.Dispatch<React.SetStateAction<HostProfile[]>>;
@@ -71,9 +85,9 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
   openManual: (initial?: Partial<Address>) => void;
   openHostIds: Set<string>;
   selectedHostId?: string;
-  atCapacity: boolean;
   connecting: boolean;
 }) {
+  const atCapacity = slots <= 0;
   const [loading, setLoading] = useState(desktop);
   const [loadError, setLoadError] = useState('');
   const [notice, setNotice] = useState('');
@@ -183,13 +197,14 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
   const latest = matching.filter((host) => recent.has(host.id)).sort((a, b) => recent.get(a.id)! - recent.get(b.id)!);
   const visibleHosts = scope === 'recent' ? latest : scope === 'favorite' ? pinned : [...pinned, ...matching.filter((host) => !favorites.has(host.id))];
   const exactHosts = visibleHosts.filter((host) => [host.name, host.host, addressLabel(host), `${host.username}@${addressLabel(host)}`, `${host.username}@${host.host}`].some((value) => value.toLowerCase() === query));
-  const matchedHost = exactHosts.length === 1 ? exactHosts[0] : visibleHosts.length === 1 ? visibleHosts[0] : undefined;
+  const address = quickAddress(search);
+  const matchedHost = exactHosts.length === 1 ? exactHosts[0] : visibleHosts.length === 1 && !/[:@/]/.test(query) ? visibleHosts[0] : undefined;
   const ambiguous = exactHosts.length > 1 || (!matchedHost && visibleHosts.length > 1 && !query.includes('@'));
   const activeId = selectedHostId ?? editor?.profile?.id ?? selection;
   const canManage = desktop && !loading && !connecting && !editor;
   const canCreate = canManage && !loadError;
   useImperativeHandle(canCreate ? ref : null, () => ({
-    newHost: () => openEditor({ type: 'edit' }, document.activeElement instanceof HTMLElement ? document.activeElement : null),
+    newHost: (address?: Address) => openEditor({ type: 'edit', address }, document.activeElement instanceof HTMLElement ? document.activeElement : null),
   }), [canCreate, onEditorChange]);
   const canConnect = canManage && !atCapacity;
   const menuHost = hostMenu && visibleHosts.find(({ id }) => id === hostMenu.id);
@@ -206,12 +221,7 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
     event.preventDefault();
     if (!canConnect || !query || ambiguous) return;
     if (matchedHost) { connectHost(matchedHost); return; }
-    const value = search.trim().replace(/^ssh:\/\//i, '');
-    const matchAddress = /^(?:([^@\s]+)@)?(\[[^\]\s]+\]|[^\s@]+)$/.exec(value);
-    if (!matchAddress) { openManual(); return; }
-    const [, username, target] = matchAddress;
-    const withPort = /^(\[[^\]]+\]|[^:]+):(\d+)$/.exec(target!);
-    openManual({ host: (withPort?.[1] ?? target!).replace(/^\[|\]$/g, ''), username, port: withPort ? Number(withPort[2]) : 22 });
+    if (address) openManual(address);
   }
 
   async function load() {
@@ -259,8 +269,8 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
     </nav>
     {view === 'hosts' ? <section className="host-library vault-workspace" aria-labelledby="host-library-title" data-drawer={!!editor || connecting || !!chosen} data-details={!!chosen}>
       <form className="library-search" onSubmit={quickConnect}>
-        <input type="search" aria-label="查找主机或输入 SSH 地址" placeholder="查找主机，或输入 user@hostname…" value={search} onChange={(event) => setSearch(event.target.value)} />
-        <button type="submit" disabled={!canConnect || !query || ambiguous}>连接</button>
+        <input type="search" aria-label="查找主机或输入 SSH 地址" autoComplete="off" spellCheck={false} placeholder="查找主机，或输入 user@hostname…" value={search} onChange={(event) => setSearch(event.target.value)} />
+        <button type="submit" disabled={!canConnect || !query || ambiguous || (!matchedHost && !address)}>连接</button>
       </form>
       <div className="workspace-toolbar">
         <button className="tool-button tool-primary" type="button" disabled={!canCreate} onClick={(event) => openEditor({ type: 'edit' }, event.currentTarget)}><Icon name="plus" />新建主机</button>
@@ -307,6 +317,7 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
         {loading && <p className="hint" role="status">正在加载主机…</p>}
         {loadError && <p className="field-error" role="alert">{loadError}</p>}
         {notice && <p className="library-notice" role="status">{notice}</p>}
+        {!address && !visibleHosts.length && /[:@/]/.test(query) && <p className="field-error" role="status">请输入 user@host 或 ssh://user@[IPv6]:端口，端口为 1–65535。不要包含密码、命令或路径。</p>}
         {!loading && !loadError && !visibleHosts.length && <div className="workspace-empty">
           <span className="item-icon"><Icon name={query ? 'search' : 'server'} size={22} /></span>
           <h2>{query || currentTag || currentGroup ? '没有匹配的主机' : scope === 'favorite' ? '还没有收藏主机' : scope === 'recent' ? '暂无最近连接' : '还没有主机'}</h2>
@@ -448,6 +459,7 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
     {notice && view === 'keychain' && <p className="vault-feedback" role="status">{notice}</p>}
     {editor && <datalist id="host-group-paths">{groupColors.map(name => <option key={name} value={name} />)}</datalist>}
     {editor?.type === 'transfer' ? <HostTransfer hosts={hosts} openHostIds={openHostIds} move={editor.move}
+      preferences={preferences} currentGroup={currentGroup} paths={paths} slots={slots} connect={connectBatch}
       update={(profiles) => setHosts((current) => {
         const merged = new Map(current.map((profile) => [profile.id, profile]));
         for (const profile of profiles) merged.set(profile.id, profile);
@@ -512,8 +524,9 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
   const profile = editor.profile;
   const creating = editor.type === 'edit' && !profile;
   const copy = editor.type === 'edit' ? editor.copy : undefined;
-  const initial = profile ?? copy;
-  const [addressName, setAddressName] = useState(copy?.host ?? '');
+  const prefill = editor.type === 'edit' ? editor.address : undefined;
+  const initial: Partial<HostProfile> | undefined = profile ?? copy ?? prefill;
+  const [addressName, setAddressName] = useState(copy?.host ?? prefill?.host ?? '');
   const originalName = copy ? `${copy.name.slice(0, 115)} 副本` : profile?.name;
   const [customName, setCustomName] = useState(originalName);
   const [method, setMethod] = useState<AuthMethod>(initial?.authMethod ?? 'password');

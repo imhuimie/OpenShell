@@ -3,8 +3,8 @@ import { Icon } from './icons';
 import { VaultDrawer } from './vault-tools';
 
 const storageKey = 'openshell.hosts.preferences';
-const symbols = { server: '服务器', database: '数据库', cloud: '云主机', terminal: '终端', folder: '文件', computer: '桌面' } as const;
-const shades = ['莓红', '橙色', '湖蓝', '靛蓝', '松绿'];
+export const symbols = { server: '服务器', database: '数据库', cloud: '云主机', terminal: '终端', folder: '文件', computer: '桌面' } as const;
+export const shades = ['莓红', '橙色', '湖蓝', '靛蓝', '松绿'];
 type Badge = { icon: keyof typeof symbols; color: number | null };
 const automatic: Badge = { icon: 'server', color: null };
 type Preferences = { favorites: string[]; recent: string[]; badges: Record<string, Badge>; rememberRecent: boolean };

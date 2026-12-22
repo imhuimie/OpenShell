@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
-import { addressLabel, type HostProfile, type LibraryView } from './hosts';
+import { addressLabel, quickAddress, type HostProfile, type LibraryView } from './hosts';
+import type { Address } from './session';
 import { flushSync } from 'react-dom';
 import { Icon } from './icons';
 import './workspace-dialog.css';
@@ -24,14 +25,14 @@ type Command = { icon: ComponentProps<typeof Icon>['name']; label: string; detai
 export function CommandPalette({ hosts, tabs, navigate, select, connect, appearance, settings, templates, close, newHost, snippets, preview, layouts, local }: {
   local?: () => void;
   templates: (name?: string) => void;
-  layouts: { name: string; slots: unknown[] }[];
+  layouts: { name: string; slots: unknown[]; switchTo?: () => void }[];
   snippets: { id: string; name: string; group: string }[];
   preview: (id: string) => void;
   newHost?: () => void;
   settings: () => void;
   hosts: HostProfile[]; tabs: { id: string; title: string; state: string }[];
   navigate: (view: LibraryView | 'sftp') => void; select: (id: string) => void;
-  connect?: (host?: HostProfile) => void; appearance: () => void; close: () => void;
+  connect?: (host?: HostProfile, initial?: Partial<Address>) => void; appearance: () => void; close: () => void;
 }) {
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
@@ -53,10 +54,16 @@ export function CommandPalette({ hosts, tabs, navigate, select, connect, appeara
     keywords: [host.group, ...(host.tags ?? [])].join(' '), run: () => connect(host) });
   if (local) commands.push({ icon: 'terminal', label: '新建本地终端', detail: '本机', keywords: 'Shell', run: local });
   if (newHost) commands.push({ icon: 'plus', label: '新建主机', detail: '主机库', run: newHost });
-  for (const layout of layouts) commands.push({ icon: 'grid', label: layout.name, detail: `${layout.slots.length} 屏模板`, run: () => templates(layout.name) });
+  for (const layout of layouts) {
+    commands.push({ icon: 'grid', label: layout.name, detail: `${layout.slots.length} 屏模板`, run: () => templates(layout.name) });
+    if (layout.switchTo) commands.push({ icon: 'grid', label: `切换工作区 ${layout.name}`, detail: `应用 ${layout.slots.length} 屏和别名`, run: layout.switchTo });
+  }
   for (const snippet of snippets) commands.push({ icon: 'snippet', label: snippet.name, detail: `预览片段${snippet.group ? ` · ${snippet.group}` : ''}`, run: () => preview(snippet.id) });
   const term = query.trim().toLowerCase();
   const matches = commands.filter(({ label, detail, keywords }) => `${label} ${detail} ${keywords ?? ''}`.toLowerCase().includes(term));
+  const address = /[.@:]|^localhost$/i.test(term) && quickAddress(query);
+  if (connect && address) matches.push({ icon: 'terminal', label: '快速连接',
+    detail: `${address.username ? `${address.username}@` : ''}${addressLabel(address)}`, run: () => connect(undefined, address) });
   const current = Math.min(index, matches.length - 1);
   const selected = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => { selected.current?.scrollIntoView({ block: 'nearest' }); }, [current, term]);
@@ -68,7 +75,7 @@ export function CommandPalette({ hosts, tabs, navigate, select, connect, appeara
     <div className="palette-query"><Icon name="search" size={19} />
       <input role="combobox" aria-label="搜索命令、标签和主机" aria-expanded="true" aria-controls="palette-options"
         aria-activedescendant={current < 0 ? undefined : `command-${current}`} autoComplete="off" spellCheck={false}
-        placeholder="搜索主机、标签、片段、模板或操作…" value={query} onChange={(event) => { setQuery(event.target.value); setIndex(0); }}
+        placeholder="搜索主机、标签、片段、模板或操作，或输入 user@host…" value={query} onChange={(event) => { setQuery(event.target.value); setIndex(0); }}
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing || !matches.length) return;
           if (event.key === 'Enter') {

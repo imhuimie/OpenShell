@@ -4,11 +4,18 @@ import { DismissibleDrawer } from './drawer';
 import { exportProfiles, previewConfig } from './host-transfer';
 import type { HostProfile } from './hosts';
 import { Icon } from './icons';
+import { BatchFields, batchPlan, initialBatch } from './host-batch';
+import { shades, symbols, type useHostPreferences } from './host-preferences';
 import './host-transfer.css';
 
 const maxSize = 1024 * 1024;
 
-export function HostTransfer({ hosts, openHostIds, update, dismiss, move }: {
+export function HostTransfer({ hosts, openHostIds, update, dismiss, move, preferences, slots, connect, currentGroup, paths }: {
+  paths: Map<string, string[]>;
+  preferences: ReturnType<typeof useHostPreferences>;
+  slots: number;
+  connect: (profiles: HostProfile[]) => void;
+  currentGroup: string | null;
   move?: { id: string; destination: string };
   hosts: HostProfile[];
   openHostIds: Set<string>;
@@ -19,9 +26,14 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss, move }: {
   const [source, setSource] = useState('');
   const [selected, setSelected] = useState(() => new Set(move ? [move.id] : []));
   const [filter, setFilter] = useState('');
-  const [group, setGroup] = useState(move?.destination ?? '');
-  const [ungroup, setUngroup] = useState(false);
-  const [tags, setTags] = useState('');
+  const [edit, setEdit] = useState(() => initialBatch(move?.destination ?? ''));
+  const [destination, setDestination] = useState('');
+  const [excluded, setExcluded] = useState(new Set<string>());
+  const [icon, setIcon] = useState<keyof typeof symbols | ''>('');
+  const [color, setColor] = useState('');
+  const [inGroup, setInGroup] = useState(!!currentGroup);
+  const connecting = mode === '批量连接';
+  const editing = mode === '批量编辑';
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
@@ -32,11 +44,16 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss, move }: {
     return result.entries.length > 500 ? { entries: [], issues: ['单批最多 500 台，请拆分后导入。'] } : result;
   }, [source, hosts]);
   const query = filter.trim().toLowerCase();
-  const visible = query ? hosts.filter(profile => [profile.name, profile.host, profile.username, profile.group, ...profile.tags ?? []]
-    .some(value => value?.toLowerCase().includes(query))) : hosts;
-  const editable = visible.filter(({ id }) => !openHostIds.has(id));
+  const imports = preview.entries.filter(entry => !excluded.has(entry.name));
+  const visible = hosts.filter(profile => (!connecting || !inGroup || !currentGroup || paths.get(profile.id)?.includes(currentGroup)) &&
+    (!query || [profile.name, profile.host, profile.username, profile.group, ...profile.tags ?? []].some(value => value?.toLowerCase().includes(query))));
+  const available = (profile: HostProfile) => !openHostIds.has(profile.id) && (!connecting || (profile.hasStoredCredential && !profile.needsPassphrase));
+  const editable = visible.filter(available);
   const checked = editable.filter(({ id }) => selected.has(id)).length;
-  const chosen = hosts.filter(({ id }) => !openHostIds.has(id) && selected.has(id));
+  const chosen = hosts.filter(profile => available(profile) && selected.has(profile.id));
+  const plan = batchPlan(chosen, edit, hosts);
+  const badgeChange = !edit.copy && !!(icon || color);
+  const problem = editing ? plan.error : connecting && chosen.length > slots ? `剩余 ${slots} 个标签位，请减少选择。` : '';
   function select(ids: string[], enabled: boolean) {
     const next = new Set(selected);
     for (const id of ids) {
@@ -45,10 +62,10 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss, move }: {
     }
     setSelected(next);
   }
-  const additions = tags.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean);
   const json = exporting ? exportProfiles(hosts) : '';
 
   function changeSource(text: string) {
+    setExcluded(new Set());
     setStatus('');
     if (new TextEncoder().encode(text).length > maxSize || /\0|-----BEGIN [^-\n]*PRIVATE KEY-----/.test(text)) {
       setSource('');
@@ -70,13 +87,26 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss, move }: {
     finally { setBusy(false); }
   }
 
+  function applyBadges(profiles: HostProfile[]) {
+    if (!editing || !badgeChange) return;
+    for (const { id } of profiles) {
+      const badge = preferences.badges[id];
+      preferences.setBadge(id, {
+        icon: icon || badge?.icon || 'server',
+        color: color === '' ? badge?.color ?? null : color === 'auto' ? null : Number(color),
+      });
+    }
+  }
+
   async function save() {
-    const requests = importing ? preview.entries.map((entry) => ({
-      ...entry, id: null, group: entry.group ?? null, tags: entry.tags ?? [], authMethod: 'password', credential: { type: 'clear' },
-    })) : chosen.map(({ id, name, host, port, username, authMethod, group: previous, tags: labels }) => ({
-      id, name, host, port, username, authMethod, group: ungroup ? null : group.trim() || previous || null,
-      tags: [...(labels ?? []), ...additions], credential: { type: 'keep' },
-    }));
+    if (connecting) {
+      dismiss();
+      connect(chosen);
+      return;
+    }
+    const requests = importing ? imports.map(entry => ({
+      ...entry, id: null, group: destination.trim() || entry.group || null, tags: entry.tags ?? [], authMethod: 'password', credential: { type: 'clear' },
+    })) : plan.changed ? plan.requests : [];
     const saved: HostProfile[] = [];
     setError('');
     setBusy(true);
@@ -86,12 +116,14 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss, move }: {
         const { profile } = await invoke<{ profile: HostProfile }>('hosts_save', { request });
         saved.push(profile);
       }
-      update(saved);
-      dismiss(`已${importing ? '导入' : '更新'} ${saved.length} 台主机。`);
+      if (saved.length) update(saved);
+      applyBadges(chosen);
+      dismiss(`已${importing ? '导入' : edit.copy ? '复制' : '更新'} ${importing ? saved.length : chosen.length} 台主机。`);
     } catch (reason) {
       update(saved);
       if (!importing) {
-        select(saved.map(profile => profile.id), false);
+        applyBadges(saved);
+        select(chosen.slice(0, saved.length).map(profile => profile.id), false);
         setFilter('');
       }
       setStatus('');
@@ -107,12 +139,16 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss, move }: {
     <div className="drawer-body">
       <fieldset className="form-fields" disabled={busy}>
         <div className="transfer-options" role="group" aria-label="配置操作">
-          {['导入', '导出', '批量编辑'].map((option) => <button key={option} autoFocus={option === '导入'} className="tool-button" type="button" aria-pressed={mode === option}
-            disabled={!hosts.length && option !== '导入'} onClick={() => { setMode(option); setError(''); setStatus(''); }}>{option}</button>)}
+          {['导入', '导出', '批量编辑', '批量连接'].map((option) => <button key={option} autoFocus={option === '导入'} className="tool-button" type="button" aria-pressed={mode === option}
+            disabled={!hosts.length && option !== '导入'} onClick={() => {
+              if (option === mode) return;
+              if (connecting || option === '批量连接') { setSelected(new Set()); setFilter(''); }
+              setMode(option); setError(''); setStatus('');
+            }}>{option}</button>)}
         </div>
         {importing ? <>
           <div className="drawer-section">
-            <label>粘贴 OpenSSH 配置或 OpenShell JSON<textarea rows={6} spellCheck={false} autoComplete="off" placeholder={'Host demo\n  HostName demo.example.org\n  User admin\n  Port 22'} value={source} onChange={(event) => changeSource(event.target.value)} /></label>
+            <label>粘贴 OpenSSH 配置、CSV 或 OpenShell JSON<textarea rows={6} spellCheck={false} autoComplete="off" placeholder={'Host demo\n  HostName demo.example.org\n  User admin\n  Port 22'} value={source} onChange={(event) => changeSource(event.target.value)} /></label>
             <label>或选择配置文件<input type="file" onChange={(event) => {
               const file = event.target.files?.[0];
               event.target.value = '';
@@ -122,12 +158,23 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss, move }: {
           </div>
           <div className="drawer-section">
             <h3>导入预览 · {preview.entries.length} 台</h3>
-            <p className="hint">同名或相同地址、端口和用户名的档案会跳过。请核对地址，尤其是依赖代理或全局设置的主机。</p>
+            <p className="hint">CSV 首行为列名：host、username 必填；name、port、group、tags 可选。标签用分号分隔。重复或冲突的档案不会覆盖已有主机。</p>
+            <label>目标分组<input list="host-group-paths" maxLength={80} placeholder="留空保留来源分组" value={destination} onChange={e => setDestination(e.target.value)} /></label>
+            {!!preview.entries.length && <label><input type="checkbox" checked={imports.length === preview.entries.length}
+              ref={node => { if (node) node.indeterminate = !!imports.length && imports.length < preview.entries.length; }}
+              onChange={event => setExcluded(new Set(event.target.checked ? [] : preview.entries.map(entry => entry.name)))} />全选可导入主机</label>}
             {preview.issues.length > 0 && <details open><summary>跳过或忽略 · {preview.issues.length} 项</summary>
               {preview.issues.slice(0, 100).map((issue, index) => <p className="hint" key={index}>{issue}</p>)}
               {preview.issues.length > 100 && <p className="hint">仅显示前 100 项。</p>}
             </details>}
-            {preview.entries.map((entry) => <div key={entry.name}><strong>{entry.name}</strong><p className="hint">{entry.username}@{entry.host} · 端口 {entry.port}{entry.group && ` · ${entry.group}`}{!!entry.tags?.length && ` · ${entry.tags.join('、')}`}</p></div>)}
+            {preview.entries.map(entry => <label key={entry.name}>
+              <input type="checkbox" checked={!excluded.has(entry.name)} onChange={event => {
+                const next = new Set(excluded);
+                if (event.target.checked) next.delete(entry.name); else next.add(entry.name);
+                setExcluded(next);
+              }} />{entry.name}
+              <span className="hint">{entry.username}@{entry.host} · 端口 {entry.port} · {destination.trim() || entry.group || '未分组'}{!!entry.tags?.length && ` · ${entry.tags.join('、')}`}</span>
+            </label>)}
           </div>
         </> : exporting ? <div className="drawer-section">
           <h3>导出全部主机 · {hosts.length} 台</h3>
@@ -135,32 +182,41 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss, move }: {
           <textarea aria-label="导出配置 JSON" readOnly rows={12} value={json} onFocus={(event) => event.target.select()} />
           <a className="tool-button" download="openshell-hosts.json" href={`data:application/json;charset=utf-8,${encodeURIComponent(json)}`}>下载 JSON</a>
         </div> : <>
+          {connecting ? <div className="drawer-section">
+            <p className="hint">将分别直连所选主机，不启用日志。仅可选未打开且已保存凭据、无需额外口令的主机。剩余 {slots} 个标签位。</p>
+            {currentGroup && <label><input type="checkbox" checked={inGroup} onChange={e => { setSelected(new Set()); setInGroup(e.target.checked); }} />仅显示「{currentGroup}」及子组</label>}
+            {!!chosen.length && <p>直连预览：{chosen.map(p => p.name).join('、')}</p>}
+          </div> : <>
+            <BatchFields chosen={chosen} edit={edit} setEdit={setEdit} move={!!move} plan={plan} />
+            {!edit.copy && <div className="drawer-section">
+              <h3>本机显示</h3>
+              <label>图标<select value={icon} onChange={e => setIcon(e.target.value as typeof icon)}>
+                <option value="">保留原图标</option>{Object.entries(symbols).map(([id, title]) => <option key={id} value={id}>{title}</option>)}
+              </select></label>
+              <label>颜色<select value={color} onChange={e => setColor(e.target.value)}>
+                <option value="">保留原颜色</option><option value="auto">跟随分组</option>{shades.map((title, i) => <option key={i} value={i}>{title}</option>)}
+              </select></label>
+            </div>}
+          </>}
           <div className="drawer-section">
-            <label>移至分组<input autoFocus={!!move} list="host-group-paths" maxLength={80} disabled={ungroup} placeholder="留空保留原分组" value={group} onChange={(event) => setGroup(event.target.value)} /></label>
-            <p className="hint">{ungroup ? '保存后，所选主机将不再属于任何分组。' : '用 / 分隔层级，例如：生产环境/华东。'}</p>
-            <label><input type="checkbox" checked={ungroup} onChange={event => setUngroup(event.target.checked)} />移出分组</label>
-            <label>追加标签<input maxLength={512} placeholder="用逗号分隔，保留原标签" value={tags} onChange={(event) => setTags(event.target.value)} /></label>
-            <p className="hint">每台最多 12 个标签，每个最多 32 个字符。保留原凭据；已打开的主机不可选。</p>
-          </div>
-          <div className="drawer-section">
-            <input type="search" aria-label="筛选批量编辑主机" placeholder="搜索名称、地址、用户名、分组或标签" value={filter} onChange={event => setFilter(event.target.value)} />
+            <input type="search" aria-label={`筛选${mode}主机`} placeholder="搜索名称、地址、用户名、分组或标签" value={filter} onChange={event => setFilter(event.target.value)} />
             <label><input type="checkbox" disabled={!editable.length} checked={!!editable.length && checked === editable.length}
               ref={node => { if (node) node.indeterminate = checked > 0 && checked < editable.length; }}
-              onChange={event => select(editable.map(({ id }) => id), event.target.checked)} />全选可编辑主机（当前 {editable.length} 台）</label>
+              onChange={event => select(editable.map(({ id }) => id), event.target.checked)} />全选可{connecting ? '连接' : '编辑'}主机（当前 {editable.length} 台）</label>
             {!visible.length && <p className="hint">未找到匹配的主机。</p>}
-            {visible.map(({ id, name, host, username, group, port, tags }) => <label key={id}>
-              <input type="checkbox" disabled={openHostIds.has(id)} checked={selected.has(id)} onChange={event => select([id], event.target.checked)} />{name}
-              <span className="hint">{username}@{host} · {port} · {group || '未分组'} {tags?.join('、')}</span>
+            {visible.map(profile => <label key={profile.id}>
+              <input type="checkbox" disabled={!available(profile)} checked={selected.has(profile.id)} onChange={event => select([profile.id], event.target.checked)} />{profile.name}
+              <span className="hint">{profile.username}@{profile.host} · {profile.port} · {profile.group || '未分组'} {profile.tags?.join('、')}</span>
             </label>)}
           </div>
         </>}
       </fieldset>
     </div>
-    {mode === '批量编辑' && chosen.length > 0 && <div className="batch-summary">
+    {(editing || connecting) && chosen.length > 0 && <div className="batch-summary">
       <span role="status">已选 {chosen.length} 台{chosen.length > checked && `，其中 ${chosen.length - checked} 台不在当前筛选中`}</span>
       <button className="tool-button" type="button" disabled={busy} onClick={() => setSelected(new Set())}>清空选择</button>
     </div>}
-    {error && <p className="field-error" role="alert">{error}</p>}
+    {(problem || error) && <p className="field-error" role="alert">{problem || error}</p>}
     {status && <p className="hint" role="status">{status}</p>}
     <div className="drawer-footer">
       <button type="button" className="button secondary" disabled={busy} onClick={() => dismiss()}>取消</button>
@@ -170,8 +226,8 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss, move }: {
         catch { setError('无法访问剪贴板，请手动复制。'); }
         finally { setBusy(false); }
       }}>复制 JSON</button> : <button className="button primary" type="button" onClick={() => void save()}
-        disabled={busy || (importing ? !preview.entries.length : !chosen.length || (!ungroup && !group.trim() && !additions.length))}>
-        {importing ? `确认导入 ${preview.entries.length} 台` : `保存更改 ${chosen.length} 台`}
+        disabled={busy || !!problem || (importing ? !imports.length : !chosen.length || (editing && !plan.changed && !badgeChange))}>
+        {importing ? `确认导入 ${imports.length} 台` : `${connecting ? '确认直连' : edit.copy ? '确认复制' : '保存更改'} ${chosen.length} 台`}
       </button>}
     </div>
   </DismissibleDrawer>;

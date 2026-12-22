@@ -24,7 +24,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 test('OpenSSH 预览、取消、部分失败后重试不重复保存或连接', async ({ page }) => {
-  const config = 'Host old\n User test\nHost first\n HostName first.test\n User ops\n Port=2222\n ProxyCommand never-execute\nHost second\n User ops\nHost *\n User ignored';
+  const config = 'Host old\n User test\nHost first\n HostName first.test\n User ops\n Port=2222\nHost blocked\n User ops\n ProxyCommand never-execute\nHost second\n User ops\nHost *\n User ignored';
   const source = page.getByLabel(/粘贴 OpenSSH/);
   await source.fill('-----BEGIN OPENSSH PRIVATE KEY-----');
   await expect(page.getByRole('alert')).toContainText('不含私钥');
@@ -44,6 +44,39 @@ test('OpenSSH 预览、取消、部分失败后重试不重复保存或连接', 
   expect(await page.evaluate(() => (window as any).saved)).toEqual([
     { name: 'first', host: 'first.test', port: 2222, username: 'ops', group: null, tags: [], id: null, authMethod: 'password', credential: { type: 'clear' } },
     expect.objectContaining({ name: 'second', port: 22 }),
+  ]);
+});
+
+test('CSV 预览按选择导入、覆盖目标分组，编辑身份不继承凭据', async ({ page }) => {
+  await page.getByLabel(/粘贴 OpenSSH/).fill('name,host,username,tags\nnew,new.test,ops,blue;red\nskip,skip.test,ops,\nold,old.test,ops,');
+  await expect(page.getByText(/重复主机/)).toBeVisible();
+  await page.getByLabel('目标分组').fill('开发/华东');
+  await page.getByRole('checkbox', { name: /skip\.test/ }).uncheck();
+  await page.getByText('确认导入 1 台').click();
+  await page.getByRole('button', { name: '导入与管理' }).click();
+  await page.getByText('批量编辑').click();
+  const drawer = page.locator('.host-transfer');
+  await drawer.getByLabel(/全选可编辑主机/).check();
+  await drawer.getByLabel('端口', { exact: true }).fill('2222');
+  await expect(drawer.getByRole('alert')).toContainText('已有保存的凭据');
+  await expect(drawer.getByText('保存更改 2 台')).toBeDisabled();
+  await drawer.getByLabel(/old.test/).uncheck();
+  await drawer.getByLabel('用户名', { exact: true }).fill('dev');
+  await drawer.getByLabel('删除标签').fill('red');
+  await drawer.getByText('保存更改 1 台').click();
+  expect(await page.evaluate(() => (window as any).saved)).toEqual([
+    expect.objectContaining({ id: null, host: 'new.test', group: '开发/华东', tags: ['blue','red'], credential: { type: 'clear' } }),
+    expect.objectContaining({ id: 'new', host: 'new.test', username: 'dev', port: 2222, tags: ['blue'], credential: { type: 'keep' } }),
+  ]);
+});
+
+test('批量复制保留原档案且副本不带凭据', async ({ page }) => {
+  await page.getByText('批量编辑').click();
+  await page.getByLabel(/全选可编辑主机/).check();
+  await page.getByLabel('批量复制').check();
+  await page.getByText('确认复制 1 台').click();
+  expect(await page.evaluate(() => (window as any).saved)).toEqual([
+    expect.objectContaining({ id: null, name: 'old 副本', credential: { type: 'clear' } }),
   ]);
 });
 

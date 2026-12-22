@@ -1255,6 +1255,138 @@ test('详情复制主机不继承凭据，连接时再询问', async ({ page }) 
   expect(errors).toEqual([]);
 });
 
+async function workspaceCommand(page: Page, query = '工作区模板') {
+  await page.keyboard.press('Control+Shift+P');
+  const field = page.getByRole('combobox', { name: '搜索命令、标签和主机' });
+  await field.fill(query);
+  await field.press('Enter');
+}
+
+test('工作区缺少连接或同名会话有歧义时不提供快速切换，保存失败不丢原模板', async ({ page }) => {
+  await page.addInitScript(id => {
+    localStorage.setItem('openshell.splitTemplates', JSON.stringify([{ name: '轮班', axis: 'row', ratio: 50, slots: [{ hostId: id }] }]));
+    const write = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key === 'openshell.splitTemplates') throw new Error('quota');
+      write.call(this, key, value);
+    };
+  }, host.id);
+  const errors = await start(page, 'switch');
+  async function noSwitch() {
+    await page.keyboard.press('Control+Shift+P');
+    await page.getByRole('combobox', { name: '搜索命令、标签和主机' }).fill('切换工作区 轮班');
+    await expect(page.getByText(/没有匹配项/)).toBeVisible();
+    await page.keyboard.press('Escape');
+  }
+  await noSwitch();
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(0);
+  await (await selectHost(page)).getByText('连接终端').click();
+  const tabs = page.getByRole('tab', { name: /，已连接$/ });
+  await tabs.first().press('Shift+F10');
+  await page.getByRole('menuitem', { name: '复制会话' }).click();
+  await expect(tabs).toHaveCount(2);
+  await noSwitch();
+  await workspaceCommand(page, '轮班');
+  await page.getByText('移除模板').click();
+  await page.getByText('确认移除').click();
+  await expect(page.getByRole('dialog').getByRole('alert')).toContainText('无法保存更改');
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('openshell.splitTemplates')!)[0].name)).toBe('轮班');
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(2);
+  expect(errors).toEqual([]);
+});
+
+test('单屏工作区命名、改名、确认更新和移除，不写入地址或凭据', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const tab = page.getByRole('tab', { name: `${host.name}，已连接` });
+  await tab.press('F2');
+  await page.getByRole('combobox', { name: '标签颜色' }).selectOption('0');
+  await page.getByRole('dialog').getByText('保存', { exact: true }).click();
+  await expect(tab.locator('.tab-mark')).toHaveAttribute('data-color', '0');
+  await workspaceCommand(page);
+  const dialog = page.getByRole('dialog', { name: '工作区模板' });
+  const storage = () => page.evaluate(() => JSON.parse(localStorage.getItem('openshell.splitTemplates')!));
+  await dialog.getByLabel('模板名称').fill('白班');
+  await dialog.getByText('保存当前标签').click();
+  expect(await storage()).toEqual([{ name: '白班', slots: [{ hostId: host.id, color: 0 }], axis: 'row', ratio: 50 }]);
+  await dialog.getByLabel('模板名称').fill('白班');
+  await dialog.getByText('保存当前标签').click();
+  await expect(dialog.getByRole('alert')).toContainText('已存在');
+  await dialog.getByText('重命名模板').click();
+  await dialog.getByLabel('新模板名称').fill('值班');
+  await dialog.getByText('确认重命名').click();
+  await page.keyboard.press('Escape');
+  await tab.press('F2');
+  await page.getByRole('combobox', { name: '标签颜色' }).selectOption('3');
+  await page.getByRole('dialog').getByText('保存', { exact: true }).click();
+  await workspaceCommand(page);
+  await dialog.getByText('更新模板').click();
+  expect((await storage())[0].slots[0].color).toBe(0);
+  await dialog.getByText('确认更新').click();
+  expect((await storage())[0]).toMatchObject({ name: '值班', slots: [{ color: 3 }] });
+  await dialog.getByText('移除模板').click();
+  await dialog.getByText('取消', { exact: true }).click();
+  await expect(dialog.locator('h3')).toContainText('值班');
+  await dialog.getByText('移除模板').click();
+  await dialog.getByText('确认移除').click();
+  expect(await storage()).toEqual([]);
+  await page.keyboard.press('Escape');
+  await expect(tab).toBeVisible();
+  expect(await calls(page, 'ssh_close')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
+test('三屏与单屏工作区快速切换恢复比例及标签颜色，不重连不串输入', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await page.getByRole('button', { name: /生产环境.*2 台主机/ }).click();
+  await page.getByText('导入与管理').click();
+  await page.getByText('批量连接').click();
+  await page.getByLabel(/全选可连接主机/).check();
+  await page.getByText('确认直连 2 台').click();
+  const tabs = page.getByRole('tab', { name: /，已连接$/ });
+  await expect(tabs).toHaveCount(2);
+  await tabs.last().press('Shift+F10');
+  await page.getByRole('menuitem', { name: '复制会话' }).click();
+  await expect(tabs).toHaveCount(3);
+  await tabs.nth(1).press('F2');
+  await page.getByLabel('标签名称').fill('主库');
+  await page.getByLabel('标签名称').press('Enter');
+  await tabs.last().press('F2');
+  await page.getByRole('combobox', { name: '标签颜色' }).selectOption('2');
+  await page.getByRole('dialog').getByText('保存', { exact: true }).click();
+  await workspaceCommand(page);
+  await page.getByLabel('模板名称').fill('单独');
+  await page.getByText('保存当前标签').click();
+  await page.keyboard.press('Escape');
+  await tabs.first().press('Shift+F10');
+  await page.getByRole('menuitem', { name: '与当前终端左右分屏' }).click();
+  await tabs.nth(1).press('Shift+F10');
+  await page.getByRole('menuitem', { name: '加入当前分屏' }).click();
+  const cols = page.getByRole('separator', { name: '调整分屏列宽' });
+  const rows = page.getByRole('separator', { name: '调整分屏行高' });
+  await cols.press('ArrowRight');
+  await rows.press('ArrowUp');
+  await workspaceCommand(page);
+  await page.getByLabel('模板名称').fill('巡检');
+  await page.getByText('保存当前分屏').click();
+  await page.keyboard.press('Escape');
+  await workspaceCommand(page, '切换工作区 单独');
+  await expect(cols).toHaveCount(0);
+  await expect(tabs.last()).toHaveAttribute('aria-selected', 'true');
+  await tabs.last().press('F2');
+  await page.getByRole('combobox', { name: '标签颜色' }).selectOption('');
+  await page.getByRole('dialog').getByText('保存', { exact: true }).click();
+  await workspaceCommand(page, '切换工作区 巡检');
+  await expect(page.locator('.session-pane[data-position]')).toHaveCount(3);
+  await expect(cols).toHaveAttribute('aria-valuenow', '55');
+  await expect(rows).toHaveAttribute('aria-valuenow', '45');
+  await expect(tabs.last().locator('.tab-mark')).toHaveAttribute('data-color', '2');
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(3);
+  expect(await calls(page, 'ssh_input')).toHaveLength(0);
+  expect(await calls(page, 'ssh_close')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
 test('工作区模板恢复双分屏比例不新建连接', async ({ page }) => {
   const errors = await start(page, 'switch');
   await (await selectHost(page)).getByText('连接终端').click();
@@ -1608,6 +1740,57 @@ test('已存主机经活动跳板核对目标指纹，复制与重连不降级�
   await page.getByText('用已存凭据重连').click();
   await expect(transition.getByText('确认主机指纹')).toBeVisible();
   expect((await calls(page, 'ssh_connect_saved'))[3].args.request).toMatchObject({ jumpSessionId: parent, recordLog: false });
+  expect(errors).toEqual([]);
+});
+
+test('快速连接拒绝命令和密码，面板预填 IPv6，直连成功仅另存地址', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  const search = page.getByLabel('查找主机或输入 SSH 地址');
+  for (const invalid of ['ssh://ops:pass@bad.test', 'ops@bad.test;whoami', 'ssh://bad.test/path', 'bad.test:65536']) {
+    await search.fill(invalid);
+    await expect(page.locator('.library-search button')).toBeDisabled();
+  }
+  await search.fill('');
+  await page.getByRole('button', { name: '命令面板', exact: true }).click();
+  await page.getByRole('combobox', { name: '搜索命令、标签和主机' }).fill('ssh://Dev@[2001:db8::1]:2222');
+  await page.getByRole('option', { name: /快速连接/ }).click();
+  const drawer = page.getByRole('complementary', { name: '新建 SSH 连接' });
+  await expect(drawer.getByPlaceholder('主机名或 IP')).toHaveValue('2001:db8::1');
+  await expect(drawer.getByPlaceholder('SSH 用户名')).toHaveValue('Dev');
+  await expect(drawer.getByLabel('端口', { exact: true })).toHaveValue('2222');
+  expect(await calls(page, 'ssh_connect')).toHaveLength(0);
+  await drawer.getByPlaceholder('输入 SSH 密码').fill('test-only');
+  await drawer.getByRole('button', { name: '连接', exact: true }).click();
+  await page.getByRole('button', { name: '另存为主机' }).click();
+  const editor = page.locator('.host-editor');
+  await expect(editor.getByPlaceholder('输入 SSH 密码')).toHaveValue('');
+  await editor.getByRole('button', { name: '保存', exact: true }).click();
+  expect((await calls(page, 'hosts_save'))[0].args.request).toMatchObject({ host: '2001:db8::1', username: 'Dev', port: 2222, credential: { type: 'clear' } });
+  expect(errors).toEqual([]);
+});
+
+test('批量连接仅在确认后直连当前分组，显示偏好不写入档案', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await page.getByRole('button', { name: /生产环境.*2 台主机/ }).click();
+  await page.getByRole('button', { name: '导入与管理' }).click();
+  const drawer = page.locator('.host-transfer');
+  await drawer.getByText('批量编辑').click();
+  await drawer.getByLabel(/全选可编辑主机/).check();
+  await drawer.getByRole('combobox', { name: '图标', exact: true }).selectOption('cloud');
+  await drawer.getByRole('combobox', { name: '颜色', exact: true }).selectOption('2');
+  await drawer.getByText('保存更改 3 台').click();
+  await expect(drawer).toHaveCount(0);
+  expect(await calls(page, 'hosts_save')).toHaveLength(0);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('openshell.hosts.preferences')!).badges.database)).toEqual({ icon: 'cloud', color: 2 });
+  await page.getByRole('button', { name: '导入与管理' }).click();
+  await drawer.getByText('批量连接').click();
+  await drawer.getByLabel(/全选可连接主机/).check();
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(0);
+  await drawer.getByText('确认直连 2 台').click();
+  await expect.poll(async () => (await calls(page, 'ssh_connect_saved')).map(call => call.args.request?.hostId).sort()).toEqual(['database', host.id]);
+  await page.getByRole('tab', { name: `${host.name}，已连接` }).click();
+  await page.getByRole('tab', { name: '数据仓库，已连接' }).click();
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(2);
   expect(errors).toEqual([]);
 });
 
