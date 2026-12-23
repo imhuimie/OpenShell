@@ -1,5 +1,5 @@
 use crate::{
-    Auth, Endpoint, Error, HostTrust, HostVerifier, OPEN_TIMEOUT, SocketGuard, authenticate,
+    Auth, Endpoint, Error, HostTrust, HostVerifier, OPEN_TIMEOUT, TransportGuard, authenticate,
 };
 use russh::{ChannelMsg, client};
 use russh_sftp::{
@@ -10,8 +10,8 @@ use russh_sftp::{
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, VecDeque},
-    net::Shutdown,
-    sync::atomic::{AtomicBool, Ordering},
+    net::SocketAddr,
+    sync::Mutex,
     time::Duration,
 };
 use tokio::{
@@ -28,8 +28,11 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct Sftp {
     protocol: RawSftpSession,
     transport: client::Handle<HostVerifier>,
-    socket: SocketGuard,
-    unusable: AtomicBool,
+    guard: Mutex<Option<TransportGuard>>,
+    peer: Option<SocketAddr>,
+    host: String,
+    port: u16,
+    fingerprint: String,
     atomic_replace: bool,
 }
 
@@ -110,17 +113,27 @@ impl DeleteError {
 }
 
 pub async fn open(endpoint: Endpoint, auth: Auth, trust: HostTrust) -> Result<Sftp, Error> {
+    open_via(endpoint, auth, trust, None).await
+}
+
+pub async fn open_via(
+    endpoint: Endpoint,
+    auth: Auth,
+    trust: HostTrust,
+    jump: Option<crate::JumpHost>,
+) -> Result<Sftp, Error> {
     timeout(OPEN_TIMEOUT, async {
-        let (transport, _, guard) = authenticate(
-            endpoint,
-            auth,
-            trust,
-            crate::SessionOptions::default(),
-            &mut |_| {},
-        )
-        .await?;
-        let crate::TransportGuard::Direct { _socket: socket } = guard else {
-            unreachable!("SFTP always connects directly");
+        let host = endpoint.host.clone();
+        let port = endpoint.port;
+        let options = crate::SessionOptions {
+            jump,
+            ..Default::default()
+        };
+        let (transport, fingerprint, guard) =
+            authenticate(endpoint, auth, trust, options, &mut |_| {}).await?;
+        let peer = match &guard {
+            TransportGuard::Direct { _socket: socket } => socket.0.peer_addr().ok(),
+            TransportGuard::Jump { .. } => None,
         };
         let mut channel = transport
             .channel_open_session()
@@ -144,8 +157,11 @@ pub async fn open(endpoint: Endpoint, auth: Auth, trust: HostTrust) -> Result<Sf
         Ok(Sftp {
             protocol,
             transport,
-            socket,
-            unusable: AtomicBool::new(false),
+            guard: Mutex::new(Some(guard)),
+            peer,
+            host,
+            port,
+            fingerprint,
             atomic_replace: version
                 .extensions
                 .get(POSIX_RENAME)
@@ -158,9 +174,13 @@ pub async fn open(endpoint: Endpoint, auth: Auth, trust: HostTrust) -> Result<Sf
 
 impl Sftp {
     pub fn same_server(&self, other: &Self) -> bool {
-        match (self.socket.0.peer_addr(), other.socket.0.peer_addr()) {
-            (Ok(this), Ok(that)) => this == that,
-            _ => false,
+        match (self.peer, other.peer) {
+            (Some(this), Some(that)) => this == that,
+            // A jump resolves names remotely; aliases may still address the same files.
+            _ => {
+                self.fingerprint == other.fingerprint
+                    || (self.port == other.port && self.host.eq_ignore_ascii_case(&other.host))
+            }
         }
     }
 
@@ -169,12 +189,11 @@ impl Sftp {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.unusable.load(Ordering::Relaxed) || self.transport.is_closed()
+        self.guard.lock().unwrap().is_none() || self.transport.is_closed()
     }
 
     fn abandon(&self) {
-        self.unusable.store(true, Ordering::Relaxed);
-        let _ = self.socket.0.shutdown(Shutdown::Both);
+        self.guard.lock().unwrap().take();
     }
 
     pub async fn resolve_path(&self, requested: &str) -> Result<String, String> {

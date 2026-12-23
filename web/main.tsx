@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AuthMethods, CredentialFields, credentialLoader, type AuthMethod } from './credentials';
-import { AddressFields, HostLibrary, addressFrom, addressLabel, errorMessage, type HostProfile, type LibraryView } from './hosts';
+import { AddressFields, HostLibrary, addressFrom, addressLabel, errorMessage, jumpPath, maxJumpHosts, pathLabel, sameServer, useHosts, type HostProfile, type LibraryView } from './hosts';
 import { DismissibleDrawer } from './drawer';
 import { useHostPreferences } from './host-preferences';
 import { AppMenu } from './app-menu';
@@ -75,7 +75,7 @@ function endMessage(status: Status) {
   return '';
 }
 
-type Tab = { id: string; color?: number; local?: Shell; pinned?: boolean; recoveryLabel?: string; sessionId?: string; jump?: JumpSession; title: string; alias?: string; host?: HostProfile; initial?: Partial<Address>; status: Status['type']; draft?: boolean; returnTo?: string | null };
+type Tab = { id: string; color?: number; local?: Shell; pinned?: boolean; recoveryLabel?: string; sessionId?: string; address?: Address; jump?: JumpSession; title: string; alias?: string; host?: HostProfile; initial?: Partial<Address>; status: Status['type']; draft?: boolean; returnTo?: string | null };
 
 function tone(status: Status['type']) {
   if (status === 'ready') return 'good';
@@ -144,8 +144,28 @@ function App() {
     state: tab.local ? (tab.status === 'ready' ? '本机运行中' : tab.status === 'error' ? '本地终端错误' : `本机 · ${labels[tab.status]}`) : tab.recoveryLabel ?? labels[tab.status],
     target: tab.local ? `本机 · ${shells[tab.local]}` : tab.host ? `${tab.host.username}@${addressLabel(tab.host)}` : `${tab.initial?.username}@${tab.title}`,
   }));
-  const jumpSessions = visibleTabs.flatMap((tab, i) => tab.status === 'ready' && tab.sessionId && !tab.jump && !removing.includes(tab.id)
-    ? [{ sessionId: tab.sessionId, label: `${tab.host?.name ?? tab.title} · ${tab.target}`, number: i + 1 }] : []);
+  const readyIds = new Set(visibleTabs.filter(tab => tab.status === 'ready' && !removing.includes(tab.id)).map(tab => tab.sessionId));
+  const jumpSessions = visibleTabs.flatMap((tab, i) => {
+    const { sessionId, address, jump } = tab;
+    const parents = jump?.hops ?? [];
+    if (!sessionId || !address || !readyIds.has(sessionId) || parents.length >= maxJumpHosts
+      || parents.some(h => !readyIds.has(h.sessionId) || sameServer(h, address))) return [];
+    const hop = { sessionId, hostId: tab.host?.id, host: address.host, port: address.port, username: address.username };
+    const label = `${jump ? `${jump.label} → ` : ''}${tab.host?.name ?? tab.title} · ${address.username}@${addressLabel(address)}`;
+    return [{ sessionId, label, number: i + 1, hops: [...parents, hop] }];
+  });
+  function jumpOptions(host?: HostProfile, sessionId?: string) {
+    const path = jumpPath(hosts, host?.jumpHostId, host);
+    const candidates = jumpSessions.filter(({ hops }) => {
+      if (hops.some(h => h.sessionId === sessionId || (host && sameServer(h, host)))) return false;
+      if (!host?.jumpHostId) return true;
+      return path?.length === hops.length && hops.every((hop, index) => {
+        const expected = path[index]!;
+        return hop.hostId === expected.id && sameServer(hop, expected) && hop.username === expected.username;
+      });
+    });
+    return { gateway: pathLabel(path), jumpSessions: candidates };
+  }
   const currentSession = visibleTabs.find((tab) => tab.id === selected && tab.status === 'ready' && !removing.includes(tab.id));
   const workspaceTabs = ['hosts', 'sftp', ...visibleTabs.map((tab) => tab.id)];
   const draftTrigger = useRef<HTMLElement | null>(null);
@@ -171,7 +191,7 @@ function App() {
   }
 
   function connectBatch(profiles: HostProfile[]) {
-    if (!desktop || draft || profiles.length > MAX_TABS - tabs.length || profiles.some(host => !host.hasStoredCredential || host.needsPassphrase)) return;
+    if (!desktop || draft || profiles.length > MAX_TABS - tabs.length || profiles.some(host => host.jumpHostId || !host.hasStoredCredential || host.needsPassphrase)) return;
     for (const host of profiles) openTab(host, undefined, storedConnection(host));
   }
 
@@ -184,7 +204,12 @@ function App() {
     if (draft) { setSelected(draft.id); return; }
     if (tabs.length >= MAX_TABS) return;
     const id = crypto.randomUUID();
-    const prepared: SavedConnection | undefined = typeof intent === 'object' ? intent
+    const requiredJump = host?.jumpHostId;
+    if (requiredJump && !jump) {
+      const candidates = jumpOptions(host).jumpSessions;
+      if (candidates.length === 1) jump = candidates[0];
+    }
+    const prepared = requiredJump && !jump ? undefined : typeof intent === 'object' ? intent
       : intent !== 'options' && host?.hasStoredCredential && !host.needsPassphrase ? storedConnection(host) : undefined;
     if (prepared) {
       preparedConnections.current.set(id, prepared);
@@ -202,9 +227,9 @@ function App() {
   const [keepId, setKeepId] = useState<string | null>(null);
   const [closingOthers, setClosingOthers] = useState(false);
   function otherTabs(keep: string) {
-    const parents = new Set(visibleTabs.filter(tab => tab.pinned || tab.id === keep).map(tab => tab.jump?.sessionId));
+    const parents = new Set(visibleTabs.filter(tab => tab.pinned || tab.id === keep).flatMap(tab => tab.jump?.hops.map(h => h.sessionId) ?? []));
     return visibleTabs.filter(tab => !tab.pinned && tab.id !== keep && !(tab.sessionId && parents.has(tab.sessionId)))
-      .sort((a, b) => Number(!!b.jump) - Number(!!a.jump));
+      .sort((a, b) => (b.jump?.hops.length ?? 0) - (a.jump?.hops.length ?? 0));
   }
   const targets = keepId ? otherTabs(keepId) : [];
   async function closeOthers(keep: string) {
@@ -264,7 +289,7 @@ function App() {
       const draft = tab.draft && status.type === 'idle';
       if (tab.status === status.type && tab.title === title && tab.draft === draft && tab.recoveryLabel === recoveryLabel && (status.type !== 'ready' || status.id === tab.sessionId)) return tab;
       const initial = !tab.host && 'address' in status ? status.address : tab.initial;
-      return { ...tab, recoveryLabel, jump: status.type === 'preparing' ? jump : tab.jump, status: status.type, sessionId: status.type === 'ready' ? status.id : undefined, title, draft, initial };
+      return { ...tab, recoveryLabel, jump: status.type === 'preparing' ? jump : tab.jump, status: status.type, sessionId: status.type === 'ready' ? status.id : undefined, address: status.type === 'ready' ? status.address : undefined, title, draft, initial };
     }));
   }, [connected, leaveLayout]);
 
@@ -312,7 +337,8 @@ function App() {
     tabButtons.current.get(id)?.focus();
   }
 
-  const [hosts, setHosts] = useState<HostProfile[]>([]);
+  const hostList = useHosts(desktop);
+  const { hosts } = hostList;
   const [appearance, setAppearance] = useState(loadAppearance);
   const display = useDisplay(!showLibrary && !showSftp);
   const [panel, setPanel] = useState<'commands' | 'appearance' | 'settings' | 'templates' | 'local' | null>(null);
@@ -472,14 +498,14 @@ function App() {
     {panel === 'appearance' && <AppearanceDialog value={appearance} apply={setAppearance} close={() => setPanel(null)} />}
     <section className="session-area" aria-label="会话工作区" data-split={zoomed ? undefined : grid ? 'grid' : split?.axis} data-count={split?.ids.length}>
       <div className="library-workspace" role="tabpanel" id="panel-library" aria-labelledby="tab-hosts" hidden={!showLibrary}>
-        <HostLibrary ref={setHostActions} hosts={hosts} setHosts={setHosts} preferences={preferences} onEditorChange={setEditingHost} desktop={desktop} view={view} navigate={navigate} snippets={<SnippetsView {...snippetStore} previewId={previewId} onPreview={() => setPreviewId(undefined)} />} logs={<SessionLogs desktop={desktop} />}
+        <HostLibrary ref={setHostActions} hostList={hostList} preferences={preferences} onEditorChange={setEditingHost} desktop={desktop} view={view} navigate={navigate} snippets={<SnippetsView {...snippetStore} previewId={previewId} onPreview={() => setPreviewId(undefined)} />} logs={<SessionLogs desktop={desktop} />}
           forwarding={showLibrary && <Forwarding hosts={() => navigate('hosts')} sessions={visibleTabs.flatMap((tab, i) => tab.sessionId && !removing.includes(tab.id)
             ? [{ id: tab.sessionId, label: `标签 ${i + 1} · ${tab.title} · ${tab.target}` }] : [])} />}
           openManual={(initial) => openTab(undefined, initial)} openHost={(host, intent) => openTab(host, undefined, intent)} openFiles={openFiles} selectedHostId={draft?.host?.id} connecting={!!draft}
           openHostIds={new Set(tabs.flatMap((tab) => tab.host ? [tab.host.id] : []))} slots={MAX_TABS - tabs.length} connectBatch={connectBatch} />
         <div ref={setDraftMount} className="draft-slot" />
       </div>
-      <SftpWorkspace ref={sftp} active={showSftp} desktop={desktop} openHosts={() => {
+      <SftpWorkspace ref={sftp} active={showSftp} desktop={desktop} jumpOptions={jumpOptions} hostList={hostList} openHosts={() => {
         navigate('hosts');
         tabButtons.current.get('hosts')?.focus();
       }} />
@@ -500,7 +526,7 @@ function App() {
           <LocalPane {...pane} id={tab.id} title={tab.alias ?? tab.title} shell={tab.local} mac={mac} update={updateLocal} />
         </Suspense>;
         return <SessionPane key={tab.id} {...pane} systemLayout={systemLayout} tab={tab} updateTab={updateTab}
-          jumpSessions={jumpSessions.filter(jump => jump.sessionId !== tab.sessionId)}
+          {...jumpOptions(tab.host, tab.sessionId)}
           draftMount={draftMount} takePreparedConnection={takePreparedConnection} snippets={snippetStore.snippets} onManageSnippets={() => navigate('snippets')}
           saveAsHost={createHost}
           openFiles={openFiles} filesAvailable={!draft && !editingHost} closeTab={() => { void removeTab(tab.id); }} removing={removing.includes(tab.id)} />;
@@ -509,11 +535,12 @@ function App() {
   </main>;
 }
 
-function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppearance, tab, jumpSessions, tabNumber, active, position, zoomed, toggleZoom, activate, exitSplit, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable, saveAsHost }: {
+function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppearance, tab, gateway, jumpSessions, tabNumber, active, position, zoomed, toggleZoom, activate, exitSplit, panes, updateTab, closeTab, removing, draftMount, takePreparedConnection, snippets, onManageSnippets, openFiles, filesAvailable, saveAsHost }: {
   saveAsHost?: (address: Address) => void;
   appearance: Appearance;
   terminalKeys: boolean; keys: Bindings;
   systemLayout: SystemLayout;
+  gateway: string;
   jumpSessions: (JumpSession & { number: number })[];
   tabNumber: number; position?: typeof positions[number]; zoomed: boolean; toggleZoom: () => void; activate: () => void; exitSplit: () => void;
   tab: Tab; active: boolean; panes: Map<string, Pick<SshWorkspace, 'close'>>; updateTab: (id: string, status: Status, hostId?: string, jump?: JumpSession, recoveryLabel?: string) => void;
@@ -576,7 +603,7 @@ function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppeara
   const [selectedJump, setSelectedJump] = useState(tab.jump);
   const unavailable = (jump?: JumpSession) => !!jump && !jumpSessions.some(item => item.sessionId === jump.sessionId);
   const jumpLost = unavailable(tab.jump);
-  const selectionLost = unavailable(selectedJump);
+  const selectionLost = unavailable(selectedJump) || (!!host?.jumpHostId && !selectedJump);
   const route = tab.jump ? `经 SSH 跳板${jumpLost ? '（已失效）' : ''} ${tab.jump.label}` : '直连';
   const terminalHost = useRef<HTMLDivElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
@@ -603,7 +630,7 @@ function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppeara
   const [automatic, setAutomatic] = useState(false);
   const [interruption, setInterruption] = useState<string>();
   const [recoveryNotice, setRecoveryNotice] = useState('');
-  const canRecover = host && useStored && !needsPassphrase && !tab.jump;
+  const canRecover = host && !host.jumpHostId && useStored && !needsPassphrase && !tab.jump;
 
   function connectStored(jump?: JumpSession) {
     if (host && useStored && !needsPassphrase && !connection.current) {
@@ -691,7 +718,7 @@ function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppeara
 
   const startPrepared = useEffectEvent(() => {
     const next = takePreparedConnection(id);
-    if (next) void startConnection(next);
+    if (next) void startConnection({ ...next, jump: tab.jump });
   });
   useEffect(() => { startPrepared(); }, [id]);
   useEffect(() => { workspace.current?.setActive(active); }, [active]);
@@ -739,6 +766,7 @@ function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppeara
       const next: Connection = host
         ? { type: 'saved', hostId: host.id, address: host, authMethod: host.authMethod, recordLog, passphrase, loadAuth: useStored ? async () => null : credentialLoader(fields, method) }
         : { type: 'manual', address: addressFrom(fields), recordLog, loadAuth: credentialLoader(fields, method) };
+      if (selectedJump?.hops.some(h => sameServer(h, next.address))) throw new Error('不能使用目标自身的地址和端口作为跳板。');
       setValidation('');
       void startConnection({ ...next, jump: selectedJump });
     } catch (error) {
@@ -770,12 +798,13 @@ function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppeara
               <h3><label htmlFor={`jump-${id}`}>SSH 跳板</label></h3>
               <select className="jump-select" id={`jump-${id}`} value={selectedJump?.sessionId ?? ''} aria-describedby={`jump-note-${id}`}
                 onChange={event => setSelectedJump(jumpSessions.find(item => item.sessionId === event.target.value))}>
-                <option value="">直连</option>
+                {host?.jumpHostId ? <option value="" disabled>选择指定路径的就绪标签</option> : <option value="">直连</option>}
                 {selectedJump && selectionLost && <option disabled value={selectedJump.sessionId}>已失效 · {selectedJump.label}</option>}
                 {jumpSessions.map(item => <option key={item.sessionId} value={item.sessionId}>标签 {item.number} · {item.label}</option>)}
               </select>
               <p id={`jump-note-${id}`} className={selectionLost ? 'field-error' : 'hint'} role="status">
-                {selectionLost ? '跳板会话已失效，请重新选择跳板或手动切换为直连。' : selectedJump ? '请保持跳板会话连接。跳板选择仅用于本标签。' : '可选择已连接的直连标签作为跳板。'}
+                {host?.jumpHostId ? <>指定跳板：<bdi>{gateway}</bdi>。{!jumpSessions.length ? '请关闭此面板，先直连指定跳板路径的起点，再依次连接后续主机。' : selectionLost ? '请选择该跳板的一个已就绪标签。' : '请保持该标签连接。'}不允许回退直连。</>
+                  : selectionLost ? '跳板会话已失效，请重新选择跳板或手动切换为直连。' : selectedJump ? <><bdi>{selectedJump.label}</bdi>。请保持沿途会话连接。跳板选择仅用于本标签。</> : `可选择已就绪的 SSH 标签，最多 ${maxJumpHosts} 个跳板。`}
               </p>
             </div>
             <div className="drawer-section"><h3>SSH 凭据</h3>
@@ -892,7 +921,7 @@ function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppeara
               title={`查找终端输出${findKey ? `（${findKey}）` : ''}`} onClick={openSearch}><Icon name="search" size={16} /></button>}
             {!host && !tab.jump && !removing && status.type === 'ready' && <button className="terminal-button" type="button" disabled={!saveAsHost}
               title="仅预填地址、端口和用户名，不复制凭据" onClick={() => saveAsHost?.(status.address)}><Icon name="plus" size={15} />另存为主机</button>}
-            {host && !tab.jump && status.type === 'ready' && <button ref={sftpButton} className="terminal-button" type="button" disabled={!filesAvailable}
+            {host && (!tab.jump || host.jumpHostId) && status.type === 'ready' && <button ref={sftpButton} className="terminal-button" type="button" disabled={!filesAvailable}
               aria-keyshortcuts="Control+Shift+F6" title="打开 SFTP（Ctrl+Shift+F6 聚焦）" onClick={() => openFiles(host)}><Icon name="folder" size={15} />打开 SFTP</button>}
             {!busy && !checkingFingerprint && !removing && <button className="terminal-button reconnect-action" type="button" onClick={() => setReconnect(true)}>重新连接</button>}
             {hasHistory && !busy && !removing && host && useStored && !needsPassphrase && ['closed', 'disconnected', 'error'].includes(status.type) &&
@@ -937,7 +966,7 @@ function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppeara
           onInsert={active && status.type === 'ready' ? command => commandInput.current?.insert(command) : undefined} /> : <div className="terminal-details">
           <h2>会话详情</h2>
           {activeAddress && <p>{activeAddress.username}@{addressLabel(activeAddress)}</p>}
-          {tab.jump && <p className="hint">{route}。关闭跳板会同时断开本会话。SFTP 不沿用此路由。</p>}
+          {tab.jump && <p className="hint">{route}。关闭跳板会同时断开本会话。{host?.jumpHostId ? 'SFTP 需按配置路径单独连接。' : 'SFTP 不沿用临时路由。'}</p>}
           <p className={`status ${tone(status.type)}`} role="status"><span className="status-dot" />{labels[status.type]}</p>
           <p className="hint">{mac ? '⌘C 复制 · ⌘V 粘贴 · Ctrl+C 中断' : 'Ctrl+C 复制选区或中断 · Ctrl+V 粘贴'}</p>
           {status.type === 'ready' && <>
@@ -1023,6 +1052,7 @@ function ConnectionTransition({ id, title, address, status, stages, finishedAt, 
       </div>
       {status.type === 'unknownHost' && <section className="notice warning connection-fingerprint" aria-labelledby={`fingerprint-title-${id}`}>
         <h4 ref={fingerprintHeading} id={`fingerprint-title-${id}`} tabIndex={-1}>确认主机指纹</h4>
+        {route !== '直连' && <p><bdi>{route} → {address.username}@{addressLabel(address)}</bdi></p>}
         <p>请通过独立可信的渠道向管理员核对完整指纹，不一致就不要连接。确认前不会验证登录凭据。</p>
         <code className="fingerprint">{status.fingerprint}</code>
         {jumpLost && <p role="alert">原跳板已断开，请重新选择跳板并核对目标指纹。</p>}

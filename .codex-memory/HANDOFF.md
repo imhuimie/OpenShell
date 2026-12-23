@@ -1,5 +1,5 @@
-# 接管｜2026-12-22
+# 接管｜2026-12-23
 
-main 基线 f57331d 已核对 GitHub main，含快捷键中心。推送后 SFTP 浏览、属性、路径复制、会话收藏、队列筛选与批量安全重试、编辑回传提示仅在本地，未提交。入口 web/sftp.tsx、web/styles.css、tests/ui/workspace.spec.ts。已同步架构和说明。未改 Rust 或 SSH/SFTP 隔离。
+main 7ce8c8f，SSH 最多四跳和本轮 SFTP 已存跳板均在本地，未提交。入口 web/hosts.tsx、main.tsx、sftp.tsx、src-tauri/src/{hosts,bridge,sftp,trust}.rs、crates/openshell-ssh/src/sftp.rs。仍只引用直接父档案，依次手动连接；SFTP 独立认证，不沿用临时跳板，不回落直连。
 
-本轮生产构建、三视口 33 项模拟回归通过，焦点与菜单另做 18 次重复验证。用户暂缓原生实机；真实网络、剪贴板、外部编辑器及长测待验。下一步等用户决定，不擅自重构传输核心、提交、推送或发布。
+本轮生产构建、三视口定向模拟、Linux 两跳 OpenSSH SFTP 回环（含上传中断）、隔离存储/信任/取消、Windows GNU 工作区含测试类型检查通过。未验原生 WebView、系统凭据库及外部跳板，用户暂缓实机。下阶段可评估上游代理，须另获授权；不自动提交或发布。

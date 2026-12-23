@@ -4,12 +4,17 @@ const host = { id: 'saved-host', name: '杭州生产服务区 · 长名称主机
 const fingerprint = 'SHA256:fixture-fingerprint';
 const files = ['01-completed.txt', '02-check-target.txt', '03-retry.txt'];
 
-type Call = { command: string; args: { id?: string; request?: { type?: string; hostId: string; confirmedFingerprint: string | null }; name?: string; conflict?: string } };
+type Call = { command: string; args: { id?: string; request?: { type?: string; id?: string; jumpHostId?: string; jumpSessionId?: string; hostId: string; confirmedFingerprint: string | null }; name?: string; conflict?: string } };
 
-async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'library' | 'authFailure' | 'interrupted' | 'changedKey' | 'exit') {
+async function start(page: Page, scenario: 'loadFailure' | 'trust' | 'switch' | 'queue' | 'library' | 'authFailure' | 'interrupted' | 'changedKey' | 'exit') {
   const errors: Error[] = [];
   page.on('pageerror', (error) => errors.push(error));
   await page.addInitScript(({ host, fingerprint, files, scenario }) => {
+    const profiles = new Map((scenario === 'library' ? [
+      { ...host, group: '生产环境', tags: ['服务'] },
+      { ...host, name: '数据仓库', host: 'db.example.test', id: 'database', group: '生产环境', tags: ['数据'] },
+      { ...host, name: '测试节点', host: 'test.example.test', id: 'test', group: '开发环境', tags: ['服务'] },
+    ] : [host]).map(profile => [profile.id, profile]));
     type Channel = { id: number };
     type Args = { id: string; localPort: number; remotePort: number; name: string; conflict: string; path: string; request: { hostId?: string; jumpSessionId?: string; confirmedFingerprint: string | null }; onEvent: Channel };
     const calls: Call[] = [];
@@ -30,11 +35,9 @@ async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'libra
       async invoke(command: string, args: Args) {
         calls.push({ command, args });
         switch (command) {
-          case 'hosts_list': return scenario === 'library' ? [
-            { ...host, group: '生产环境', tags: ['服务'] },
-            { ...host, name: '数据仓库', host: 'db.example.test', id: 'database', group: '生产环境', tags: ['数据'] },
-            { ...host, name: '测试节点', host: 'test.example.test', id: 'test', group: '开发环境', tags: ['服务'] },
-          ] : [host];
+          case 'hosts_list':
+            if (scenario === 'loadFailure' && calls.filter(call => call.command === command).length === 1) throw '读取失败';
+            return Array.from(profiles.values());
           case 'session_logs_list': return [{ id: 'log1', username: 'ops', host: 'log.test', port: 22, startedAt: 1234, sizeBytes: 100, active: false }];
           case 'session_logs_read': return '测试日志内容';
           case 'session_logs_delete': return;
@@ -65,10 +68,13 @@ async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'libra
               root_filesystem: { total_bytes: 1073741824, available_bytes: 0 }, load: { one: 1, five: 2, fifteen: 3 } };
           }
           case 'monitor_cancel': return;
-          case 'hosts_delete': return { cleanupPending: false };
+          case 'hosts_delete': profiles.delete(args.id); return { cleanupPending: false };
           case 'hosts_save': {
-            const request = args.request as unknown as { id: string | null; credential: { type: string } };
-            return { profile: { ...request, id: request.id ?? 'created', hasStoredCredential: request.credential.type !== 'clear' }, cleanupPending: false };
+            const request = args.request as unknown as Omit<typeof host, 'id'> & { id: string | null; credential: { type: string } };
+            const { credential, ...fields } = request;
+            const profile = { ...fields, id: fields.id ?? 'created', hasStoredCredential: credential.type !== 'clear' };
+            profiles.set(profile.id, profile);
+            return { profile, cleanupPending: false };
           }
           case 'local_start': {
             const emit = callbacks.get(args.onEvent.id)!;
@@ -112,7 +118,7 @@ async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'libra
                 return;
               }
             }
-            if (scenario === 'library' && args.request.hostId === 'test') {
+            if (scenario === 'library' && args.request.hostId === 'test' && !args.request.jumpSessionId) {
               emit({ index: 0, message: { type: 'error', message: '测试连接被拒绝' } });
               return;
             }
@@ -132,7 +138,7 @@ async function start(page: Page, scenario: 'trust' | 'switch' | 'queue' | 'libra
           case 'ssh_ack': return;
           case 'ssh_resize': case 'ssh_input': case 'ssh_close': case 'sftp_watch_drops': case 'sftp_disconnect': case 'sftp_local_close': return;
           case 'sftp_connect':
-            if (scenario === 'trust' && args.request.confirmedFingerprint !== fingerprint) return { type: 'unknownHost', fingerprint };
+            if ((scenario === 'trust' || args.request.jumpSessionId) && args.request.confirmedFingerprint !== fingerprint) return { type: 'unknownHost', fingerprint };
             return { type: 'ready', directory: directory('/remote/workspace') };
           case 'sftp_local_choose': return { id: 'local-root', directory: directory('/local', files) };
           case 'sftp_list': return directory(args.path);
@@ -354,6 +360,38 @@ test('高级设置拒绝相对路径，默认目录可由 SFTP 读取且不随�
   await again.save.click();
   await expect(page.locator('.host-editor')).toHaveCount(0);
   expect(await page.evaluate(() => localStorage.getItem('openshell.sftp.home.saved-host'))).toBeNull();
+  expect(errors).toEqual([]);
+});
+
+test('SFTP 默认目录仅沿用原跳板路径，改为直连时不泄露旧目录', async ({ page }) => {
+  const errors = await start(page, 'library');
+  const editor = page.locator('.host-editor');
+  const route = editor.getByLabel('保存 SSH 跳板');
+  const directory = editor.getByLabel('SFTP 默认目录');
+  const edit = async () => {
+    await page.getByRole('button', { name: '主机 数据仓库' }).press('Shift+F10');
+    await page.getByRole('menuitem', { name: '编辑主机' }).click();
+    await editor.getByText('高级设置').click();
+    await expect(directory).toBeEnabled();
+  };
+  await edit();
+  await route.selectOption(host.id);
+  await directory.fill('/internal-only');
+  await editor.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(editor).toHaveCount(0);
+  await edit();
+  await expect(directory).toHaveValue('/internal-only');
+  await route.selectOption('test');
+  await expect(directory).toHaveValue('');
+  await route.selectOption(host.id);
+  await expect(directory).toHaveValue('/internal-only');
+  await route.selectOption('');
+  await expect(directory).toHaveValue('');
+  await editor.getByRole('button', { name: '保存', exact: true }).click();
+  await page.getByRole('button', { name: '打开 SFTP' }).click();
+  await page.getByRole('button', { name: '连接 SFTP' }).click();
+  await expect(page.getByRole('grid')).toBeVisible();
+  expect((await calls(page, 'sftp_list')).some(call => call.args.path === '/internal-only')).toBe(false);
   expect(errors).toEqual([]);
 });
 
@@ -1803,6 +1841,351 @@ test('重命名、复制和移动标签保留会话身份及查找状态', async
   expect(errors).toEqual([]);
 });
 
+async function configureGateway(page: Page, target = '数据仓库', id = 'database', parent = host.id) {
+  await page.getByRole('button', { name: `主机 ${target}` }).press('Shift+F10');
+  await page.getByRole('menuitem', { name: '编辑主机' }).click();
+  const editor = page.locator('.host-editor');
+  await editor.getByText('高级设置').click();
+  const gateway = editor.getByRole('combobox', { name: '保存 SSH 跳板' });
+  await expect(gateway.locator(`option[value="${id}"]`)).toHaveCount(0);
+  await gateway.selectOption(parent);
+  await editor.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(editor).toHaveCount(0);
+  expect((await calls(page, 'hosts_save')).at(-1)?.args.request).toMatchObject({ id, jumpHostId: parent, credential: { type: 'keep' } });
+}
+
+async function connectByName(page: Page, name: string) {
+  await page.keyboard.press('Control+Shift+p');
+  const command = page.getByRole('combobox', { name: '搜索命令、标签和主机' });
+  await command.fill(`连接 ${name}`);
+  await command.press('Enter');
+}
+
+test('多级跳板保留中间档案路由，使用直接父标签并保护固定标签的全部祖先', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await configureGateway(page);
+  await configureGateway(page, '测试节点', 'test', 'database');
+  await page.getByRole('button', { name: '主机 数据仓库' }).press('Shift+F10');
+  await page.getByRole('menuitem', { name: '编辑主机' }).click();
+  const editor = page.locator('.host-editor');
+  await editor.locator('input[name=name]').fill('中间主机');
+  await editor.getByText('高级设置').click();
+  await expect(editor.getByRole('combobox', { name: '保存 SSH 跳板' })).toBeDisabled();
+  await editor.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(editor).toHaveCount(0);
+  expect((await calls(page, 'hosts_save')).at(-1)?.args.request).toMatchObject({ id: 'database', jumpHostId: host.id });
+  await (await selectHost(page)).getByText('连接终端').click();
+  const root = page.getByRole('tab', { name: `${host.name}，已连接` });
+  await expect(root).toBeVisible();
+  await connectByName(page, '中间主机');
+  await page.getByText('信任并重新连接').click();
+  await expect(page.getByRole('tab', { name: '中间主机，已连接' })).toBeVisible();
+  await connectByName(page, '测试节点');
+  await expect(page.locator('.connection-fingerprint:visible')).toContainText(/shell.example.test:2222 → 中间主机 · operator@db.example.test:2222 → operator@test.example.test:2222/);
+  await page.getByText('信任并重新连接').click();
+  const leaf = page.getByRole('tab', { name: '测试节点，已连接' });
+  await expect(leaf).toBeVisible();
+  const sessions = await calls(page, 'ssh_connect_saved');
+  expect(sessions.slice(3).map(c => c.args.request)).toMatchObject([
+    { hostId: 'test', jumpSessionId: sessions[2].args.id, confirmedFingerprint: null },
+    { hostId: 'test', jumpSessionId: sessions[2].args.id, confirmedFingerprint: fingerprint },
+  ]);
+  await leaf.press('Shift+F10');
+  await expect(page.getByRole('menuitem', { name: '关闭其他标签' })).toBeDisabled();
+  await page.getByRole('menuitem', { name: '固定标签' }).click();
+  await root.press('Shift+F10');
+  await expect(page.getByRole('menuitem', { name: '关闭其他标签' })).toBeDisabled();
+  expect(errors).toEqual([]);
+});
+
+test('手动跳板允许四级，拒绝重复端点和第五级', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await (await selectHost(page)).getByText('连接终端').click();
+  await expect(page.getByRole('tab', { name: `${host.name}，已连接` })).toBeVisible();
+  let parent = (await calls(page, 'ssh_connect_saved'))[0].args.id!;
+  const drawer = page.locator('.connection:visible');
+  const jump = drawer.getByRole('combobox', { name: 'SSH 跳板' });
+  for (let i = 1; i <= 4; i++) {
+    await page.getByRole('button', { name: '新建临时连接' }).click();
+    await jump.selectOption(parent);
+    const address = drawer.getByPlaceholder('主机名或 IP');
+    const connect = drawer.getByRole('button', { name: '连接', exact: true });
+    await drawer.getByPlaceholder('SSH 用户名').fill('demo');
+    await drawer.getByPlaceholder('输入 SSH 密码').fill('test-only');
+    if (i === 4) {
+      await address.fill('HOP1.TEST.');
+      await connect.click();
+      await expect(drawer.getByRole('alert')).toContainText('目标自身的地址和端口');
+      expect(await calls(page, 'ssh_connect')).toHaveLength(6);
+    }
+    await address.fill(`hop${i}.test`);
+    await connect.click();
+    await page.getByText('信任并重新连接').click();
+    await expect(page.getByRole('tab', { name: `hop${i}.test:22，已连接` })).toBeVisible();
+    parent = (await calls(page, 'ssh_connect')).at(-1)!.args.id!;
+  }
+  await page.getByRole('button', { name: '新建临时连接' }).click();
+  await expect(jump.locator('option')).toHaveCount(5);
+  await expect(jump.locator(`option[value="${parent}"]`)).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('多级跳板拒绝额外前缀，手动接续时祖先失效禁止信任', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await configureGateway(page, '测试节点', 'test', 'database');
+  await (await selectHost(page)).getByText('连接终端').click();
+  const root = page.getByRole('tab', { name: `${host.name}，已连接` });
+  await expect(root).toBeVisible();
+  await page.getByRole('tab', { name: '工作区' }).click();
+  await page.getByRole('button', { name: '主机 数据仓库' }).press('Shift+F10');
+  await page.getByRole('menuitem', { name: '连接选项' }).click();
+  const drawer = page.locator('.connection:visible');
+  const jump = drawer.getByRole('combobox', { name: 'SSH 跳板' });
+  const connect = drawer.getByRole('button', { name: '连接', exact: true });
+  await jump.selectOption((await calls(page, 'ssh_connect_saved'))[0].args.id!);
+  await connect.click();
+  const trust = page.getByRole('button', { name: '信任并重新连接' });
+  await trust.click();
+  await expect(page.getByRole('tab', { name: '数据仓库，已连接' })).toBeVisible();
+  await connectByName(page, '测试节点');
+  await expect(connect).toBeDisabled();
+  await expect(jump.locator('option')).toHaveCount(1);
+  await drawer.getByLabel('关闭连接面板').click();
+  await page.getByRole('button', { name: '新建临时连接' }).click();
+  await drawer.getByPlaceholder('主机名或 IP').fill('internal.test');
+  await drawer.getByPlaceholder('SSH 用户名').fill('demo');
+  await drawer.getByPlaceholder('输入 SSH 密码').fill('test-only');
+  await jump.selectOption((await calls(page, 'ssh_connect_saved'))[2].args.id!);
+  await connect.click();
+  await expect(trust).toBeEnabled();
+  await root.press('Shift+F10');
+  await page.getByRole('menuitem', { name: '关闭标签' }).click();
+  await expect(trust).toBeDisabled();
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(3);
+  expect(errors).toEqual([]);
+});
+
+test('SFTP 多级跳板从终端打开，仅复用直接父标签，根断线后关闭独立连接', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await configureGateway(page);
+  await configureGateway(page, '测试节点', 'test', 'database');
+  await (await selectHost(page)).getByText('连接终端').click();
+  await expect(page.getByRole('tab', { name: `${host.name}，已连接` })).toBeVisible();
+  for (const name of ['数据仓库', '测试节点']) {
+    await connectByName(page, name);
+    await page.getByText('信任并重新连接').click();
+    await expect(page.getByRole('tab', { name: `${name}，已连接` })).toBeVisible();
+  }
+  const parent = (await calls(page, 'ssh_connect_saved'))[2].args.id!;
+  await page.getByRole('button', { name: '打开 SFTP' }).click();
+  const right = page.getByRole('region', { name: '右侧 · 测试节点' });
+  await expect(right.getByLabel('SSH 跳板')).toHaveValue(parent);
+  expect(await right.locator('.sftp-pane-body').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  expect(await calls(page, 'sftp_connect')).toHaveLength(0);
+  await right.getByText('连接 SFTP').click();
+  await expect(right.locator('.sftp-route')).toContainText(/shell.example.test:2222 → 数据仓库 · operator@db.example.test:2222 → operator@test.example.test:2222/);
+  await right.getByText('信任并重新连接').click();
+  await expect(right.getByRole('grid')).toBeVisible();
+  const requests = await calls(page, 'sftp_connect');
+  expect(requests.map(c => c.args.request)).toMatchObject([
+    { hostId: 'test', jumpSessionId: parent, confirmedFingerprint: null },
+    { hostId: 'test', jumpSessionId: parent, confirmedFingerprint: fingerprint },
+  ]);
+  await page.getByRole('tab', { name: '工作区' }).click();
+  await interrupt(page);
+  await expect.poll(async () => (await calls(page, 'sftp_disconnect')).map(c => c.args.id)).toEqual([requests[1].args.id]);
+  await page.getByRole('tab', { name: 'SFTP' }).click();
+  await expect(right.getByText('重新连接 SFTP')).toBeDisabled();
+  await expect(right.getByRole('grid')).toHaveCount(0);
+  expect(await calls(page, 'sftp_connect')).toHaveLength(2);
+  expect(errors).toEqual([]);
+});
+
+test('SFTP 两栏显式选择不同跳板标签，原标签失效不能转移指纹确认', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await configureGateway(page);
+  await (await selectHost(page)).getByText('连接终端').click();
+  const tabs = page.getByRole('tab', { name: `${host.name}，已连接` });
+  await tabs.first().press('Shift+F10');
+  await page.getByRole('menuitem', { name: '复制会话' }).click();
+  await expect(tabs).toHaveCount(2);
+  const ids = (await calls(page, 'ssh_connect_saved')).map(c => c.args.id!);
+  await page.getByRole('tab', { name: 'SFTP' }).click();
+  for (const [i, side] of ['左', '右'].entries()) {
+    await page.getByLabel(`选择${side}侧位置`).click();
+    await page.getByRole('button', { name: /数据仓库.*需跳板/ }).click();
+    const pane = page.getByRole('region', { name: `${side}侧 · 数据仓库` });
+    const button = pane.getByText('连接 SFTP', { exact: true });
+    await expect(button).toBeDisabled();
+    await pane.getByLabel('SSH 跳板').selectOption(ids[i]);
+    await button.click();
+    await expect(pane.getByText('信任并重新连接')).toBeEnabled();
+  }
+  await interrupt(page);
+  const left = page.getByRole('region', { name: '左侧 · 数据仓库' });
+  await expect(left.getByRole('alert')).toContainText('原 SSH 跳板已失效');
+  await expect(left.getByText('信任并重新连接')).toHaveCount(0);
+  await page.getByText('信任并重新连接').click();
+  await expect(page.getByRole('region', { name: '右侧 · 数据仓库' }).getByRole('grid')).toBeVisible();
+  expect((await calls(page, 'sftp_connect')).map(c => c.args.request?.jumpSessionId)).toEqual([ids[0], ids[1], ids[1]]);
+  expect(errors).toEqual([]);
+});
+
+test('SFTP 跳板断线保留队列，切换同主机为直连后禁止跨路径重试', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await configureGateway(page);
+  await (await selectHost(page)).getByText('连接终端').click();
+  await expect(page.getByRole('tab', { name: `${host.name}，已连接` })).toBeVisible();
+  const library = page.getByRole('tab', { name: '工作区' });
+  await library.click();
+  const target = page.getByRole('button', { name: '主机 数据仓库' });
+  await target.press('Shift+F10');
+  await page.getByRole('menuitem', { name: '打开 SFTP' }).click();
+  await page.getByText('连接 SFTP', { exact: true }).click();
+  await page.getByText('信任并重新连接').click();
+  await chooseLocal(page, '左');
+  const first = page.getByRole('row').filter({ hasText: files[0] });
+  await first.press('Control+a');
+  await first.press('Control+Shift+c');
+  await expect(page.locator('#sftp-queue-summary')).toHaveText('2 项失败 · 1 项已完成');
+  await page.getByText('重新连接 SFTP').click();
+  await page.getByText('信任并重新连接').click();
+  const retry = page.getByRole('button', { name: `重试 ${files[2]}` });
+  await expect(retry).toBeEnabled();
+  await interrupt(page);
+  await expect(retry).toHaveCount(0);
+  await library.click();
+  await target.press('Shift+F10');
+  await page.getByRole('menuitem', { name: '编辑主机' }).click();
+  const editor = page.locator('.host-editor');
+  await editor.getByText('高级设置').click();
+  await editor.getByLabel('保存 SSH 跳板').selectOption('');
+  await editor.getByRole('button', { name: '保存', exact: true }).click();
+  await page.getByRole('button', { name: '打开 SFTP' }).click();
+  await page.getByText('连接 SFTP', { exact: true }).click();
+  await expect(page.getByRole('region', { name: '右侧 · 数据仓库' }).getByRole('grid')).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  await expect(page.getByText('等待恢复原位置', { exact: true })).toBeVisible();
+  expect(await calls(page, 'sftp_copy')).toHaveLength(3);
+  expect(errors).toEqual([]);
+});
+
+test('主机库首次读取失败后 SFTP 选择器刷新同步恢复主机列表', async ({ page }) => {
+  const errors = await start(page, 'loadFailure');
+  await expect(page.getByText('读取失败')).toBeVisible();
+  await page.getByRole('tab', { name: 'SFTP' }).click();
+  await page.getByLabel('选择右侧位置').click();
+  await page.getByRole('button', { name: new RegExp(host.name) }).click();
+  await page.getByText('连接 SFTP', { exact: true }).click();
+  await expect(page.getByRole('grid')).toBeVisible();
+  await page.getByRole('tab', { name: '工作区' }).click();
+  await expect(page.getByRole('button', { name: `主机 ${host.name}`, exact: true })).toBeVisible();
+  expect(await calls(page, 'hosts_list')).toHaveLength(2);
+  expect(errors).toEqual([]);
+});
+
+test('SFTP 选择器禁止直连使用跳板的已存主机', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await configureGateway(page);
+  await page.getByRole('tab', { name: 'SFTP' }).click();
+  await page.getByLabel('选择右侧位置').click();
+  await page.getByRole('button', { name: /数据仓库.*需跳板/ }).click();
+  await expect(page.getByRole('button', { name: '连接 SFTP' })).toBeDisabled();
+  await expect(page.locator('.sftp-route')).toContainText('shell.example.test:2222');
+  expect(await calls(page, 'sftp_connect')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
+test('保存跳板后未连接时阻止直连，唯一就绪跳板复用且核验目标指纹', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await configureGateway(page);
+  await page.getByRole('button', { name: '打开 SFTP' }).click();
+  await expect(page.getByRole('button', { name: '连接 SFTP' })).toBeDisabled();
+  expect(await calls(page, 'sftp_connect')).toHaveLength(0);
+  await page.getByRole('tab', { name: '工作区' }).click();
+  await page.getByRole('button', { name: '连接终端' }).click();
+  const drawer = page.locator('.connection:visible');
+  await expect(drawer.getByText(/先直连指定跳板/)).toBeVisible();
+  await expect(drawer.getByRole('button', { name: '连接', exact: true })).toBeDisabled();
+  await expect(drawer.getByRole('option', { name: '直连', exact: true })).toHaveCount(0);
+  expect(await calls(page, 'ssh_connect_saved')).toHaveLength(0);
+  await drawer.getByLabel('关闭连接面板').click();
+  await (await selectHost(page)).getByText('连接终端').click();
+  await expect(page.getByRole('tab', { name: `${host.name}，已连接` })).toBeVisible();
+  const parent = (await calls(page, 'ssh_connect_saved'))[0].args.id;
+  await page.keyboard.press('Control+Shift+p');
+  const command = page.getByRole('combobox', { name: '搜索命令、标签和主机' });
+  await command.fill('连接 数据仓库');
+  await command.press('Enter');
+  await page.getByText('信任并重新连接').click();
+  await expect(page.getByRole('tab', { name: '数据仓库，已连接' })).toBeVisible();
+  const requests = (await calls(page, 'ssh_connect_saved')).slice(1).map(c => c.args.request);
+  expect(requests).toMatchObject([{ hostId: 'database', jumpSessionId: parent, confirmedFingerprint: null }, { hostId: 'database', jumpSessionId: parent, confirmedFingerprint: fingerprint }]);
+  await expect(page.getByRole('button', { name: '自动重连' })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('跳板引用保护删除与批量复制，明确移除路由后恢复直连', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await configureGateway(page);
+  await page.getByLabel('关闭主机详情').click();
+  await page.getByRole('button', { name: `主机 ${host.name}`, exact: true }).press('Shift+F10');
+  await page.getByRole('menuitem', { name: '删除主机' }).click();
+  await expect(page.getByRole('dialog').getByRole('alert')).toContainText('数据仓库');
+  await expect(page.getByRole('dialog').getByText('删除主机', { exact: true }).last()).toBeDisabled();
+  await page.getByRole('dialog').getByText('取消').click();
+  expect(await calls(page, 'hosts_delete')).toHaveLength(0);
+  await page.getByText('导入与管理').click();
+  await page.getByText('批量编辑', { exact: true }).click();
+  await page.getByRole('checkbox', { name: /数据仓库/ }).check();
+  await page.getByLabel('批量复制').check();
+  await page.getByText('确认复制 1 台').click();
+  await expect(page.getByText('已复制 1 台主机。')).toBeVisible();
+  expect((await calls(page, 'hosts_save'))[1].args.request).toMatchObject({ jumpHostId: host.id, credential: { type: 'clear' } });
+  await page.getByRole('button', { name: '主机 数据仓库', exact: true }).press('Shift+F10');
+  await page.getByRole('menuitem', { name: '编辑主机' }).click();
+  const editor = page.locator('.host-editor');
+  await editor.getByText('高级设置').click();
+  const gateway = editor.getByRole('combobox', { name: '保存 SSH 跳板' });
+  await expect(gateway).toHaveValue(host.id);
+  await gateway.selectOption('');
+  await editor.getByRole('button', { name: '连接', exact: true }).click();
+  await expect(page.getByRole('tab', { name: '数据仓库，已连接' })).toBeVisible();
+  expect((await calls(page, 'hosts_save'))[2].args.request).toMatchObject({ jumpHostId: null });
+  expect((await calls(page, 'ssh_connect_saved'))[0].args.request).not.toHaveProperty('jumpSessionId');
+  expect(errors).toEqual([]);
+});
+
+test('保存跳板限制批量直连与导出，多标签时须显式选择且不降级', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await configureGateway(page);
+  await page.getByLabel('关闭主机详情').click();
+  await page.getByText('导入与管理').click();
+  await page.getByText('批量连接', { exact: true }).click();
+  await expect(page.getByRole('checkbox', { name: /数据仓库/ })).toBeDisabled();
+  await page.getByText('导出', { exact: true }).click();
+  await expect(page.getByLabel('导出配置 JSON')).not.toHaveValue(/db\.example/);
+  await page.getByLabel('关闭主机配置').click();
+  await (await selectHost(page)).getByText('连接终端').click();
+  const tabs = page.getByRole('tab', { name: `${host.name}，已连接` });
+  await tabs.first().press('Shift+F10');
+  await page.getByRole('menuitem', { name: '复制会话' }).click();
+  await expect(tabs).toHaveCount(2);
+  await page.getByRole('tab', { name: '工作区' }).click();
+  await page.getByRole('button', { name: '主机 数据仓库' }).dblclick();
+  const jump = page.locator('.connection:visible').getByRole('combobox', { name: 'SSH 跳板' });
+  await expect(jump).toHaveValue('');
+  const connect = page.locator('.connection:visible').getByRole('button', { name: '连接', exact: true });
+  await expect(connect).toBeDisabled();
+  const sessions = await calls(page, 'ssh_connect_saved');
+  expect(sessions).toHaveLength(2);
+  await jump.selectOption(sessions[1].args.id!);
+  await connect.click();
+  await expect(page.getByText('信任并重新连接')).toBeVisible();
+  expect((await calls(page, 'ssh_connect_saved'))[2].args.request).toMatchObject({ jumpSessionId: sessions[1].args.id });
+  expect(errors).toEqual([]);
+});
+
 test('已存主机经活动跳板核对目标指纹，复制与重连不降级直连', async ({ page }) => {
   const errors = await start(page, 'library');
   await (await selectHost(page)).getByText('连接终端').click();
@@ -2371,6 +2754,7 @@ test('键盘选择主机，从终端打开独立的 SFTP 并核对指纹', async
     { hostId: host.id, confirmedFingerprint: null }, { hostId: host.id, confirmedFingerprint: fingerprint },
   ]);
   expect(sftp.every(({ args }) => args.id !== ssh[0].args.id)).toBe(true);
+  for (const { args } of sftp) expect(args.request).not.toHaveProperty('jumpSessionId');
   expect(await calls(page, 'ssh_close')).toHaveLength(0);
   await terminalTab.click();
   await expect(terminalTab).toHaveAttribute('aria-selected', 'true');

@@ -67,7 +67,7 @@ pub(crate) async fn diagnostic_run(
     on_hop: Channel<TraceHop>,
 ) -> Result<DiagnosticResult, MonitorError> {
     let live = sessions.active(id).ok_or_else(disconnected)?;
-    if live.jump_host.is_none() {
+    if !live.path.is_direct() {
         return Err(MonitorError::new(
             ErrorKind::InvalidRequest,
             "此会话经跳板连接，不从本机直接探测目标。",

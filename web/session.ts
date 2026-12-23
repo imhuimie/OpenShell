@@ -12,7 +12,7 @@ export type Auth =
   | { type: 'password'; password: string }
   | { type: 'privateKey'; key: string; passphrase: string | null };
 export type SavedConnection = { type: 'saved'; address: Address; hostId: string; authMethod: Auth['type']; recordLog: boolean; passphrase?: string; loadAuth: () => Promise<Auth | null> };
-export type JumpSession = { sessionId: string; label: string };
+export type JumpSession = { sessionId: string; label: string; hops: (Address & { sessionId: string; hostId?: string })[] };
 export type Connection = (
   | { type: 'manual'; address: Address; recordLog: boolean; loadAuth: () => Promise<Auth> }
   | SavedConnection

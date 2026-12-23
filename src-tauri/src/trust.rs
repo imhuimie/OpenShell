@@ -1,3 +1,4 @@
+use crate::hosts::JumpPath;
 use openshell_ssh::{Endpoint, HostTrust};
 use serde::Serialize;
 use std::{
@@ -44,7 +45,8 @@ impl TrustStore {
             .collect())
     }
 
-    pub(crate) fn prepare(
+    #[cfg(test)]
+    fn prepare(
         &mut self,
         endpoint: &Endpoint,
         confirmation: Option<&str>,
@@ -55,7 +57,7 @@ impl TrustStore {
     pub(crate) fn prepare_via(
         &mut self,
         endpoint: &Endpoint,
-        jump: Option<&Endpoint>,
+        jump: Option<&JumpPath>,
         confirmation: Option<&str>,
     ) -> Result<HostTrust, String> {
         let key = key_for(endpoint, jump);
@@ -87,14 +89,15 @@ impl TrustStore {
         Ok(HostTrust::Known(confirmation.to_owned()))
     }
 
-    pub(crate) fn challenge(&mut self, endpoint: &Endpoint, fingerprint: String) {
+    #[cfg(test)]
+    fn challenge(&mut self, endpoint: &Endpoint, fingerprint: String) {
         self.challenge_via(endpoint, None, fingerprint);
     }
 
     pub(crate) fn challenge_via(
         &mut self,
         endpoint: &Endpoint,
-        jump: Option<&Endpoint>,
+        jump: Option<&JumpPath>,
         fingerprint: String,
     ) {
         self.expire_challenges();
@@ -138,12 +141,14 @@ impl TrustStore {
     }
 }
 
-fn key_for(endpoint: &Endpoint, jump: Option<&Endpoint>) -> String {
-    let target = format!("[{}]:{}", endpoint.host, endpoint.port);
-    match jump {
-        Some(parent) => format!("{target} via [{}]:{}", parent.host, parent.port),
-        None => target,
+fn key_for(endpoint: &Endpoint, jump: Option<&JumpPath>) -> String {
+    let mut key = format!("[{}]:{}", endpoint.host, endpoint.port);
+    if let Some(path) = jump {
+        for hop in path.endpoints() {
+            key.push_str(&format!(" via [{}]:{}", hop.host, hop.port));
+        }
     }
+    key
 }
 
 fn write_known(path: &Path, known: &BTreeMap<String, String>) -> io::Result<()> {
@@ -212,6 +217,17 @@ mod tests {
             port: 2222,
             ..first.clone()
         };
+        let path = |hops: &[&Endpoint]| {
+            let mut path = JumpPath::default();
+            for hop in hops {
+                path.push(None, (*hop).clone()).unwrap();
+            }
+            path
+        };
+        let chain = path(&[&first, &second]);
+        let reversed = path(&[&second, &first]);
+        let first = path(&[&first]);
+        let second = path(&[&second]);
         let fingerprint = "SHA256:target";
         store.challenge_via(&target, Some(&first), fingerprint.into());
         assert!(store.prepare(&target, Some(fingerprint)).is_err());
@@ -234,6 +250,27 @@ mod tests {
             store.list().unwrap()[0].endpoint,
             "[internal.test]:22 via [gateway.test]:22"
         );
+        store.challenge_via(&target, Some(&chain), fingerprint.into());
+        for wrong in [&second, &reversed] {
+            assert!(store
+                .prepare_via(&target, Some(wrong), Some(fingerprint))
+                .is_err());
+        }
+        assert!(matches!(
+            store.prepare_via(&target, Some(&chain), Some(fingerprint)),
+            Ok(HostTrust::Known(_))
+        ));
+        let mut reopened = TrustStore::new(dir.path().join("known-hosts.json"));
+        assert!(matches!(
+            reopened.prepare_via(&target, Some(&chain), None),
+            Ok(HostTrust::Known(_))
+        ));
+        for wrong in [&second, &reversed] {
+            assert!(matches!(
+                reopened.prepare_via(&target, Some(wrong), None),
+                Ok(HostTrust::Unknown)
+            ));
+        }
     }
 
     #[test]

@@ -49,6 +49,12 @@ test('JSON 保留安全字段与静态地址校验，不继承凭据和 ID', () 
   expect(staticHost('user@app.test')).toBeUndefined();
 });
 
+test('保存的跳板引用不能在导出或导入时变成直连', () => {
+  const routed = { ...saved, jumpHostId: 'gateway' };
+  expect(JSON.parse(exportProfiles([routed]))).toEqual([]);
+  expect(previewConfig(JSON.stringify([routed]), []).entries).toEqual([]);
+});
+
 test('OpenSSH 路由保护覆盖同名段，不影响独立直连主机', () => {
   const result = previewConfig('Host app\n User ops\nHost APP\n ProxyJump=gateway\nHost internal\n User ops\n ProxyCommand ignored\nHost ok\n User ops\n Port=2222\nHost *\n User ignored', []);
   expect(result.entries).toEqual([{ name: 'ok', host: 'ok', username: 'ops', port: 2222 }]);

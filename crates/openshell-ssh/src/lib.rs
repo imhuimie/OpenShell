@@ -35,6 +35,8 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
+pub const MAX_JUMP_HOPS: usize = 4;
+
 const PACKET_SIZE: usize = 32 * 1024;
 const CHANNEL_BUFFER: usize = 8;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -361,6 +363,7 @@ impl Drop for SocketGuard {
 
 #[derive(Clone)]
 pub struct JumpHost {
+    hops: usize,
     slots: Arc<tokio::sync::Semaphore>,
     client: SharedClient,
     closed: watch::Receiver<bool>,
@@ -695,7 +698,7 @@ async fn open_session(
     options: SessionOptions,
     progress: &mut impl FnMut(ConnectionStage),
 ) -> Result<Session, Error> {
-    let direct = options.jump.is_none();
+    let hops = options.jump.as_ref().map_or(0, |parent| parent.hops + 1);
     let (client, fingerprint, transport) =
         authenticate(endpoint, auth, trust, options, progress).await?;
     progress(ConnectionStage::OpenChannel);
@@ -715,7 +718,8 @@ async fn open_session(
     };
     let client = Arc::new(tokio::sync::RwLock::new(Some(client)));
     let mut session = Session {
-        jump_host: direct.then(|| JumpHost {
+        jump_host: (hops < MAX_JUMP_HOPS).then(|| JumpHost {
+            hops,
             slots: Arc::new(tokio::sync::Semaphore::new(16)),
             client: client.clone(),
             closed: closed_receiver.clone(),
@@ -819,7 +823,7 @@ impl Session {
                 end @ (Some(ChannelMsg::Close) | None) => {
                     // Only the russh task knows why the sender vanished; batching may cancel next().
                     if end.is_none()
-                        && self.jump_host.is_some()
+                        && matches!(self._transport, TransportGuard::Direct { .. })
                         && !self.remote_ended
                         && self.exit_status.is_none()
                     {

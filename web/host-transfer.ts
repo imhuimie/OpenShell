@@ -22,7 +22,7 @@ function valid(value: unknown): value is string {
 }
 
 function profile(item: unknown): Entry | undefined {
-  if (!item || typeof item !== 'object') return;
+  if (!item || typeof item !== 'object' || ('jumpHostId' in item && item.jumpHostId != null)) return;
   const { name, host, port, username, group, tags } = item as Partial<Entry>;
   const address = typeof host === 'string' && staticHost(host);
   if (!valid(name) || !address || !valid(username) || typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535 ||
@@ -185,5 +185,5 @@ export function previewConfig(source: string, existing: HostProfile[]) {
 }
 
 export function exportProfiles(hosts: HostProfile[]) {
-  return JSON.stringify(hosts.map(({ name, host, port, username, group, tags }) => ({ name, host, port, username, group, tags })), null, 2);
+  return JSON.stringify(hosts.filter(h => !h.jumpHostId).map(({ name, host, port, username, group, tags }) => ({ name, host, port, username, group, tags })), null, 2);
 }

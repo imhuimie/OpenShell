@@ -1,6 +1,6 @@
 use crate::{
     bridge::{SavedHostRequest, Sessions},
-    hosts::HostStore,
+    hosts::{HostStore, JumpUse},
     sftp_drop::Drops,
     sftp_local::{LocalRoot, LocalRoots, LocalWriteDir},
 };
@@ -51,9 +51,11 @@ struct Connection {
 }
 
 impl Connection {
-    fn new() -> Self {
+    fn new(parent: Option<&CancellationToken>) -> Self {
         Self {
-            closed: CancellationToken::new(),
+            closed: parent
+                .map(CancellationToken::child_token)
+                .unwrap_or_default(),
             ready: Mutex::new(None),
             operation: Semaphore::new(1),
             transfer: Mutex::new(None),
@@ -67,6 +69,7 @@ impl Connections {
             .lock()
             .unwrap()
             .get(&id)
+            .filter(|connection| !connection.closed.is_cancelled())
             .cloned()
             .ok_or_else(|| CANCELLED.into())
     }
@@ -77,6 +80,7 @@ impl Connections {
 pub(crate) struct ConnectRequest {
     #[serde(flatten)]
     host: SavedHostRequest,
+    jump_session_id: Option<Uuid>,
     confirmed_fingerprint: Option<String>,
 }
 
@@ -97,9 +101,12 @@ pub(crate) async fn sftp_connect(
     request: ConnectRequest,
 ) -> Result<ConnectResult, String> {
     let target = request.host.endpoint()?;
-    let connection = Arc::new(Connection::new());
+    let route = sessions.route(request.jump_session_id, Some(request.host.host_id), &target)?;
+    let connection = Arc::new(Connection::new(route.as_ref().map(|route| &route.stopped)));
+    let (jump, path) = route.map(|route| (route.host, route.path)).unzip();
     {
         let mut entries = state.0.lock().unwrap();
+        entries.retain(|_, entry| !entry.closed.is_cancelled());
         if entries.contains_key(&id) || entries.len() >= MAX_CONNECTIONS {
             return Err("SFTP 会话已存在或打开的连接过多。".into());
         }
@@ -107,11 +114,19 @@ pub(crate) async fn sftp_connect(
     }
     let trust_store = sessions.trust();
     let open = async {
-        let (endpoint, mut auth) = request.host.resolve(hosts.inner().clone(), target).await?;
-        let trust = trust_store
-            .lock()
-            .unwrap()
-            .prepare(&endpoint, request.confirmed_fingerprint.as_deref());
+        let (endpoint, mut auth) = request
+            .host
+            .resolve(
+                hosts.inner().clone(),
+                target,
+                path.clone().map(JumpUse::Sftp),
+            )
+            .await?;
+        let trust = trust_store.lock().unwrap().prepare_via(
+            &endpoint,
+            path.as_ref(),
+            request.confirmed_fingerprint.as_deref(),
+        );
         let trust = match trust {
             Ok(trust) => trust,
             Err(error) => {
@@ -125,13 +140,14 @@ pub(crate) async fn sftp_connect(
                 return Err(error);
             }
         };
-        let client = match sftp::open(endpoint.clone(), auth, trust).await {
+        let client = match sftp::open_via(endpoint.clone(), auth, trust, jump).await {
             Ok(client) => client,
             Err(Error::UnknownHost { fingerprint }) => {
-                trust_store
-                    .lock()
-                    .unwrap()
-                    .challenge(&endpoint, fingerprint.clone());
+                trust_store.lock().unwrap().challenge_via(
+                    &endpoint,
+                    path.as_ref(),
+                    fingerprint.clone(),
+                );
                 return Ok(ConnectResult::UnknownHost { fingerprint });
             }
             Err(Error::HostKeyChanged { expected, actual }) => {
@@ -1562,6 +1578,27 @@ fn suggested_name(name: &str) -> &str {
 mod tests {
     use super::*;
     use std::{cell::RefCell, future::ready};
+
+    #[test]
+    fn jump_disconnect_cancels_only_its_sftp_connections_and_transfers() {
+        let parent = CancellationToken::new();
+        let first = Connection::new(Some(&parent));
+        let second = Arc::new(Connection::new(Some(&parent)));
+        let direct = Connection::new(None);
+        let connections = Connections::default();
+        let id = Uuid::new_v4();
+        connections.0.lock().unwrap().insert(id, second.clone());
+        let transfer = connection_token(&connections, id).unwrap();
+        first.closed.cancel();
+        assert!(!parent.is_cancelled());
+        assert!(!transfer.is_cancelled());
+        assert!(connections.get(id).is_ok());
+        parent.cancel();
+        assert!(transfer.is_cancelled());
+        assert!(copy_connection_closed(Some(&second)));
+        assert!(connections.get(id).is_err());
+        assert!(!direct.closed.is_cancelled());
+    }
 
     #[test]
     fn copy_disconnect_reports_endpoint_and_retryability_to_the_queue() {

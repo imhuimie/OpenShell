@@ -119,6 +119,7 @@ pub(crate) struct SaveHostRequest {
     port: u16,
     username: String,
     auth_method: AuthMethod,
+    jump_host_id: Option<Uuid>,
     credential: CredentialUpdate,
 }
 
@@ -135,6 +136,8 @@ pub(crate) struct HostProfile {
     port: u16,
     username: String,
     auth_method: AuthMethod,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jump_host_id: Option<Uuid>,
     has_stored_credential: bool,
     needs_passphrase: bool,
 }
@@ -165,6 +168,8 @@ struct HostRecord {
     username: String,
     auth_method: AuthMethod,
     #[serde(skip_serializing_if = "Option::is_none")]
+    jump_host_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     credential_ref: Option<Uuid>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     needs_passphrase: bool,
@@ -181,6 +186,7 @@ impl HostRecord {
             port: self.port,
             username: self.username.clone(),
             auth_method: self.auth_method,
+            jump_host_id: self.jump_host_id,
             has_stored_credential: self.credential_ref.is_some(),
             needs_passphrase: self.credential_ref.is_some() && self.needs_passphrase,
         }
@@ -238,6 +244,71 @@ struct HostFile {
     hosts: BTreeMap<Uuid, HostRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cleanup: Vec<CredentialSlot>,
+}
+
+const REQUIRED_JUMP: &str = "请按配置的路径依次连接跳板，再使用最后一级的就绪会话连接。";
+
+pub(crate) enum JumpUse {
+    Terminal(JumpPath),
+    Sftp(JumpPath),
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct JumpPath(Vec<(Option<Uuid>, Endpoint)>);
+
+impl JumpPath {
+    pub(crate) fn endpoints(&self) -> impl Iterator<Item = &Endpoint> {
+        self.0.iter().map(|(_, endpoint)| endpoint)
+    }
+
+    pub(crate) fn is_direct(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn push(&mut self, id: Option<Uuid>, endpoint: Endpoint) -> Result<(), String> {
+        if self.0.len() >= openshell_ssh::MAX_JUMP_HOPS {
+            return Err(format!(
+                "SSH 路径最多允许 {} 个跳板。",
+                openshell_ssh::MAX_JUMP_HOPS
+            ));
+        }
+        self.check_target(id, &endpoint)?;
+        self.0.push((id, endpoint));
+        Ok(())
+    }
+
+    pub(crate) fn check_target(&self, id: Option<Uuid>, target: &Endpoint) -> Result<(), String> {
+        if self.0.iter().any(|(profile, hop)| {
+            (id.is_some() && *profile == id)
+                || (hop.port == target.port
+                    && hop.host.trim_end_matches('.') == target.host.trim_end_matches('.'))
+        }) {
+            return Err("SSH 路径不能循环或重复使用同一地址和端口。".into());
+        }
+        Ok(())
+    }
+}
+
+impl HostFile {
+    fn is_jump(&self, id: Uuid) -> bool {
+        self.hosts
+            .values()
+            .any(|host| host.jump_host_id == Some(id))
+    }
+
+    fn jump_path(&self, id: Uuid, target: &Endpoint, jump_id: Uuid) -> Result<JumpPath, String> {
+        let mut path = JumpPath::default();
+        let mut next = Some(jump_id);
+        while let Some(parent) = next {
+            let jump = self.hosts.get(&parent).ok_or("跳板主机不存在。")?;
+            let endpoint = checked_endpoint(jump.host.clone(), jump.port, jump.username.clone())?;
+            path.push(Some(parent), endpoint)?;
+            next = jump.jump_host_id;
+        }
+        path.check_target(Some(id), target)?;
+        path.0.reverse();
+        Ok(path)
+    }
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -366,12 +437,21 @@ impl HostStore {
         expected_method: AuthMethod,
         supplied: Option<HostCredential>,
         passphrase: Option<Zeroizing<String>>,
+        parent: Option<JumpUse>,
     ) -> Result<(Endpoint, Auth), String> {
         self.run(|store, file| {
             let host = file.hosts.get(&id).ok_or(NO_HOST)?;
             let endpoint = checked_endpoint(host.host.clone(), host.port, host.username.clone())?;
             if &endpoint != expected || host.auth_method != expected_method {
                 return Err(CHANGED_HOST.into());
+            }
+            if let Some(jump_id) = host.jump_host_id {
+                let required = file.jump_path(id, &endpoint, jump_id)?;
+                if !matches!(parent, Some(JumpUse::Terminal(path) | JumpUse::Sftp(path)) if path == required) {
+                    return Err(REQUIRED_JUMP.into());
+                }
+            } else if matches!(parent, Some(JumpUse::Sftp(_))) {
+                return Err("此主机未配置 SFTP 跳板，请刷新主机档案后重新连接。".into());
             }
             let mut secret = if let Some(slot) = host.slot(id) {
                 if supplied.is_some() {
@@ -458,9 +538,20 @@ impl HostStore {
                 port: endpoint.port,
                 username: endpoint.username.clone(),
                 auth_method: request.auth_method,
+                jump_host_id: request.jump_host_id,
                 credential_ref: None,
                 needs_passphrase: false,
             };
+            if file.is_jump(id)
+                && !old.is_some_and(|old| {
+                    old.jump_host_id == host.jump_host_id && old.same_identity(&host)
+                })
+            {
+                return Err("此主机正被用作跳板，请先解除引用再更改连接身份或设置跳板。".into());
+            }
+            if let Some(jump_id) = host.jump_host_id {
+                file.jump_path(id, &endpoint, jump_id)?;
+            }
             let staged = match request.credential {
                 CredentialUpdate::Keep => {
                     if let Some(slot) = old_slot {
@@ -538,6 +629,9 @@ impl HostStore {
 
     fn delete(&self, id: Uuid) -> Result<DeletedHost, String> {
         self.run(|store, mut file| {
+            if file.is_jump(id) {
+                return Err("此主机正被用作跳板，请先解除引用再删除。".into());
+            }
             if let Some(host) = file.hosts.remove(&id) {
                 if let Some(slot) = host.slot(id) {
                     file.cleanup.push(slot);
@@ -745,6 +839,7 @@ mod tests {
             port: 22,
             username: "user".into(),
             auth_method,
+            jump_host_id: None,
             credential,
         }
     }
@@ -790,7 +885,169 @@ mod tests {
             AuthMethod::Password,
             supplied,
             None,
+            None,
         )
+    }
+
+    #[test]
+    fn saved_jump_requires_matching_live_profile_before_keyring_access() {
+        let (_dir, backend, store) = fixture();
+        let mut jump = request(None, AuthMethod::Password, CredentialUpdate::Clear);
+        jump.host = "jump.test".into();
+        let jump_id = store.save(jump).unwrap().profile.id;
+        let mut target = request(None, AuthMethod::Password, replacement("test"));
+        target.jump_host_id = Some(jump_id);
+        let profile = store.save(target).unwrap().profile;
+        assert_eq!(
+            serde_json::to_value(&profile).unwrap()["jumpHostId"],
+            jump_id.to_string()
+        );
+        let id = profile.id;
+        let connect = |parent: Option<&JumpPath>| {
+            store.resolve(
+                id,
+                &endpoint("example.test", "user"),
+                AuthMethod::Password,
+                None,
+                None,
+                parent.cloned().map(JumpUse::Terminal),
+            )
+        };
+        let live = JumpPath(vec![(Some(jump_id), endpoint("jump.test", "user"))]);
+        backend.0.lock().unwrap().unavailable = true;
+        for parent in [
+            None,
+            Some(JumpPath(vec![(
+                Some(Uuid::new_v4()),
+                endpoint("jump.test", "user"),
+            )])),
+            Some(JumpPath(vec![(
+                Some(jump_id),
+                endpoint("jump.test", "other"),
+            )])),
+        ] {
+            assert_eq!(
+                connect(parent.as_ref()).err().as_deref(),
+                Some(REQUIRED_JUMP)
+            );
+        }
+        backend.0.lock().unwrap().unavailable = false;
+        assert!(connect(Some(&live)).is_ok());
+        store
+            .save(request(
+                Some(id),
+                AuthMethod::Password,
+                CredentialUpdate::Keep,
+            ))
+            .unwrap();
+        assert!(connect(None).is_ok());
+        assert!(connect(Some(&live)).is_ok());
+        backend.0.lock().unwrap().unavailable = true;
+        let stale = store.resolve(
+            id,
+            &endpoint("example.test", "user"),
+            AuthMethod::Password,
+            None,
+            None,
+            Some(JumpUse::Sftp(live)),
+        );
+        assert!(stale.err().unwrap().contains("未配置 SFTP 跳板"));
+        backend.0.lock().unwrap().unavailable = false;
+        assert!(store.delete(jump_id).is_ok());
+    }
+
+    #[test]
+    fn saved_chain_requires_every_live_hop_in_order_before_credentials() {
+        let (dir, backend, store) = fixture();
+        let mut parent = None;
+        let mut path = JumpPath::default();
+        for host in ["first.test", "last.test"] {
+            let mut hop = request(None, AuthMethod::Password, CredentialUpdate::Clear);
+            hop.host = host.into();
+            hop.jump_host_id = parent;
+            parent = Some(store.save(hop).unwrap().profile.id);
+            path.push(parent, endpoint(host, "user")).unwrap();
+        }
+        let mut target = request(None, AuthMethod::Password, replacement("test"));
+        target.jump_host_id = parent;
+        let id = store.save(target).unwrap().profile.id;
+        let reopened =
+            HostStore::with_backend(dir.path().join("hosts.json"), Box::new(backend.clone()));
+        let connect = |route: &JumpPath| {
+            reopened.resolve(
+                id,
+                &endpoint("example.test", "user"),
+                AuthMethod::Password,
+                None,
+                None,
+                Some(JumpUse::Sftp(route.clone())),
+            )
+        };
+        backend.0.lock().unwrap().unavailable = true;
+        let mut wrong_id = path.clone();
+        wrong_id.0[0].0 = None;
+        let mut stale = path.clone();
+        stale.0[0].1.username = "other".into();
+        let mut reversed = path.clone();
+        reversed.0.reverse();
+        for wrong in [wrong_id, stale, reversed, JumpPath(path.0[1..].to_vec())] {
+            assert_eq!(connect(&wrong).err().as_deref(), Some(REQUIRED_JUMP));
+        }
+        backend.0.lock().unwrap().unavailable = false;
+        assert!(connect(&path).is_ok());
+        assert!(path
+            .check_target(None, &endpoint("first.test.", "other"))
+            .is_err());
+        assert!(path
+            .check_target(parent, &endpoint("new.test", "user"))
+            .is_err());
+    }
+
+    #[test]
+    fn jump_references_require_distinct_hosts_and_protect_identity() {
+        let (_dir, _, store) = fixture();
+        let jump = save_password(&store, None, "test").profile.id;
+        let via = |id, host: &str, parent| {
+            let mut req = request(id, AuthMethod::Password, CredentialUpdate::Clear);
+            req.host = host.into();
+            req.jump_host_id = Some(parent);
+            store.save(req)
+        };
+        assert!(via(Some(jump), "other.test", jump).is_err());
+        assert!(via(None, "example.test.", jump).is_err());
+        assert!(via(None, "other.test", Uuid::new_v4()).is_err());
+        let target = via(None, "other.test", jump).unwrap().profile.id;
+        let third = via(None, "third.test", target).unwrap().profile.id;
+        assert!(via(None, "example.test.", third).is_err());
+        assert!(via(Some(target), "other.test", jump).is_ok());
+        assert!(via(Some(target), "other.test", third).is_err());
+        let fourth = via(None, "fourth.test", third).unwrap().profile.id;
+        let fifth = via(None, "fifth.test", fourth).unwrap().profile.id;
+        assert!(via(None, "sixth.test", fifth).is_err());
+        assert!(store.delete(target).is_err());
+        assert!(via(Some(jump), "example.test", target).is_err());
+        assert!(store.delete(jump).is_err());
+        let mut edit = request(Some(jump), AuthMethod::Password, CredentialUpdate::Clear);
+        edit.username = "other".into();
+        assert!(store.save(edit).is_err());
+        assert!(resolve(&store, jump, None).is_ok());
+    }
+
+    #[test]
+    fn cyclic_or_missing_ancestor_on_disk_cannot_be_used() {
+        let (_dir, _, store) = fixture();
+        let root = save_password(&store, None, "test").profile.id;
+        let mut middle = request(None, AuthMethod::Password, CredentialUpdate::Clear);
+        middle.host = "middle.test".into();
+        middle.jump_host_id = Some(root);
+        let last = store.save(middle).unwrap().profile.id;
+        let mut file = store.0.read().unwrap();
+        let target = endpoint("target.test", "user");
+        let id = Uuid::new_v4();
+        file.hosts.get_mut(&root).unwrap().jump_host_id = Some(last);
+        assert!(file.jump_path(id, &target, last).is_err());
+        file.hosts.remove(&root);
+        assert!(file.jump_path(id, &target, last).is_err());
     }
 
     #[test]
@@ -1008,7 +1265,7 @@ mod tests {
             if endpoint.host == "example.test" && endpoint.port == 22 && endpoint.username == "user" && value == "pw-marker1")
         );
         assert!(
-            matches!(store.resolve(key_id, &endpoint("example.test", "user"), AuthMethod::PrivateKey, None, None), Ok((_, Auth::PrivateKey { key, passphrase }))
+            matches!(store.resolve(key_id, &endpoint("example.test", "user"), AuthMethod::PrivateKey, None, None, None), Ok((_, Auth::PrivateKey { key, passphrase }))
             if key == "private-key-marker2\n" && passphrase.as_deref() == Some("passphrase-marker3"))
         );
     }
@@ -1058,6 +1315,7 @@ mod tests {
                     AuthMethod::PrivateKey,
                     None,
                     value.map(|value| Zeroizing::new(value.to_owned())),
+                    None,
                 )
             };
             assert_eq!(connect(None).is_ok(), remembered);
@@ -1145,7 +1403,7 @@ mod tests {
         assert!(backend.0.lock().unwrap().entries.is_empty());
         let expected = endpoint("elsewhere.test", "user");
         assert!(store
-            .resolve(id, &expected, AuthMethod::PrivateKey, None, None)
+            .resolve(id, &expected, AuthMethod::PrivateKey, None, None, None)
             .is_err());
         assert!(store
             .resolve(
@@ -1153,6 +1411,7 @@ mod tests {
                 &expected,
                 AuthMethod::PrivateKey,
                 Some(password("wrong-type")),
+                None,
                 None
             )
             .is_err());
@@ -1161,7 +1420,7 @@ mod tests {
             passphrase: None,
         };
         assert!(
-            matches!(store.resolve(id, &expected, AuthMethod::PrivateKey, Some(temporary), None), Ok((endpoint, Auth::PrivateKey { key, .. }))
+            matches!(store.resolve(id, &expected, AuthMethod::PrivateKey, Some(temporary), None, None), Ok((endpoint, Auth::PrivateKey { key, .. }))
             if endpoint.host == "elsewhere.test" && key == "one-time-key")
         );
         assert!(backend.0.lock().unwrap().entries.is_empty());
@@ -1198,6 +1457,7 @@ mod tests {
                     &endpoint("example.test", "somebody-else"),
                     AuthMethod::Password,
                     None,
+                    None,
                     None
                 )
                 .err()
@@ -1214,7 +1474,7 @@ mod tests {
         backend.0.lock().unwrap().unavailable = true;
         assert_eq!(
             store
-                .resolve(id, &before, AuthMethod::PrivateKey, None, None)
+                .resolve(id, &before, AuthMethod::PrivateKey, None, None, None)
                 .err()
                 .as_deref(),
             Some(CHANGED_HOST)
@@ -1229,6 +1489,7 @@ mod tests {
                     &before,
                     AuthMethod::Password,
                     Some(password("for-old-target")),
+                    None,
                     None
                 )
                 .err()
@@ -1237,7 +1498,7 @@ mod tests {
         );
         let current = endpoint("elsewhere.test", "user");
         assert!(
-            matches!(store.resolve(id, &current, AuthMethod::Password, Some(password("for-current-target")), None),
+            matches!(store.resolve(id, &current, AuthMethod::Password, Some(password("for-current-target")), None, None),
             Ok((_, Auth::Password(value))) if value == "for-current-target")
         );
     }

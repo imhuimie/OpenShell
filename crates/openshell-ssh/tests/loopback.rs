@@ -1402,7 +1402,7 @@ async fn jump_verifies_and_authenticates_target_and_releases_only_child() {
         ]
     );
     assert_eq!(child.fingerprint(), target.fingerprint);
-    assert!(child.jump_host().is_none());
+    assert!(child.jump_host().is_some());
     gateway.event(Event::JumpOpening).await;
     target.initialized(3).await;
     output(&mut child, b"ready").await;
@@ -1438,14 +1438,279 @@ async fn jump_verifies_and_authenticates_target_and_releases_only_child() {
     assert_eq!(stale.err(), Some(Error::SessionClosed));
 }
 
+async fn through(parent: &Session, target: &mut Server) -> Session {
+    let mut endpoint = target.endpoint.clone();
+    endpoint.host = "target.invalid".into();
+    let mut session = within(open_with_progress(
+        endpoint,
+        password(),
+        SIZE,
+        HostTrust::Known(target.fingerprint.clone()),
+        openshell_ssh::SessionOptions {
+            jump: Some(parent.jump_host().unwrap()),
+            ..Default::default()
+        },
+        |_| {},
+    ))
+    .await
+    .unwrap();
+    target.initialized(0).await;
+    assert_eq!(session.fingerprint(), target.fingerprint);
+    output(&mut session, b"ready").await;
+    session
+}
+
+#[tokio::test]
+async fn sftp_jump_checks_target_key_and_cancels_only_child() {
+    let mut target = Server::start(Shell::Echo, None).await;
+    let mut gateway = Server::start(Shell::Jump(target.endpoint.port), None).await;
+    let mut root = Server::start(Shell::Jump(gateway.endpoint.port), None).await;
+    let mut direct = root.known().await;
+    root.initialized(0).await;
+    output(&mut direct, b"ready").await;
+    let mut parent = through(&direct, &mut gateway).await;
+    root.event(Event::JumpOpening).await;
+    let jump = parent.jump_host().unwrap();
+    let mut endpoint = target.endpoint.clone();
+    endpoint.host = "target.invalid".into();
+    let result = within(sftp::open_via(
+        endpoint.clone(),
+        password(),
+        HostTrust::Known(gateway.fingerprint.clone()),
+        Some(jump.clone()),
+    ))
+    .await;
+    assert_eq!(
+        result.err(),
+        Some(Error::HostKeyChanged {
+            expected: gateway.fingerprint.clone(),
+            actual: target.fingerprint.clone(),
+        })
+    );
+    target.event(Event::Disconnected(0)).await;
+    gateway.event(Event::JumpOpening).await;
+    gateway.event(Event::JumpClosed).await;
+
+    let trust = HostTrust::Known(target.fingerprint.clone());
+    let refused = within(sftp::open_via(
+        target.endpoint.clone(),
+        password(),
+        trust.clone(),
+        Some(jump.clone()),
+    ))
+    .await;
+    assert_eq!(refused.err(), Some(Error::ChannelOpenFailed));
+    gateway.event(Event::JumpOpening).await;
+    endpoint.host = "delayed.invalid".into();
+    let opening = tokio::spawn(sftp::open_via(endpoint, password(), trust, Some(jump)));
+    gateway.event(Event::JumpOpening).await;
+    opening.abort();
+    assert!(opening.await.err().unwrap().is_cancelled());
+    gateway.open_gate.take().unwrap().send(()).unwrap();
+    gateway.event(Event::JumpClosed).await;
+    parent.write(b"alive").await.unwrap();
+    output(&mut parent, b"alive!").await;
+    within(parent.close()).await;
+    root.event(Event::JumpClosed).await;
+    within(direct.close()).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires the OpenSSH sftp-server executable"]
+async fn real_openssh_sftp_jump_round_trip_and_parent_disconnect() {
+    let executable = std::env::var_os("OPENSHELL_TEST_SFTP_SERVER")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/usr/lib/openssh/sftp-server".into());
+    assert!(executable.is_absolute() && executable.is_file());
+    let mut target = Server::start_with_subsystem(Shell::Echo, None, Some(executable)).await;
+    let mut gateway = Server::start(Shell::Jump(target.endpoint.port), None).await;
+    let mut root = Server::start(Shell::Jump(gateway.endpoint.port), None).await;
+    let mut direct = root.known().await;
+    root.initialized(0).await;
+    output(&mut direct, b"ready").await;
+    let mut parent = through(&direct, &mut gateway).await;
+    root.event(Event::JumpOpening).await;
+    let mut endpoint = target.endpoint.clone();
+    endpoint.host = "target.invalid".into();
+    let trust = HostTrust::Known(target.fingerprint.clone());
+    let jump = parent.jump_host().unwrap();
+    let open_files = || {
+        sftp::open_via(
+            endpoint.clone(),
+            password(),
+            trust.clone(),
+            Some(jump.clone()),
+        )
+    };
+    let client = within(open_files()).await.unwrap();
+    gateway.event(Event::JumpOpening).await;
+    target.event(Event::Auth(0)).await;
+    target.event(Event::Sftp(0)).await;
+    let local = within(sftp::open(
+        target.endpoint.clone(),
+        password(),
+        trust.clone(),
+    ))
+    .await
+    .unwrap();
+    target.event(Event::Auth(1)).await;
+    target.event(Event::Sftp(1)).await;
+    assert!(client.same_server(&local) && local.same_server(&client));
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().to_str().unwrap();
+    let bytes = b"jump upload\0download";
+    assert!(
+        within(client.upload(
+            path,
+            "file",
+            ".part",
+            &bytes[..],
+            bytes.len() as u64,
+            std::future::pending(),
+            |_| Ok(())
+        ))
+        .await
+        .unwrap()
+    );
+    let remote = within(client.open_file(folder.path().join("file").to_str().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(
+        within(client.read_chunk(&remote, 0))
+            .await
+            .unwrap()
+            .unwrap(),
+        bytes
+    );
+    within(client.close_file(remote)).await.unwrap();
+    drop(client);
+    gateway.event(Event::JumpClosed).await;
+    target.event(Event::Disconnected(0)).await;
+    parent.write(b"alive").await.unwrap();
+    output(&mut parent, b"alive!").await;
+
+    let client = within(open_files()).await.unwrap();
+    gateway.event(Event::JumpOpening).await;
+    target.event(Event::Auth(2)).await;
+    target.event(Event::Sftp(2)).await;
+    let written = tokio::sync::Notify::new();
+    let disconnected = tokio::sync::Notify::new();
+    let upload = client.upload_chunks(
+        path,
+        "interrupted",
+        ".interrupted.part",
+        None,
+        disconnected.notified(),
+        |offset| async move {
+            if offset == 0 {
+                return Ok(Some(vec![42; 32 * 1024]));
+            }
+            std::future::pending().await
+        },
+        |_| {
+            written.notify_one();
+            Ok(())
+        },
+        false,
+        std::future::ready(Ok(())),
+    );
+    let interrupt = async {
+        written.notified().await;
+        parent.close().await;
+        root.event(Event::JumpClosed).await;
+        target.event(Event::Disconnected(2)).await;
+        while !client.is_closed() {
+            tokio::task::yield_now().await;
+        }
+        disconnected.notify_one();
+    };
+    let (result, ()) = within(async { tokio::join!(upload, interrupt) }).await;
+    let error = result.unwrap_err();
+    assert!(!error.cleaned_before_publish);
+    assert!(error.message.contains(".interrupted.part"));
+    assert!(!folder.path().join("interrupted").exists());
+    assert!(
+        within(local.list(path))
+            .await
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| entry.name == "file")
+    );
+    direct.write(b"root").await.unwrap();
+    output(&mut direct, b"root!").await;
+    within(direct.close()).await;
+}
+
+#[tokio::test]
+async fn jump_four_hops_round_trip_and_disconnect_on_root_tcp_loss() {
+    assert_eq!(openshell_ssh::MAX_JUMP_HOPS, 4);
+    let mut servers = vec![Server::start(Shell::Echo, None).await];
+    for _ in 0..openshell_ssh::MAX_JUMP_HOPS {
+        let port = servers.last().unwrap().endpoint.port;
+        servers.push(Server::start(Shell::Jump(port), None).await);
+    }
+    servers.reverse();
+    let (mut root, relay) = connect_via_relay(&servers[0]).await;
+    servers[0].initialized(0).await;
+    output(&mut root, b"ready").await;
+    let mut sessions = vec![root];
+    for i in 1..servers.len() {
+        let child = through(&sessions[i - 1], &mut servers[i]).await;
+        servers[i - 1].event(Event::JumpOpening).await;
+        sessions.push(child);
+    }
+    let target = sessions.last_mut().unwrap();
+    assert!(target.jump_host().is_none());
+    target.write(b"nested").await.unwrap();
+    output(target, b"nested!").await;
+    relay.abort();
+    assert_eq!(
+        within(sessions[0].next()).await,
+        Err(Error::NetworkInterrupted)
+    );
+    for session in &mut sessions[1..] {
+        assert_eq!(next(session).await, SessionEvent::Closed(None));
+        assert!(session.jump_host().is_none());
+    }
+    for server in &mut servers {
+        server.event(Event::Disconnected(0)).await;
+    }
+}
+
+#[tokio::test]
+async fn jump_closing_middle_releases_downstream_but_preserves_root() {
+    let mut target = Server::start(Shell::Echo, None).await;
+    let mut middle = Server::start(Shell::Jump(target.endpoint.port), None).await;
+    let mut root = Server::start(Shell::Jump(middle.endpoint.port), None).await;
+    let mut direct = root.known().await;
+    root.initialized(0).await;
+    output(&mut direct, b"ready").await;
+    let parent = through(&direct, &mut middle).await;
+    root.event(Event::JumpOpening).await;
+    let mut child = through(&parent, &mut target).await;
+    middle.event(Event::JumpOpening).await;
+    within(parent.close()).await;
+    assert_eq!(next(&mut child).await, SessionEvent::Closed(None));
+    target.event(Event::Disconnected(0)).await;
+    root.event(Event::JumpClosed).await;
+    direct.write(b"root").await.unwrap();
+    output(&mut direct, b"root!").await;
+    within(direct.close()).await;
+}
+
 #[tokio::test]
 async fn jump_refusal_never_dials_directly_and_cancel_closes_late_confirmation() {
     let target = Server::start(Shell::Echo, None).await;
     let mut gateway = Server::start(Shell::Jump(target.endpoint.port), None).await;
-    let mut parent = gateway.known().await;
-    gateway.initialized(0).await;
+    let mut root = Server::start(Shell::Jump(gateway.endpoint.port), None).await;
+    let mut direct = root.known().await;
+    root.initialized(0).await;
+    let mut parent = through(&direct, &mut gateway).await;
+    root.event(Event::JumpOpening).await;
     let options = openshell_ssh::SessionOptions {
-        jump: parent.jump_host(),
+        jump: Some(parent.jump_host().unwrap()),
         ..Default::default()
     };
     let trust = HostTrust::Known(target.fingerprint.clone());
@@ -1477,10 +1742,14 @@ async fn jump_refusal_never_dials_directly_and_cancel_closes_late_confirmation()
     assert!(opening.await.err().unwrap().is_cancelled());
     gateway.open_gate.take().unwrap().send(()).unwrap();
     gateway.event(Event::JumpClosed).await;
-    output(&mut parent, b"ready").await;
     parent.write(b"still alive").await.unwrap();
     output(&mut parent, b"still alive!").await;
     within(parent.close()).await;
+    root.event(Event::JumpClosed).await;
+    output(&mut direct, b"ready").await;
+    direct.write(b"root").await.unwrap();
+    output(&mut direct, b"root!").await;
+    within(direct.close()).await;
 }
 
 #[tokio::test]
@@ -1754,25 +2023,30 @@ async fn server_must_confirm_both_requests() {
     }
 }
 
+async fn connect_via_relay(server: &Server) -> (Session, JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mut endpoint = server.endpoint.clone();
+    endpoint.port = listener.local_addr().unwrap().port();
+    let port = server.endpoint.port;
+    let relay = tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut target = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+    });
+    let trust = HostTrust::Known(server.fingerprint.clone());
+    let session = within(open(endpoint, password(), SIZE, trust))
+        .await
+        .unwrap();
+    (session, relay)
+}
+
 #[tokio::test]
 async fn retryable_only_when_tcp_breaks_without_a_remote_exit() {
     for remote_exit in [false, true] {
         let server = Server::start(Shell::Echo, None).await;
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let mut endpoint = server.endpoint.clone();
-        endpoint.port = listener.local_addr().unwrap().port();
-        let port = server.endpoint.port;
-        let relay = tokio::spawn(async move {
-            let (mut client, _) = listener.accept().await.unwrap();
-            let mut target = tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .unwrap();
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
-        });
-        let trust = HostTrust::Known(server.fingerprint.clone());
-        let mut session = within(open(endpoint, password(), SIZE, trust))
-            .await
-            .unwrap();
+        let (mut session, relay) = connect_via_relay(&server).await;
         output(&mut session, b"ready").await;
         if remote_exit {
             session.write(b"exit-status").await.unwrap();

@@ -3,10 +3,15 @@ import { WorkspaceDialog } from './command-palette';
 import { useEffect, useEffectEvent, useImperativeHandle, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type Ref } from 'react';
 import { createPortal } from 'react-dom';
 import { CredentialFields, credentialLoader } from './credentials';
-import { addressLabel, errorMessage, type HostProfile } from './hosts';
+import { addressLabel, errorMessage, jumpPath, type HostList, type HostProfile } from './hosts';
 import { Icon } from './icons';
 import { defaultDirectory, saveDirectory } from './sftp-directory';
-import type { Auth } from './session';
+import type { Auth, JumpSession } from './session';
+
+type Routes = {
+  hostList: HostList;
+  jumpOptions: (host: HostProfile) => { gateway: string; jumpSessions: (JumpSession & { number: number })[] };
+};
 
 type Side = 'left' | 'right';
 type Entry = { name: string; kind: 'directory' | 'file' | 'other'; size: number | null; modified: number | null; hidden?: boolean; symlink?: boolean; permissions?: number | null };
@@ -20,9 +25,9 @@ type Credentials = { loadAuth: () => Promise<Auth | null>; passphrase?: string }
 type Status =
   | { type: 'idle' | 'connecting' | 'ready' | 'closing' | 'cancelled' | 'disconnected' }
   | { type: 'error' | 'closeFailed'; message: string }
-  | (Extract<ConnectResult, { type: 'unknownHost' }> & { credentials: Credentials })
+  | (Extract<ConnectResult, { type: 'unknownHost' }> & { credentials: Credentials; jumpSessionId?: string })
   | Extract<ConnectResult, { type: 'hostKeyChanged' }>;
-type Connection = { id: string; issued: boolean } & ({ type: 'remote'; hostIdentity: string } | { type: 'local' });
+type Connection = { id: string; issued: boolean } & ({ type: 'remote'; hostIdentity: string; jumpSessionId?: string } | { type: 'local' });
 type Endpoint = Pick<Connection, 'type' | 'id'> & { path: string };
 type Location = { endpoint: Endpoint; side: Side; label: string; hostIdentity?: string };
 type CopySource = { location: Location; names: string[] };
@@ -153,7 +158,7 @@ function retryCopy(job: Job, locations: Partial<Record<Side, Location>>): JobReq
   if (source && target) return { ...request, source, target, conflict: 'ask' };
 }
 
-export function SftpWorkspace({ active, desktop, openHosts, ref }: {
+export function SftpWorkspace({ active, desktop, openHosts, ref, ...routes }: Routes & {
   active: boolean; desktop: boolean; openHosts: () => void; ref: Ref<SftpWorkspaceHandle>;
 }) {
   const left = useRef<PaneHandle>(null);
@@ -518,7 +523,7 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
           const locked = queue.some((job) => (job.state === 'running' || job.state === 'cancelling') && touches(job.request, side));
           const reserved = queue.some((job) => waiting(job) && touches(job.request, side));
           const available = !!other && (!location || !matches(other.endpoint, location.endpoint));
-          return <SftpPane key={side} ref={panes[side]} side={side} active={active} nativeOver={dropSide === side} dropEnabled={dropEnabled} openHosts={openHosts} publish={publish}
+          return <SftpPane {...routes} key={side} ref={panes[side]} side={side} active={active} nativeOver={dropSide === side} dropEnabled={dropEnabled} openHosts={openHosts} publish={publish}
             beginWork={beginWork} reservePicker={reservePicker} locked={locked} reserved={reserved}
             isReserved={() => liveQueue.current.some((job) => waiting(job) && touches(job.request, side))}
             canCopy={available && !!location} copy={copy} addJobs={addJobs} trackEdit={trackEdit} location={location}
@@ -721,7 +726,7 @@ function TransferRow({ job, canRetry, retry, cancel, resolve }: {
   </li>;
 }
 
-function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publish, beginWork, reservePicker, locked, reserved, isReserved, canCopy, copy, addJobs, trackEdit, location, drag, startDrag }: {
+function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publish, beginWork, reservePicker, locked, reserved, isReserved, canCopy, copy, addJobs, trackEdit, location, drag, startDrag, hostList, jumpOptions }: Routes & {
   side: Side; active: boolean; nativeOver: boolean; dropEnabled: boolean; openHosts: () => void; ref: Ref<PaneHandle>;
   publish: (side: Side, location: Location | undefined) => void; beginWork: (side: Side) => (() => void) | undefined;
   reservePicker: () => (() => void) | undefined; locked: boolean; reserved: boolean; isReserved: () => boolean;
@@ -750,9 +755,7 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
   const [cursor, setCursor] = useState<string>();
   const anchor = useRef<string | undefined>(undefined);
   const [chooser, setChooser] = useState(false);
-  const [hosts, setHosts] = useState<HostProfile[]>([]);
-  const [loadingHosts, setLoadingHosts] = useState(false);
-  const [hostError, setHostError] = useState('');
+  const { hosts, loading: loadingHosts, loadError: hostError, load: loadHosts } = hostList;
   const [hostQuery, setHostQuery] = useState('');
   const [localError, setLocalError] = useState('');
   const [pickingLocal, setPickingLocal] = useState(false);
@@ -779,6 +782,24 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
   const menuPanel = useRef<HTMLDivElement>(null);
   const prefix = `sftp-${side}`;
   const sideLabel = sides[side];
+  const [selectedJump, setSelectedJump] = useState('');
+  const profile = host && hosts.find(item => item.id === host.id);
+  const stale = !!host && (!profile || host.host !== profile.host || host.port !== profile.port || host.username !== profile.username
+    || host.authMethod !== profile.authMethod || host.jumpHostId !== profile.jumpHostId);
+  const { gateway, jumpSessions } = host?.jumpHostId ? jumpOptions(host) : { gateway: '', jumpSessions: [] };
+  const jump = jumpSessions.length === 1 ? jumpSessions[0] : jumpSessions.find(item => item.sessionId === selectedJump);
+  const current = connection.current;
+  const boundId = status.type === 'unknownHost' ? status.jumpSessionId : current?.type === 'remote' ? current.jumpSessionId : undefined;
+  const bound = jumpSessions.find(item => item.sessionId === boundId);
+  const invalidRoute = stale || (!!boundId && !bound);
+  const routeError = stale ? '主机配置已变化，请重新选择主机。' : '原 SSH 跳板已失效，请核对路径后重新连接。';
+
+  useEffect(() => {
+    if (selectedJump && !jumpSessions.some(item => item.sessionId === selectedJump)) setSelectedJump('');
+    if (!invalidRoute || status.type === 'closeFailed') return;
+    if (current?.type === 'remote' && current === connection.current) connectionLost(current, `${closedConnection}${routeError}`);
+    else if (status.type === 'unknownHost') setStatus({ type: 'error', message: routeError });
+  }, [invalidRoute, current, status.type, routeError, selectedJump, jumpSessions]);
 
   useEffect(() => {
     mounted.current = true;
@@ -825,6 +846,7 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
   function selectHost(profile: HostProfile) {
     clearDirectory();
     setHost(profile);
+    setSelectedJump('');
     setNextHost(undefined);
     setChooser(false);
     setLocalError('');
@@ -835,7 +857,7 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
 
   function openHost(profile: HostProfile) {
     if (host?.id === profile.id && host.host === profile.host && host.port === profile.port && host.username === profile.username
-      && host.authMethod === profile.authMethod && (connection.current || status.type === 'unknownHost')) {
+      && host.authMethod === profile.authMethod && host.jumpHostId === profile.jumpHostId && (connection.current || status.type === 'unknownHost')) {
       setNextHost(undefined);
       setChooser(false);
       focus(heading.current);
@@ -896,15 +918,6 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
 
   function dismissMenu() { setMenu(undefined); }
 
-  async function loadHosts() {
-    if (loadingHosts) return;
-    setLoadingHosts(true);
-    setHostError('');
-    try { setHosts(await invoke<HostProfile[]>('hosts_list')); }
-    catch (error) { setHostError(errorMessage(error, '无法加载已保存的主机。')); }
-    finally { setLoadingHosts(false); }
-  }
-
   function toggleChooser() {
     if (chooser) { setChooser(false); return; }
     setChooser(true);
@@ -926,9 +939,13 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
   }
 
   async function connect(profile: HostProfile, credentials: Credentials, confirmedFingerprint: string | null = null) {
-    if (connection.current || pickingLocal) return;
+    const route = status.type === 'unknownHost' ? bound : jump;
+    if (connection.current || pickingLocal || invalidRoute || (profile.jumpHostId && !route)) return;
     const { id: hostId, host, port, username, authMethod } = profile;
-    const current: Connection = { id: crypto.randomUUID(), type: 'remote', issued: false, hostIdentity: JSON.stringify([hostId, host, port, username]) };
+    const jumpSessionId = route?.sessionId;
+    const hops = route?.hops.map(hop => [hop.hostId, hop.host, hop.port, hop.username]);
+    const current: Connection = { id: crypto.randomUUID(), type: 'remote', issued: false, jumpSessionId,
+      hostIdentity: JSON.stringify([hostId, host, port, username, hops]) };
     connection.current = current;
     setStatus({ type: 'connecting' });
     const isCurrent = () => connection.current === current;
@@ -937,7 +954,8 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
       if (!isCurrent()) return;
       current.issued = true;
       const reply = await invoke<ConnectResult>('sftp_connect', {
-        id: current.id, request: { hostId, host, port, username, authMethod, auth, passphrase: credentials.passphrase, confirmedFingerprint },
+        id: current.id, request: { hostId, host, port, username, authMethod, auth, passphrase: credentials.passphrase, confirmedFingerprint,
+          ...(jumpSessionId ? { jumpSessionId } : {}) },
       });
       if (!isCurrent()) {
         if (reply.type === 'ready') void closeConnection(current).catch(() => {});
@@ -945,7 +963,7 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
       }
       if (reply.type === 'ready') {
         setSecretVersion((value) => value + 1);
-        const path = await defaultDirectory(profile);
+        const path = await defaultDirectory(profile, jumpPath(hosts, profile.jumpHostId, profile));
         if (!isCurrent()) return;
         let initial = reply.directory;
         if (path && path !== initial.path) {
@@ -960,7 +978,7 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
         setRoot(reply.directory.path);
       } else {
         connection.current = undefined;
-        if (reply.type === 'unknownHost') setStatus({ ...reply, credentials });
+        if (reply.type === 'unknownHost') setStatus({ ...reply, credentials, jumpSessionId });
         else {
           setSecretVersion((value) => value + 1);
           setStatus(reply);
@@ -1060,7 +1078,7 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
     connection.current = undefined;
     clearDirectory();
     setStatus({ type: 'error', message: error });
-    void closeConnection(current).catch(() => {});
+    if (current.issued) void closeConnection(current).catch(() => {});
     return true;
   }
 
@@ -1195,10 +1213,10 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
         for (const target of edit.names) {
           try { await invoke(command(current, 'delete'), { ...args, name: target }); count += 1; }
           catch (error) {
-            if (!mounted.current || connectionLost(current, error)) return;
+            if (connection.current !== current || connectionLost(current, error)) return;
             failures.push(`${target}：${errorMessage(error, '无法删除')}`);
           }
-          if (!mounted.current) return;
+          if (connection.current !== current) return;
         }
         changed = count > 0;
         setEditNotice(`${count ? `已删除 ${count} 项。` : ''}${failures.length ? `未删除 ${failures.length} 项：${failures.join('；')}` : ''}`);
@@ -1206,13 +1224,13 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
       } else {
         if (edit.type === 'create') await invoke(command(current, 'create_directory'), { ...args, name });
         else await invoke(command(current, 'rename'), { ...args, name: edit.name, newName: name });
-        if (!mounted.current) return;
+        if (connection.current !== current) return;
         changed = true;
         setEditNotice(edit.type === 'create' ? `已新建文件夹：${name}` : `已重命名为：${name}`);
         closeEdit();
       }
     } catch (error) {
-      if (mounted.current && !connectionLost(current, error)) {
+      if (connection.current === current && !connectionLost(current, error)) {
         if (edit.type === 'delete' && edit.preview) setEdit({ ...edit, preview: undefined });
         setEditError(errorMessage(error, '无法保存目录更改，请重试。'));
       }
@@ -1384,7 +1402,7 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
         {loadingHosts ? <p className="hint" role="status">正在加载已保存主机…</p> : hostError ? <p className="field-error" role="alert">{hostError}</p>
           : chosenHosts.length ? <ul className="sftp-host-options">{chosenHosts.map((profile) => <li key={profile.id}>
             <button type="button" disabled={pickingLocal} onClick={() => openHost(profile)}><Icon name="server" /><span><strong><bdi>{profile.name}</bdi></strong>
-              <small><bdi>{profile.username}@{addressLabel(profile)}</bdi></small></span></button>
+              <small><bdi>{profile.username}@{addressLabel(profile)}</bdi>{profile.jumpHostId && ' · 需跳板，无法直连'}</small></span></button>
           </li>)}</ul> : <p className="hint">{hosts.length ? '没有匹配的主机。' : '暂无已保存主机。'}</p>}
         <div className="sftp-chooser-footer"><button className="tool-button" type="button" disabled={pickingLocal} onClick={openHosts}>管理主机</button>
           {connection.current && <button className="tool-button" type="button" title={reserved ? '请先完成或取消相关传输' : undefined}
@@ -1401,22 +1419,31 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
           <button className="button secondary small" type="button" disabled={status.type === 'closing'} onClick={() => { setNextHost(undefined); focus(chooserButton.current); }}>保留当前位置</button>
         </div>
       </section>}
-      {host && !directory && !connectionBusy && status.type !== 'unknownHost' && !nextHost && <form className="drawer-section sftp-connection" key={`${host.id}-${secretVersion}`} ref={connectForm} onSubmit={submit}>
+      {host?.jumpHostId && !nextHost && <p className="sftp-route">经 SSH 跳板{bound && `（标签 ${bound.number}）`}：<bdi>{gateway} → {host.username}@{addressLabel(host)}</bdi></p>}
+      {stale && !nextHost && <p className="notice warning sftp-pane-notice" role="alert">{routeError}</p>}
+      {host && !stale && !directory && !connectionBusy && status.type !== 'unknownHost' && !nextHost && <form className="drawer-section sftp-connection" key={`${host.id}-${secretVersion}`} ref={connectForm} onSubmit={submit}>
         <fieldset className="form-fields" disabled={pickingLocal || !!chooser}>
           <legend className="section-title">SFTP 凭据</legend>
+          {host.jumpHostId && <>
+            <label>SSH 跳板<select value={jump?.sessionId ?? ''} disabled={!jumpSessions.length} onChange={event => setSelectedJump(event.target.value)}>
+              {!jump && <option value="" disabled>{jumpSessions.length ? '请选择已就绪标签' : '暂无匹配标签'}</option>}
+              {jumpSessions.map(item => <option key={item.sessionId} value={item.sessionId}>标签 {item.number} · {item.label}</option>)}
+            </select></label>
+            <p className="hint">{!jumpSessions.length ? '请先按路径从起点依次连接跳板，不会回退直连。' : '请保持整条跳板路径连接。'}</p>
+          </>}
           <p className="auth-description">认证方式：{host.authMethod === 'password' ? '密码' : '私钥'}</p>
           {host.hasStoredCredential ? <p className="auth-description">将使用系统凭据库中的凭据。</p> : <CredentialFields method={host.authMethod} />}
           {host.hasStoredCredential && host.needsPassphrase && <label>私钥口令<input name="storedKeyPassphrase" type="password" autoComplete="off" required maxLength={256} placeholder="输入此次连接的口令" /></label>}
           {(!host.hasStoredCredential || host.needsPassphrase) && <p className="hint">此处输入的凭据仅用于本次连接。</p>}
         </fieldset>
-        <button className="button primary" type="submit" disabled={pickingLocal || chooser}>{status.type === 'idle' ? '连接 SFTP' : '重新连接 SFTP'}</button>
+        <button className="button primary" type="submit" disabled={pickingLocal || chooser || (!!host.jumpHostId && !jump)}>{status.type === 'idle' ? '连接 SFTP' : '重新连接 SFTP'}</button>
       </form>}
       {host && status.type === 'unknownHost' && !nextHost && <section className="notice warning sftp-pane-notice" aria-labelledby={`${prefix}-fingerprint`}>
         <h3 id={`${prefix}-fingerprint`} ref={fingerprintHeading} tabIndex={-1}>确认主机指纹</h3>
         <p>首次连接 <bdi>{addressLabel(host)}</bdi>。请通过独立可信的渠道核对完整指纹，不一致就不要连接。</p>
         <code className="fingerprint">{status.fingerprint}</code>
         <div className="notice-actions">
-          <button className="button primary small" type="button" disabled={pickingLocal || chooser} onClick={() => { void connect(host, status.credentials, status.fingerprint); }}>信任并重新连接</button>
+          <button className="button primary small" type="button" disabled={pickingLocal || chooser || invalidRoute} onClick={() => { void connect(host, status.credentials, status.fingerprint); }}>信任并重新连接</button>
           <button className="button secondary small" type="button" disabled={pickingLocal || chooser} onClick={() => {
             setSecretVersion((value) => value + 1);
             setStatus({ type: 'cancelled' });
@@ -1430,7 +1457,7 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
         <dl><dt>已信任指纹</dt><dd><code className="fingerprint">{status.expected}</code></dd>
           <dt>本次收到的指纹</dt><dd><code className="fingerprint">{status.actual}</code></dd></dl>
       </section>}
-      {(status.type === 'error' || status.type === 'closeFailed') && <p className="notice danger sftp-pane-notice" role="alert">{status.message}</p>}
+      {((status.type === 'error' && !stale) || status.type === 'closeFailed') && <p className="notice danger sftp-pane-notice" role="alert">{status.message}</p>}
       {(!directory && !host && !nextHost && !chooser && !connectionBusy) && <div className="sftp-empty sftp-location-empty">
         <Icon name="folder" size={28} /><h3>选择文件位置</h3><p>每一栏都可以独立浏览本地文件或远程主机。</p>
         <button className="button secondary small" type="button" onClick={toggleChooser}>选择位置</button>
@@ -1622,7 +1649,7 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
         dismissMenu(); focus(menu.trigger);
         const current = connection.current;
         try {
-          if (!current || !await saveDirectory(host, directory.path === root ? '' : directory.path, () => current === connection.current)) return;
+          if (!current || !await saveDirectory(host, jumpPath(hosts, host.jumpHostId, host), directory.path === root ? '' : directory.path, () => current === connection.current)) return;
           setEditNotice(directory.path === root ? '已恢复默认主目录。' : `已在本机保存默认目录：${directory.path}`);
         } catch { setListError('无法在本机保存默认目录。'); }
       }}><Icon name="star" />{directory.path === root ? '恢复默认主目录' : '设为默认目录'}</button>}

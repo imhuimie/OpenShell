@@ -1,5 +1,5 @@
 use crate::{
-    hosts::{AuthMethod, HostCredential, HostStore},
+    hosts::{AuthMethod, HostCredential, HostStore, JumpPath, JumpUse},
     operations::{ActiveSession, Operations},
     session_logs::{LogSummary, Recorder, SessionLogs},
     trust::{KnownHost, TrustStore},
@@ -66,7 +66,7 @@ pub(crate) struct SavedConnectRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SavedHostRequest {
-    host_id: Uuid,
+    pub(crate) host_id: Uuid,
     host: String,
     port: u16,
     username: String,
@@ -85,6 +85,7 @@ impl SavedHostRequest {
         self,
         hosts: HostStore,
         expected: Endpoint,
+        parent: Option<JumpUse>,
     ) -> Result<(Endpoint, Auth), String> {
         tauri::async_runtime::spawn_blocking(move || {
             hosts.resolve(
@@ -93,6 +94,7 @@ impl SavedHostRequest {
                 self.auth_method,
                 self.auth,
                 self.passphrase,
+                parent,
             )
         })
         .await
@@ -161,13 +163,14 @@ struct Control {
     ack: mpsc::Sender<u32>,
 }
 
-struct Route {
-    host: ssh::JumpHost,
-    endpoint: Endpoint,
-    stopped: CancellationToken,
+pub(crate) struct Route {
+    pub(crate) path: JumpPath,
+    pub(crate) host: ssh::JumpHost,
+    pub(crate) stopped: CancellationToken,
 }
 
 struct Launch {
+    host_id: Option<Uuid>,
     record_log: bool,
     keepalive: ssh::Keepalive,
     setup_timeout: ssh::SetupTimeout,
@@ -194,22 +197,23 @@ impl Sessions {
         self.0.entries.lock().unwrap().get(&id)?.active.clone()
     }
 
-    fn route(&self, jump_id: Option<Uuid>, target: &Endpoint) -> Result<Option<Route>, String> {
+    pub(crate) fn route(
+        &self,
+        jump_id: Option<Uuid>,
+        target_id: Option<Uuid>,
+        target: &Endpoint,
+    ) -> Result<Option<Route>, String> {
         let Some(id) = jump_id else { return Ok(None) };
         let parent = self
             .active(id)
             .filter(|active| !active.stopped.is_cancelled())
-            .ok_or("跳板会话不可用，请重新选择已连接的直连会话。")?;
-        if parent.endpoint.host.trim_end_matches('.') == target.host.trim_end_matches('.')
-            && parent.endpoint.port == target.port
-        {
-            return Err("目标地址和端口不能与跳板相同。".into());
-        }
+            .ok_or("跳板会话不可用，请重新选择已就绪的会话。")?;
+        let mut path = parent.path;
+        path.push(parent.host_id, parent.endpoint)?;
+        path.check_target(target_id, target)?;
         Ok(Some(Route {
-            host: parent
-                .jump_host
-                .ok_or("跳板必须是直连会话，不能串联跳板。")?,
-            endpoint: parent.endpoint,
+            path,
+            host: parent.jump_host.ok_or("此会话不能继续作为跳板。")?,
             stopped: parent.stopped,
         }))
     }
@@ -275,7 +279,7 @@ pub(crate) async fn ssh_connect(
 ) -> Result<(), String> {
     let size = request.size.checked()?;
     let endpoint = checked_endpoint(request.host, request.port, request.username)?;
-    let route = state.route(request.jump_session_id, &endpoint)?;
+    let route = state.route(request.jump_session_id, None, &endpoint)?;
     let auth = request.auth.into_auth()?;
     start_session(
         &state,
@@ -283,6 +287,7 @@ pub(crate) async fn ssh_connect(
         size,
         request.confirmed_fingerprint,
         Launch {
+            host_id: None,
             record_log: request.record_log,
             keepalive: request.keepalive,
             setup_timeout: request.setup_timeout,
@@ -303,20 +308,30 @@ pub(crate) async fn ssh_connect_saved(
 ) -> Result<(), String> {
     let size = request.size.checked()?;
     let expected = request.host.endpoint()?;
-    let route = state.route(request.jump_session_id, &expected)?;
+    let route = state.route(
+        request.jump_session_id,
+        Some(request.host.host_id),
+        &expected,
+    )?;
+    let parent = route
+        .as_ref()
+        .map(|route| JumpUse::Terminal(route.path.clone()));
     start_session(
         &state,
         id,
         size,
         request.confirmed_fingerprint,
         Launch {
+            host_id: Some(request.host.host_id),
             record_log: request.record_log,
             keepalive: request.keepalive,
             setup_timeout: request.setup_timeout,
             route,
         },
         on_event,
-        request.host.resolve(hosts.inner().clone(), expected),
+        request
+            .host
+            .resolve(hosts.inner().clone(), expected, parent),
     )
 }
 
@@ -371,7 +386,7 @@ fn start_session(
             };
             let trust = match shared.trust.lock().unwrap().prepare_via(
                 &endpoint,
-                options.route.as_ref().map(|route| &route.endpoint),
+                options.route.as_ref().map(|route| &route.path),
                 confirmed_fingerprint.as_deref(),
             ) {
                 Ok(trust) => trust,
@@ -559,12 +574,13 @@ async fn run(
     events: &Channel<Event>,
 ) -> Option<Event> {
     let Launch {
+        host_id,
         record_log,
         keepalive,
         setup_timeout,
         route,
     } = launch;
-    let (jump, gateway) = route.map(|route| (route.host, route.endpoint)).unzip();
+    let (jump, gateway) = route.map(|route| (route.host, route.path)).unzip();
     let options = ssh::SessionOptions {
         keepalive,
         setup_timeout,
@@ -601,8 +617,10 @@ async fn run(
         let mut entries = shared.entries.lock().unwrap();
         let entry = entries.get_mut(&id)?;
         let live = ActiveSession {
+            host_id,
             endpoint,
             jump_host: session.jump_host(),
+            path: gateway.unwrap_or_default(),
             monitor: session.monitor(),
             forwards: session.forwards(),
             stopped: entry.cancel.child_token(),

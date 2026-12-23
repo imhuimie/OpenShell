@@ -347,7 +347,9 @@ button:disabled { cursor: not-allowed; }
 .sftp-pane-notice, .sftp-connection { flex: none; margin: 10px 12px 0; }
 .sftp-pane-body .sftp-pane-notice h3 { margin: 0 0 5px; font-size: 14px; }
 .sftp-connection { justify-items: start; width: min(400px, calc(100% - 24px)); }
-.sftp-connection fieldset { width: 100%; }
+.sftp-connection fieldset { min-width: 0; width: 100%; }
+.sftp-connection :is(label, select) { min-width: 0; max-width: 100%; }
+.sftp-route { flex: none; margin: 6px 12px; overflow-wrap: anywhere; font-size: 12px; color: var(--muted); }
 .sftp-connection .section-title { margin: 0 0 9px; padding: 0; }
 .sftp-chooser { display: grid; flex: none; gap: 7px; padding: 9px 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
 .sftp-chooser > .tool-button { justify-self: start; }

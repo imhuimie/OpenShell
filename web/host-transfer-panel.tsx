@@ -47,7 +47,7 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss, move, prefer
   const imports = preview.entries.filter(entry => !excluded.has(entry.name));
   const visible = hosts.filter(profile => (!connecting || !inGroup || !currentGroup || paths.get(profile.id)?.includes(currentGroup)) &&
     (!query || [profile.name, profile.host, profile.username, profile.group, ...profile.tags ?? []].some(value => value?.toLowerCase().includes(query))));
-  const available = (profile: HostProfile) => !openHostIds.has(profile.id) && (!connecting || (profile.hasStoredCredential && !profile.needsPassphrase));
+  const available = (profile: HostProfile) => !openHostIds.has(profile.id) && (!connecting || (!profile.jumpHostId && profile.hasStoredCredential && !profile.needsPassphrase));
   const editable = visible.filter(available);
   const checked = editable.filter(({ id }) => selected.has(id)).length;
   const chosen = hosts.filter(profile => available(profile) && selected.has(profile.id));
@@ -62,6 +62,7 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss, move, prefer
     }
     setSelected(next);
   }
+  const excludedRoutes = exporting ? hosts.filter(host => host.jumpHostId).length : 0;
   const json = exporting ? exportProfiles(hosts) : '';
 
   function changeSource(text: string) {
@@ -177,13 +178,14 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss, move, prefer
             </label>)}
           </div>
         </> : exporting ? <div className="drawer-section">
-          <h3>导出全部主机 · {hosts.length} 台</h3>
+          <h3>导出直连主机 · {hosts.length - excludedRoutes} 台</h3>
+          {excludedRoutes > 0 && <p className="hint">已排除 {excludedRoutes} 台依赖跳板的主机，避免导入后误直连。</p>}
           <p className="hint">仅含名称、地址、端口、用户名、分组和标签。不含凭据、引用或信任记录。请妥善保管明文 JSON。</p>
           <textarea aria-label="导出配置 JSON" readOnly rows={12} value={json} onFocus={(event) => event.target.select()} />
           <a className="tool-button" download="openshell-hosts.json" href={`data:application/json;charset=utf-8,${encodeURIComponent(json)}`}>下载 JSON</a>
         </div> : <>
           {connecting ? <div className="drawer-section">
-            <p className="hint">将分别直连所选主机，不启用日志。仅可选未打开且已保存凭据、无需额外口令的主机。剩余 {slots} 个标签位。</p>
+            <p className="hint">将分别直连所选主机，不启用日志。仅可选未打开、无需跳板且已保存凭据、无需额外口令的主机。剩余 {slots} 个标签位。</p>
             {currentGroup && <label><input type="checkbox" checked={inGroup} onChange={e => { setSelected(new Set()); setInGroup(e.target.checked); }} />仅显示「{currentGroup}」及子组</label>}
             {!!chosen.length && <p>直连预览：{chosen.map(p => p.name).join('、')}</p>}
           </div> : <>
@@ -206,7 +208,7 @@ export function HostTransfer({ hosts, openHostIds, update, dismiss, move, prefer
             {!visible.length && <p className="hint">未找到匹配的主机。</p>}
             {visible.map(profile => <label key={profile.id}>
               <input type="checkbox" disabled={!available(profile)} checked={selected.has(profile.id)} onChange={event => select([profile.id], event.target.checked)} />{profile.name}
-              <span className="hint">{profile.username}@{profile.host} · {profile.port} · {profile.group || '未分组'} {profile.tags?.join('、')}</span>
+              <span className="hint">{profile.username}@{profile.host} · {profile.port}{profile.jumpHostId && ' · 需跳板'} · {profile.group || '未分组'} {profile.tags?.join('、')}</span>
             </label>)}
           </div>
         </>}

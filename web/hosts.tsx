@@ -12,7 +12,7 @@ import { KeychainView, type GeneratedKey } from './vault-tools';
 import { AuthMethods, CredentialFields, credentialLoader, type AuthMethod } from './credentials';
 import type { Address, Auth, SavedConnection } from './session';
 
-export type HostProfile = Address & { id: string; name: string; group?: string; tags?: string[]; authMethod: AuthMethod; hasStoredCredential: boolean; needsPassphrase?: boolean };
+export type HostProfile = Address & { id: string; jumpHostId?: string; name: string; group?: string; tags?: string[]; authMethod: AuthMethod; hasStoredCredential: boolean; needsPassphrase?: boolean };
 export type LibraryView = 'hosts' | 'keychain' | 'forwarding' | 'snippets' | 'known' | 'logs';
 type CredentialAction = { type: 'keep' } | { type: 'clear' } | { type: 'replace'; secret: Auth } | { type: 'generated'; keyId: string };
 type SaveResult = { profile: HostProfile; cleanupPending: boolean };
@@ -43,6 +43,29 @@ export function addressLabel({ host, port }: Pick<Address, 'host' | 'port'>) {
   return `${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${port}`;
 }
 
+export const maxJumpHosts = 4;
+
+export function sameServer(a: Address, b: Address) {
+  const normalize = (host: string) => host.toLowerCase().replace(/\.$/, '').replace(/^\[(.*)\]$/, '$1');
+  return a.port === b.port && normalize(a.host) === normalize(b.host);
+}
+
+export function jumpPath(hosts: HostProfile[], parentId?: string, target?: HostProfile) {
+  const path: HostProfile[] = [];
+  while (parentId) {
+    const parent = hosts.find(h => h.id === parentId);
+    if (!parent || path.length >= maxJumpHosts || path.some(h => sameServer(h, parent))
+      || (target && (target.id === parent.id || sameServer(target, parent)))) return;
+    path.unshift(parent);
+    parentId = parent.jumpHostId;
+  }
+  return path;
+}
+
+export function pathLabel(path?: HostProfile[]) {
+  return path?.map(h => `${h.name} · ${h.username}@${addressLabel(h)}`).join(' → ') ?? '跳板不可用';
+}
+
 export function errorMessage(error: unknown, fallback: string) {
   return typeof error === 'string' ? error : error instanceof Error ? error.message : fallback;
 }
@@ -66,13 +89,37 @@ function groupPaths(name: string) {
 type EditorState = { type: 'transfer'; profile?: never; move?: { id: string; destination: string } } | { type: 'edit'; profile?: HostProfile; copy?: HostProfile; address?: Address } | { type: 'delete'; profile: HostProfile } | { type: 'badge'; profile: HostProfile };
 type HostMenu = { id: string; x: number; y: number; trigger: HTMLElement };
 
-export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, navigate, snippets, logs, forwarding, openHost, openFiles, openManual, openHostIds, selectedHostId, slots, connectBatch, connecting, onEditorChange }: {
+export function useHosts(desktop: boolean) {
+  const [hosts, setHosts] = useState<HostProfile[]>([]);
+  const [loading, setLoading] = useState(desktop);
+  const [loadError, setLoadError] = useState('');
+  const pending = useRef(false);
+  async function load() {
+    if (pending.current) return;
+    pending.current = true;
+    setLoading(true);
+    setLoadError('');
+    try {
+      setHosts(await invoke<HostProfile[]>('hosts_list'));
+    } catch (error) {
+      setLoadError(errorMessage(error, '无法读取主机列表。'));
+    } finally {
+      pending.current = false;
+      setLoading(false);
+    }
+  }
+  useEffect(() => { if (desktop) void load(); }, [desktop]);
+  return { hosts, setHosts, load, loading, loadError };
+}
+
+export type HostList = ReturnType<typeof useHosts>;
+
+export function HostLibrary({ ref, hostList, preferences, desktop, view, navigate, snippets, logs, forwarding, openHost, openFiles, openManual, openHostIds, selectedHostId, slots, connectBatch, connecting, onEditorChange }: {
   ref?: React.Ref<{ newHost: (address?: Address) => void } | null>;
   slots: number;
   connectBatch: (profiles: HostProfile[]) => void;
   preferences: ReturnType<typeof useHostPreferences>;
-  hosts: HostProfile[];
-  setHosts: React.Dispatch<React.SetStateAction<HostProfile[]>>;
+  hostList: HostList;
   onEditorChange: (open: boolean) => void;
   desktop: boolean;
   view: LibraryView;
@@ -88,8 +135,7 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
   connecting: boolean;
 }) {
   const atCapacity = slots <= 0;
-  const [loading, setLoading] = useState(desktop);
-  const [loadError, setLoadError] = useState('');
+  const { hosts, setHosts, load, loading, loadError } = hostList;
   const [notice, setNotice] = useState('');
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [search, setSearch] = useState('');
@@ -223,20 +269,6 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
     if (matchedHost) { connectHost(matchedHost); return; }
     if (address) openManual(address);
   }
-
-  async function load() {
-    setLoading(true);
-    setLoadError('');
-    try {
-      setHosts(await invoke<HostProfile[]>('hosts_list'));
-    } catch (error) {
-      setLoadError(errorMessage(error, '无法读取主机列表。'));
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  useEffect(() => { if (desktop) void load(); }, [desktop]);
 
   function saved(result: SaveResult, connection?: SavedConnection | 'options', warning = '') {
     setHosts((current) => current.some(({ id }) => id === result.profile.id)
@@ -379,7 +411,7 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
                   openHostMenu(profile.id, event.currentTarget, left, bottom + 4);
                 }}>
                 <HostBadge badge={preferences.badges[profile.id]} groupColor={profile.group ? groupColors.indexOf(profile.group) % 5 : undefined} />
-                <span className="item-copy"><strong title={profile.name}>{profile.name}</strong><small title={`${profile.username}@${addressLabel(profile)}`}>SSH · {profile.username}@{profile.port === 22 ? profile.host : addressLabel(profile)}</small>
+                <span className="item-copy"><strong title={profile.name}>{profile.name}</strong><small title={`${profile.username}@${addressLabel(profile)}`}>{profile.jumpHostId ? '经跳板' : 'SSH'} · {profile.username}@{profile.port === 22 ? profile.host : addressLabel(profile)}</small>
                   {!!profile.tags?.length && <span className="host-tags" title={profile.tags.join('、')}>{profile.tags.map((label) => <span key={label}>{label}</span>)}</span>}
                 </span>
               </button>
@@ -444,6 +476,7 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
         <div className="drawer-body">
           <div className="drawer-section"><h3>{chosen.name}</h3><span>连接地址</span><bdi>{chosen.username}@{addressLabel(chosen)}</bdi></div>
           <div className="drawer-section"><h3>常规</h3><span>分组</span>{chosen.group || '未分组'}<span>标签</span>{chosen.tags?.join('、') || '无标签'}</div>
+          {chosen.jumpHostId && <div className="drawer-section"><h3>SSH 跳板</h3><bdi>{pathLabel(jumpPath(hosts, chosen.jumpHostId, chosen))}</bdi><span>请从起点依次连接跳板，再连接终端或 SFTP。</span></div>}
           <div className="drawer-section"><h3>SSH 凭据</h3>{chosen.authMethod === 'password' ? '密码' : '私钥'}<span>{chosen.needsPassphrase ? '连接时输入口令' : chosen.hasStoredCredential ? '已保存到系统凭据库' : '连接时输入'}</span></div>
         </div>
         <div className="drawer-footer host-detail-actions" role="group" aria-label={`${chosen.name} 的连接操作`} ref={detailActions}>
@@ -469,7 +502,7 @@ export function HostLibrary({ ref, hosts, setHosts, preferences, desktop, view, 
       : editor?.type === 'badge' ? <BadgeDrawer name={editor.profile.name} value={preferences.badges[editor.profile.id]}
       groupColor={editor.profile.group ? groupColors.indexOf(editor.profile.group) % 5 : undefined} close={() => dismissEditor()}
       save={(badge) => { preferences.setBadge(editor.profile.id, badge); dismissEditor(); }} />
-      : editor && <HostEditor editor={editor} defaultGroup={currentGroup} atCapacity={atCapacity} dismiss={() => dismissEditor()} saved={saved} deleted={deleted} />}
+      : editor && <HostEditor editor={editor} hosts={hosts} defaultGroup={currentGroup} atCapacity={atCapacity} dismiss={() => dismissEditor()} saved={saved} deleted={deleted} />}
   </div>;
 }
 
@@ -513,7 +546,8 @@ function KnownHosts({ desktop }: { desktop: boolean }) {
   </section>;
 }
 
-function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted }: {
+function HostEditor({ editor, hosts, defaultGroup, atCapacity, dismiss, saved, deleted }: {
+  hosts: HostProfile[];
   editor: Exclude<EditorState, { type: 'badge' | 'transfer' }>;
   defaultGroup: string | null;
   atCapacity: boolean;
@@ -529,6 +563,13 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
   const [addressName, setAddressName] = useState(copy?.host ?? prefill?.host ?? '');
   const originalName = copy ? `${copy.name.slice(0, 115)} 副本` : profile?.name;
   const [customName, setCustomName] = useState(originalName);
+  const [jumpHostId, setJumpHostId] = useState(initial?.jumpHostId ?? '');
+  const dependents = profile ? hosts.filter(h => h.jumpHostId === profile.id) : [];
+  const gateways = hosts.flatMap(h => {
+    const path = jumpPath(hosts, h.id);
+    return path && !path.some(item => item.id === profile?.id) ? [{ id: h.id, path }] : [];
+  });
+  const gateway = gateways.find(h => h.id === jumpHostId);
   const [method, setMethod] = useState<AuthMethod>(initial?.authMethod ?? 'password');
   const [fieldsChanged, setFieldsChanged] = useState(false);
   const [originalTimeout] = useState(() => profile ? readSetupTimeout(profile.id) : undefined);
@@ -541,11 +582,11 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
   const [directoryReady, setDirectoryReady] = useState(!profile);
   useEffect(() => {
     if (!profile || editor.type !== 'edit') return;
-    void defaultDirectory(profile).then(path => {
+    void defaultDirectory(profile, jumpPath(hosts, profile.jumpHostId, profile)).then(path => {
       setOriginalDirectory(path ?? '');
       setDirectoryReady(true);
     });
-  }, [profile, editor.type]);
+  }, [profile, editor.type, hosts]);
   const [credential, setCredential] = useState<CredentialAction['type']>(profile?.hasStoredCredential ? 'keep' : 'clear');
   const [sameEndpoint, setSameEndpoint] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -556,8 +597,9 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
   const dialog = useRef<HTMLDialogElement>(null);
   const editorForm = useRef<HTMLFormElement>(null);
   const canKeep = sameEndpoint && method === profile?.authMethod;
-  const directory = directoryInput ?? (sameEndpoint ? originalDirectory : '');
-  const directoryChanged = directory !== originalDirectory || (!!profile && !sameEndpoint && !!directory);
+  const sameDirectoryTarget = sameEndpoint && jumpHostId === (profile?.jumpHostId ?? '');
+  const directory = directoryInput ?? (sameDirectoryTarget ? originalDirectory : '');
+  const directoryChanged = directory !== originalDirectory || (!!profile && !sameDirectoryTarget && !!directory);
   const intervalChanged = interval !== (originalInterval ?? 'inherit');
   const [keyId, setKeyId] = useState('');
   const selectedKey = keys.find((key) => key.id === keyId);
@@ -581,7 +623,7 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const connect = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'connect';
-    if (busy || (connect && atCapacity)) return;
+    if (busy || (connect && atCapacity) || (editor.type === 'delete' && dependents.length)) return;
     const fields = new FormData(event.currentTarget);
     setBusy(true);
     setError('');
@@ -592,6 +634,13 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
         return;
       }
       const address = addressFrom(fields);
+      if (jumpHostId && !gateway) throw new Error('指定的跳板不可用，请在高级设置中重新选择。');
+      if (gateway?.path.some(h => sameServer(h, address))) {
+        throw new Error('不能使用目标自身的地址和端口作为跳板。');
+      }
+      if (dependents.length && (!sameEndpoint || method !== profile?.authMethod || jumpHostId !== (profile?.jumpHostId ?? ''))) {
+        throw new Error('此主机正被用作跳板，请先解除引用再更改连接身份或路由。');
+      }
       if (directoryChanged && directory && (!directory.startsWith('/') || directory.includes('\0'))) {
         throw new Error('SFTP 默认目录请填写以 / 开头的绝对路径，或留空使用主目录。');
       }
@@ -610,7 +659,7 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
         ? { type: 'replace', secret: await credentialLoader(fields, method)() }
         : credential === 'generated' ? { type: 'generated', keyId } : { type: credential };
       const result = await invoke<SaveResult>('hosts_save', {
-        request: { id: profile?.id ?? null, name, group: String(fields.get('group') ?? '').trim() || null,
+        request: { id: profile?.id ?? null, jumpHostId: jumpHostId || null, name, group: String(fields.get('group') ?? '').trim() || null,
           tags: String(fields.get('tags') ?? '').split(/[,，]/).map((label) => label.trim()).filter(Boolean), ...address, authMethod: method, credential: action },
       });
       const savedHost = result.profile;
@@ -624,7 +673,7 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
         catch { failed.push('SSH 保活间隔'); }
       }
       if (directoryChanged) {
-        try { await saveDirectory(savedHost, directory); }
+        try { await saveDirectory(savedHost, jumpPath(hosts, savedHost.jumpHostId, savedHost), directory); }
         catch { failed.push('SFTP 默认目录'); }
       }
       if (failed.length) {
@@ -647,7 +696,7 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
   const title = editor.type === 'delete' ? '删除主机' : profile ? '编辑主机' : '新建主机';
   const heading = <h2 id="host-dialog-title">{title}</h2>;
   const discard = useRef<HTMLDialogElement>(null);
-  const dirty = timeoutChanged || intervalChanged || directoryChanged || fieldsChanged || method !== (initial?.authMethod ?? 'password') || credential !== (profile?.hasStoredCredential ? 'keep' : 'clear');
+  const dirty = jumpHostId !== (initial?.jumpHostId ?? '') || timeoutChanged || intervalChanged || directoryChanged || fieldsChanged || method !== (initial?.authMethod ?? 'password') || credential !== (profile?.hasStoredCredential ? 'keep' : 'clear');
   function requestClose() {
     if (busy) return;
     if (dirty) discard.current?.showModal();
@@ -669,7 +718,7 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
         || !!fields.get('password') || !!fields.get('passphrase') || (key instanceof File && !!key.name));
     }}>
       <div className={editor.type === 'delete' ? undefined : 'drawer-body'}>
-        {editor.type === 'delete' ? <p>删除「{editor.profile.name}」的主机记录及其已保存的凭据？已信任的主机指纹不会随记录删除。</p> : <>
+        {editor.type === 'delete' ? dependents.length ? <p role="alert">此主机被用作跳板，请先解除以下主机的引用：{dependents.map(h => h.name).join('、')}。</p> : <p>删除「{editor.profile.name}」的主机记录及其已保存的凭据？已信任的主机指纹不会随记录删除。</p> : <>
           <div className="drawer-vault"><Icon name="vault" />本地工作区</div>
           <fieldset className="form-fields" disabled={busy}>
             <div className="drawer-section"><h3>地址</h3><AddressFields initial={initial} /></div>
@@ -704,6 +753,12 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
             </div>
             <details className="drawer-section host-advanced">
               <summary>高级设置</summary>
+              <label>保存 SSH 跳板<select value={jumpHostId} disabled={!!dependents.length} onChange={e => setJumpHostId(e.target.value)}>
+                <option value="">不指定（默认直连）</option>
+                {jumpHostId && !gateway && <option disabled value={jumpHostId}>跳板不可用</option>}
+                {gateways.map(h => <option key={h.id} value={h.id}>{pathLabel(h.path)}</option>)}
+              </select></label>
+              <p className="hint">{dependents.length ? `作为 ${dependents.length} 台主机的跳板，需先解除引用才能更改身份或路由。` : jumpHostId ? 'SSH 和 SFTP 仅能经完整路径匹配的已就绪标签连接。批量直连和导出不可用。复制档案保留此限制。' : `最多 ${maxJumpHosts} 个跳板。连接目标前请从起点依次连接跳板。`}</p>
               <label>SSH 连接超时<select value={setupTimeout} onChange={event => setSetupTimeout(event.target.value as SetupTimeout | 'inherit')}>
                 <option value="inherit">继承全局 · {timeoutOptions[readSetupTimeout() ?? 'standard']}</option>
                 {Object.entries(timeoutOptions).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
@@ -716,8 +771,8 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
               <p className="hint">仅影响此主机的新 SSH 终端，不改变 SFTP 保活。</p>
               <label>SFTP 默认目录<input value={directory} disabled={!directoryReady} placeholder="留空使用远端主目录" spellCheck={false} onChange={event => setDirectoryInput(event.target.value)} /></label>
               <p className="hint">填写绝对路径，例如 /var/log。下次连接 SFTP 时打开，无法访问则返回主目录。</p>
-              {profile && !sameEndpoint && originalDirectory && <p className="hint">连接身份已更改，原默认目录不会自动沿用。</p>}
-              <p className="hint">以上偏好仅保存在本机，不随主机导出或复制。</p>
+              {profile && !sameDirectoryTarget && originalDirectory && <p className="hint">连接身份已更改，原默认目录不会自动沿用。</p>}
+              <p className="hint">超时、保活和默认目录仅保存在本机，不随主机导出或复制。</p>
             </details>
           </fieldset>
         </>}
@@ -725,7 +780,7 @@ function HostEditor({ editor, defaultGroup, atCapacity, dismiss, saved, deleted 
       {error && <p className="field-error" role="alert">{error}</p>}
       {editor.type === 'delete' ? <div className="dialog-actions">
         <button className="button secondary" type="button" onClick={dismiss} disabled={busy}>取消</button>
-        <button className="button destructive" type="submit" disabled={busy}>{busy ? '正在删除…' : '删除主机'}</button>
+        <button className="button destructive" type="submit" disabled={busy || !!dependents.length}>{busy ? '正在删除…' : '删除主机'}</button>
       </div> : <div className="drawer-footer">
         <p className="hint">{atCapacity ? '标签已满，仍可保存主机。' : '连接前将保存主机，临时凭据不会保存。'}</p>
         <button className="button primary" type="submit" value="connect" disabled={pending || atCapacity}>连接</button>
