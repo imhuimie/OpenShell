@@ -1,5 +1,5 @@
 # 接管｜2026-12-22
 
-main 基线 942f927，已核对 GitHub main，含主机迁移/批量管理/快速连接及 1–4 屏模板、标签颜色。推送后的快捷键管理增强仅在工作区，未提交。入口 web/shortcuts.tsx、settings.tsx、main.tsx、local-pane.tsx、terminal-appearance.tsx。已更新架构与说明。
+main 基线 f57331d 已核对 GitHub main，含快捷键中心。推送后 SFTP 浏览、属性、路径复制、会话收藏、队列筛选与批量安全重试、编辑回传提示仅在本地，未提交。入口 web/sftp.tsx、web/styles.css、tests/ui/workspace.spec.ts。已同步架构和说明。未改 Rust 或 SSH/SFTP 隔离。
 
-本次生产构建、三视口 57 项 Chromium 模拟通过。用户暂缓实机；原生快捷键冲突、输入法、凭据库、ConPTY、macOS 和长测待验。下一步建议先核实 SFTP 体验缺口，不提前重构传输链路。未经新授权不提交或推送后续工作、不发布。
+本轮生产构建、三视口 33 项模拟回归通过，焦点与菜单另做 18 次重复验证。用户暂缓原生实机；真实网络、剪贴板、外部编辑器及长测待验。下一步等用户决定，不擅自重构传输核心、提交、推送或发布。

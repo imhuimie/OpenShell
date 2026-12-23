@@ -343,7 +343,7 @@ button:disabled { cursor: not-allowed; }
 .sftp-pane-identity h2 span, .sftp-pane-identity p { color: var(--muted); font-size: 12px; }
 .sftp-pane-identity p { margin-top: 2px; }
 .sftp-pane-body { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; overflow: auto; }
-.sftp-pane-body:has(.sftp-table-wrap) { overflow: hidden; }
+.sftp-pane-body:has(.sftp-table-wrap) { overflow-x: hidden; scrollbar-width: thin; }
 .sftp-pane-notice, .sftp-connection { flex: none; margin: 10px 12px 0; }
 .sftp-pane-body .sftp-pane-notice h3 { margin: 0 0 5px; font-size: 14px; }
 .sftp-connection { justify-items: start; width: min(400px, calc(100% - 24px)); }
@@ -387,7 +387,7 @@ button:disabled { cursor: not-allowed; }
 .sftp-delete-list { max-height: 75px; margin: 3px 0 0; padding-inline-start: 18px; overflow: auto; font-size: 12px; overflow-wrap: anywhere; }
 .sftp-directory-notices { display: grid; flex: none; gap: 5px; max-height: 26%; padding: 6px 10px; overflow: auto; }
 .sftp-directory-notices > * { margin: 0; }
-.sftp-table-wrap { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: auto; scrollbar-width: thin; }
+.sftp-table-wrap { position: relative; flex: 1; min-width: 0; min-height: 100px; overflow: auto; scrollbar-width: thin; }
 .sftp-table { width: 100%; table-layout: fixed; border-spacing: 0; color: var(--text); }
 .sftp-table :is(th, td) { height: 36px; padding: 4px 10px; overflow: hidden; font-size: 12px; text-align: start; text-overflow: ellipsis; white-space: nowrap; }
 .sftp-table th { position: sticky; z-index: 1; top: 0; padding: 0; border-bottom: 1px solid var(--border); color: var(--text); background: var(--canvas); }
@@ -416,8 +416,22 @@ button:disabled { cursor: not-allowed; }
 .sftp-empty h3 { color: var(--text); font-size: 14px; }
 .sftp-empty p { max-width: 25ch; font-size: 12px; }
 .sftp-directory-footer { display: flex; flex: none; flex-wrap: wrap; gap: 4px 12px; padding: 5px 10px; border-top: 1px solid var(--border); color: var(--muted); background: var(--surface); font-size: 12px; }
-.sftp-context-menu { position: fixed; z-index: 8; inset: auto; min-width: 188px; max-width: calc(100vw - 8px); }
+.sftp-context-menu { position: fixed; z-index: 8; inset: auto; min-width: 188px; max-width: calc(100vw - 8px); max-height: min(340px, calc(100vh - 8px)); overflow-y: auto; scrollbar-width: thin; }
 .sftp-context-menu button { min-height: 31px; }
+.sftp-navigation { grid-template-columns: minmax(0, 1fr); }
+.sftp-navigation select, .transfer-queue :is(select,input) { min-width: 0; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); background: var(--surface); font-size: 12px; }
+.sftp-bookmarks { display: flex; gap: 5px; align-items: center; min-width: 0; }
+.sftp-bookmarks select { flex: 1; }
+.sftp-properties { margin: 0 20px; font-size: 13px; }
+.sftp-properties dt { margin-top: 12px; color: var(--muted); }
+.sftp-properties dd { margin: 2px 0; white-space: pre-wrap; }
+.transfer-queue header input { flex: 1 1 100px; max-width: 240px; }
+.transfer-queue header > :is(button,h2,select) { flex: none; }
+.transfer-queue header .tool-button { padding-inline: 5px; }
+@media (max-width: 680px) {
+  .transfer-queue > header { gap: 4px; padding-inline: 6px; flex-wrap: wrap; }
+  .transfer-queue header input { flex-basis: 64px; }
+}
 .sftp-context-menu button:disabled, .sftp-context-menu button:disabled:hover { color: var(--muted); background: transparent; cursor: not-allowed; opacity: .65; }
 .sftp-context-menu button[role=menuitem]:focus-visible { outline-offset: -2px; }
 .sftp-drop-note { position: sticky; bottom: 10px; width: fit-content; margin: auto auto 10px; padding: 6px 12px; border-radius: 14px; color: #075985; background: #dbedf9; font-size: 12px; pointer-events: none; }

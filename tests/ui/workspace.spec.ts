@@ -2400,6 +2400,129 @@ test('从主机卡片打开 SFTP 时不悄悄替换正在浏览的位置', async
   expect(errors).toEqual([]);
 });
 
+test('SFTP 目录筛选、定位、属性和多选路径复制只使用当前快照', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: (text: string) => Object.assign(window, { copied: text }) } });
+  });
+  await page.getByRole('tab', { name: 'SFTP' }).click();
+  await chooseLocal(page, '左');
+  const pane = page.getByRole('region', { name: '左侧 · 本地' });
+  const rows = pane.locator('tbody tr');
+  await rows.first().press('Control+f');
+  const search = pane.getByLabel('搜索当前目录');
+  await expect(search).toBeFocused();
+  await pane.getByLabel('筛选文件类型').selectOption('文件夹');
+  await expect(rows).toHaveCount(0);
+  await pane.getByLabel('筛选文件类型').selectOption('文件');
+  await search.fill('RETRY');
+  await search.press('Enter');
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toBeFocused();
+  await rows.first().press('Alt+Enter');
+  const dialog = page.getByRole('dialog', { name: '文件属性' });
+  await expect(dialog).toContainText('/local/03-retry.txt');
+  await expect(dialog).toContainText('32 字节');
+  await dialog.getByText('关闭').click();
+  await search.press('Escape');
+  await rows.first().press('Control+a');
+  await expect(pane.getByText('已知文件大小 96 B')).toBeVisible();
+  await rows.first().press('Control+c');
+  await expect(pane.getByText('已复制 3 条路径。')).toBeVisible();
+  expect(await page.evaluate(() => (window as any).copied)).toEqual(files.map(name => '/local/' + name).join('\n'));
+  expect(await calls(page, 'sftp_local_list')).toHaveLength(0);
+  expect(await calls(page, 'sftp_copy')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
+test('SFTP 常用目录仅本次连接有效，重新选择授权后清空', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  await page.getByRole('tab', { name: 'SFTP' }).click();
+  await chooseLocal(page, '左');
+  const pane = page.getByRole('region', { name: '左侧 · 本地' });
+  await pane.getByLabel('收藏当前目录').click();
+  await expect(pane.getByLabel('常用目录')).toContainText('/local');
+  await expect(page.getByLabel('常用目录')).toHaveCount(1);
+  await page.getByLabel('选择左侧位置').click();
+  await page.getByRole('button', { name: '选择本地文件夹' }).click();
+  await expect(pane.getByLabel('常用目录')).toHaveCount(0);
+  expect(await calls(page, 'sftp_local_close')).toHaveLength(1);
+  expect(errors).toEqual([]);
+});
+
+test('SFTP 回传提示远端冲突，状态检测失败后禁止沿用旧状态', async ({ page }) => {
+  const errors = await start(page, 'switch');
+  await page.evaluate(() => {
+    const ipc = (window as any).__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    ipc.invoke = async (command: string, args: any) => {
+      if (command === 'sftp_connect') return { type: 'ready', directory: { path: '/test', entries: [{ name: 'note.txt', kind: 'file', size: 0, modified: null, permissions: 420 }] } };
+      if (command === 'sftp_edit_open') return { editId: 'editor' };
+      if (command === 'sftp_edit_status') {
+        if ((window as any).failedCheck) throw '无法检测副本';
+        return { connected: true, changed: true };
+      }
+      if (command === 'sftp_edit_upload') throw '远程文件已更改，未覆盖。';
+      return invoke(command, args);
+    };
+  });
+  await (await selectHost(page)).getByText('打开 SFTP').click();
+  await page.getByRole('button', { name: '连接 SFTP' }).click();
+  const row = page.getByRole('row').filter({ hasText: 'note.txt' });
+  await row.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '文件属性' }).click();
+  await expect(page.getByRole('dialog')).toContainText('0644');
+  await page.keyboard.press('Escape');
+  await row.press('Enter');
+  const upload = page.getByText('回传修改');
+  await upload.click();
+  await expect(page.getByText(/远程文件已更改，未覆盖/)).toBeVisible();
+  await page.evaluate(() => { (window as any).failedCheck = true; });
+  await page.getByText('重新检测').click();
+  await expect(upload).toBeDisabled();
+  await expect(page.getByText('检测失败', { exact: true })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('SFTP 批量重试确认仅覆盖安全任务，结果不明的记录保留', async ({ page }) => {
+  const errors = await start(page, 'queue');
+  await page.evaluate(() => {
+    const ipc = (window as any).__TAURI_INTERNALS__;
+    const original = ipc.invoke;
+    let count = 0;
+    ipc.invoke = async (command: string, args: any) => {
+      if (command !== 'sftp_copy') return original(command, args);
+      (window as any).openshellCalls.push({ command, args });
+      if (++count === 1) throw '结果不明';
+      if (count === 2) return { type: 'disconnected', targetClosed: true, sourceClosed: false, retryable: true, message: '已清理临时文件' };
+      return { type: 'saved', name: args.name };
+    };
+  });
+  await (await selectHost(page)).getByText('打开 SFTP').click();
+  await page.getByRole('button', { name: '连接 SFTP' }).click();
+  await chooseLocal(page, '左');
+  const first = page.getByRole('row').filter({ hasText: files[0] });
+  await first.press('Control+a');
+  await first.press('Control+Shift+c');
+  await expect(page.locator('#sftp-queue-summary')).toHaveText('3 项失败');
+  await page.getByRole('button', { name: '重新连接 SFTP' }).click();
+  const batch = page.getByRole('button', { name: '重试 2 项', exact: true });
+  await batch.click();
+  const dialog = page.getByRole('dialog', { name: '确认批量重试' });
+  await expect(dialog).not.toContainText(files[0]);
+  await dialog.getByText('取消').click();
+  expect(await calls(page, 'sftp_copy')).toHaveLength(2);
+  await batch.click();
+  await dialog.getByText('确认重试').click();
+  await expect(page.locator('#sftp-queue-summary')).toHaveText('1 项失败 · 2 项已完成');
+  expect((await calls(page, 'sftp_copy')).slice(2).map(c => [c.args.name, c.args.conflict])).toEqual([[files[1], 'ask'], [files[2], 'ask']]);
+  await page.getByLabel('筛选传输状态').selectOption('已完成');
+  await page.getByText('清除筛选内已结束').click();
+  await expect(page.locator('#sftp-queue-summary')).toHaveText('1 项失败');
+  await expect(page.getByText('结果不明', { exact: true })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test('队列摘要和异常排序区分可重试与须核对目标，重试重新检查冲突', async ({ page }) => {
   const errors = await start(page, 'queue');
   await (await selectHost(page)).getByRole('button', { name: '打开 SFTP' }).click();
@@ -2423,6 +2546,15 @@ test('队列摘要和异常排序区分可重试与须核对目标，重试重�
   await expect(rows.nth(1)).toContainText('等待恢复原位置');
   await expect(rows.nth(1)).toContainText('远程文件未发布，临时文件已清理。');
   await expect(rows.nth(2)).toContainText(files[0]);
+  await details.getByLabel('筛选传输状态').selectOption('失败');
+  await expect(rows).toHaveCount(2);
+  await details.getByLabel('搜索传输任务').fill('发布应答');
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText('不可从队列重试');
+  await details.getByLabel('筛选传输状态').selectOption('可重试');
+  await expect(rows).toHaveCount(0);
+  await details.getByText('显示全部').click();
+  await expect(rows).toHaveCount(3);
   const queueToggle = page.getByRole('button', { name: '传输队列' });
   await queueToggle.click();
   await expect(details).toBeHidden();
@@ -2435,6 +2567,10 @@ test('队列摘要和异常排序区分可重试与须核对目标，重试重�
   await retry.press('Enter');
   await expect(details.getByRole('heading', { name: '传输详情' })).toBeFocused();
   await expect(summary).toHaveText('1 项冲突 · 1 项失败 · 1 项已完成');
+  await expect(rows.first()).toContainText('名称冲突');
+  await details.getByLabel('筛选传输状态').selectOption('已完成');
+  await expect(rows).toHaveCount(1);
+  await page.getByText('查看 1 项冲突').click();
   await expect(rows.first()).toContainText('名称冲突');
   await expect(rows.first().getByRole('button', { name: '保留两者' })).toBeVisible();
   await rows.first().getByRole('button', { name: '替换…' }).click();

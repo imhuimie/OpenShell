@@ -1,4 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { WorkspaceDialog } from './command-palette';
 import { useEffect, useEffectEvent, useImperativeHandle, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type Ref } from 'react';
 import { createPortal } from 'react-dom';
 import { CredentialFields, credentialLoader } from './credentials';
@@ -70,7 +71,6 @@ const entryLabels: Record<Entry['kind'], string> = { directory: '文件夹', fil
 const closedConnection = 'SFTP 连接已关闭。';
 const sizeNumber = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
 const modifiedDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' });
-const fullModifiedDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
 const nameOrder = new Intl.Collator('zh-CN', { numeric: true });
 const sizeUnits = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'];
 
@@ -170,6 +170,13 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
   const [queue, setQueue] = useState<Job[]>([]);
   const [activity, setActivity] = useState(0);
   const [queueOpen, setQueueOpen] = useState(false);
+  const [queueFilter, setQueueFilter] = useState('全部');
+  const [queueSearch, setQueueSearch] = useState('');
+  const [retryIds, setRetryIds] = useState<string[]>([]);
+  function resetQueueFilter() {
+    setQueueFilter('全部');
+    setQueueSearch('');
+  }
   const queueHeading = useRef<HTMLHeadingElement>(null);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editSessions, setEditSessions] = useState<EditSession[]>([]);
@@ -284,6 +291,7 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
     replaceQueue([...liveQueue.current, ...requests.map((request): Job => ({
       id: crypto.randomUUID(), batchId, request, state: 'queued', name: 'name' in request ? request.name : undefined,
     }))]);
+    resetQueueFilter();
     setQueueOpen(true);
     setEditorOpen(false);
   }
@@ -338,15 +346,21 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
     else if (conflict !== 'replace' || job.canReplace) updateJob(job.id, { id: crypto.randomUUID(), state: 'queued', progress: undefined, canReplace: undefined, request: { ...job.request, conflict } });
   }
 
-  function retry(id: string) {
-    const job = liveQueue.current.find((job) => job.id === id);
-    const request = job && retryCopy(job, locations.current);
-    if (job && request) {
-      const transferId = crypto.randomUUID();
-      replaceQueue([...liveQueue.current.filter((row) => row.id !== id),
-        { id: transferId, batchId: transferId, request, name: job.name, state: 'queued', retrying: true }]);
-      queueHeading.current?.focus();
+  function retry(ids: string[]) {
+    const selected = new Set(ids);
+    const batchId = crypto.randomUUID();
+    const retrying: Job[] = [];
+    for (const job of liveQueue.current) {
+      if (!selected.has(job.id)) continue;
+      const request = retryCopy(job, locations.current);
+      if (!request) return;
+      retrying.push({ id: crypto.randomUUID(), batchId, request, name: job.name, state: 'queued', retrying: true });
     }
+    if (!retrying.length || retrying.length !== selected.size) return;
+    replaceQueue([...liveQueue.current.filter(job => !selected.has(job.id)), ...retrying]);
+    resetQueueFilter();
+    setRetryIds([]);
+    queueHeading.current?.focus();
   }
 
   async function run(job: Job) {
@@ -448,7 +462,24 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
   const completed = queue.filter((job) => job.state === 'saved').length;
   const queueSummary = [pending && `${pending} 项待处理`, conflicts.length && `${conflicts.length} 项冲突`,
     failures.length && `${failures.length} 项失败`, completed && `${completed} 项已完成`].filter(Boolean).join(' · ');
-  const displayedQueue = [...conflicts, ...failures, ...queue.filter((job) => job.state !== 'conflict' && job.state !== 'error')];
+  const needle = queueSearch.trim().toLowerCase();
+  const displayedQueue = [...conflicts, ...failures, ...queue.filter(job => job.state !== 'conflict' && job.state !== 'error')].filter(job => {
+    if (needle && ![job.name, job.error, from(job.request)?.label, to(job.request)?.label].some(text => text?.toLowerCase().includes(needle))) return false;
+    switch (queueFilter) {
+      case '进行中': return waiting(job) && job.state !== 'conflict';
+      case '冲突': return job.state === 'conflict';
+      case '失败': return job.state === 'error';
+      case '可重试': return !!retryCopy(job, endpoints);
+      case '已完成': return job.state === 'saved';
+      case '取消或跳过': return job.state === 'skipped' || job.state === 'cancelled';
+      default: return true;
+    }
+  });
+  const retryable = displayedQueue.filter(job => retryCopy(job, endpoints));
+  const clearing = new Set(displayedQueue.filter(job => !waiting(job)).map(job => job.id));
+  const confirmedIds = new Set(retryIds);
+  const confirmed = queue.filter(job => confirmedIds.has(job.id));
+  const hiddenConflicts = conflicts.length - displayedQueue.filter(job => job.state === 'conflict').length;
   return <section className="vault-workspace sftp-workspace" role="tabpanel" id="panel-sftp" aria-labelledby="tab-sftp" hidden={!active}>
     <h1 className={desktop ? 'sftp-sr-only' : 'section-title'}>SFTP 文件</h1>
 
@@ -497,6 +528,7 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
         })}
       </div>
       <div className="sftp-workspace-tools" aria-label="SFTP 工作区操作">
+        {queueOpen && hiddenConflicts > 0 && <button className="tool-button" onClick={resetQueueFilter}>查看 {hiddenConflicts} 项冲突</button>}
         <p className="sftp-queue-summary" data-attention={conflicts.length > 0 || failures.length > 0} role="status" id="sftp-queue-summary">{queueSummary || (queue.length ? '没有待处理的传输' : '暂无传输')}</p>
         {editSessions.length > 0 && <button className="tool-button" type="button" aria-expanded={editorOpen} aria-controls="sftp-edit-sessions"
           onClick={() => { setEditorOpen(!editorOpen); setQueueOpen(false); }}><Icon name="pencil" />编辑文件<span className="sftp-count">{editSessions.length}</span></button>}
@@ -505,9 +537,28 @@ export function SftpWorkspace({ active, desktop, openHosts, ref }: {
       </div>
       <section id="sftp-queue" className="sftp-queue transfer-queue" aria-labelledby="sftp-queue-title" hidden={!queueOpen}>
         <header><h2 id="sftp-queue-title" ref={queueHeading} tabIndex={-1}>传输详情</h2>
-          {queue.some((job) => !waiting(job)) && <button className="tool-button" type="button" onClick={() => replaceQueue(liveQueue.current.filter(waiting))}>清除已结束</button>}
+          {!!queue.length && <>
+            <select aria-label="筛选传输状态" value={queueFilter} onChange={e => setQueueFilter(e.target.value)}>
+              {['全部', '进行中', '冲突', '失败', '可重试', '已完成', '取消或跳过'].map(label => <option key={label}>{label}</option>)}
+            </select>
+            <input type="search" aria-label="搜索传输任务" placeholder="文件、主机或错误" value={queueSearch} onChange={e => setQueueSearch(e.target.value)} />
+            {retryable.length > 1 && <button className="tool-button" onClick={() => setRetryIds(retryable.map(job => job.id))}>重试 {retryable.length} 项</button>}
+            {!!clearing.size && <button className="tool-button" type="button" onClick={() => {
+              replaceQueue(liveQueue.current.filter(job => !clearing.has(job.id) || waiting(job)));
+              resetQueueFilter();
+            }}>{needle || queueFilter !== '全部' ? '清除筛选内已结束' : '清除已结束'}</button>}
+          </>}
         </header>
-        {queue.length ? <ul>{displayedQueue.map((job) => <TransferRow key={job.id} job={job} canRetry={!!retryCopy(job, endpoints)} retry={() => retry(job.id)}
+        {active && !!retryIds.length && <WorkspaceDialog title="确认批量重试" close={() => setRetryIds([])}>
+          <section className="tab-batch"><h2>重试以下 {retryIds.length} 项？</h2>
+            <ul>{confirmed.map(job => <li key={job.id}><bdi>{job.name}</bdi><small>{from(job.request)?.label} · {from(job.request)?.endpoint.path} → {to(job.request)?.label} · {to(job.request)?.endpoint.path}</small></li>)}</ul>
+            <p>仅重试已确认安全的复制，遇到同名条目时重新询问，不自动替换。</p>
+            <footer><button className="button secondary" onClick={() => setRetryIds([])}>取消</button>
+              <button className="button primary" disabled={confirmed.length !== retryIds.length || confirmed.some(job => !retryCopy(job, endpoints))} onClick={() => retry(retryIds)}>确认重试</button></footer>
+          </section>
+        </WorkspaceDialog>}
+        {queue.length && !displayedQueue.length ? <p className="hint">没有匹配的传输。<button className="tool-button" onClick={resetQueueFilter}>显示全部</button></p>
+          : queue.length ? <ul>{displayedQueue.map((job) => <TransferRow key={job.id} job={job} canRetry={!!retryCopy(job, endpoints)} retry={() => retry([job.id])}
           cancel={() => { void cancel(job); }} resolve={(mode) => resolveConflict(job, mode)} />)}</ul>
           : <p className="hint">把文件或文件夹拖到另一栏，也可以从右键菜单选择「复制到另一栏」。</p>}
       </section>
@@ -558,7 +609,10 @@ function EditorRow({ edit, active, locked, beginWork, onSaved, onClose }: {
       setStatus(result);
       setCheckError('');
     } catch (error) {
-      if (request.current === token) setCheckError(errorMessage(error, '无法检测本地副本。请勿关闭编辑器，可用「另存为」保存副本。'));
+      if (request.current === token) {
+        setStatus(undefined);
+        setCheckError(errorMessage(error, '无法检测本地副本。请勿关闭编辑器，可用「另存为」保存副本。'));
+      }
     } finally {
       if (request.current === token) { request.current = null; setChecking(false); }
     }
@@ -600,13 +654,15 @@ function EditorRow({ edit, active, locked, beginWork, onSaved, onClose }: {
       <small title={edit.location.endpoint.path}><bdi>{edit.location.label}</bdi> · <bdi>{edit.location.endpoint.path}</bdi></small>
       {status && !status.connected && <p>原连接已断开。请在仍打开的编辑器中用「另存为」保存本地副本。</p>}
       {discard && <p>清理将永久删除本地编辑副本，不会修改服务器上的文件。请先保存需要保留的更改。</p>}
-      {(actionError || checkError) && <p className="field-error" role="alert">{actionError || checkError}</p>}
+      {actionError && <p className="field-error" role="alert">{actionError} 请保留本地副本，核对远程文件后再操作。</p>}
+      {checkError && <p className="field-error" role="alert">{checkError}</p>}
     </div>
     <div className="sftp-transfer-actions">
-      <span className="sftp-badge" role="status">{busy ? discard ? '正在清理' : '正在回传' : !status ? checking ? '正在检测' : '未检测' : !status.connected ? '已断开' : status.changed ? '未回传更改' : saved ? '已回传' : '无更改'}</span>
+      <span className="sftp-badge" role="status">{busy ? discard ? '正在清理' : '正在回传' : checkError ? '检测失败' : actionError ? '操作失败' : !status ? checking ? '正在检测' : '未检测' : !status.connected ? '已断开' : status.changed ? '未回传更改' : saved ? '已回传' : '无更改'}</span>
       {discard ? <><button ref={discardCancel} className="button secondary small" type="button" disabled={busy} onClick={() => setDiscard(false)}>取消</button>
         <button className="button destructive small" type="button" disabled={busy} onClick={() => { void act('close'); }}>确认清理</button></>
-        : <><button className="button primary small" type="button" disabled={busy || locked || !status?.connected || !status.changed} onClick={() => { void act('upload'); }}>回传修改</button>
+        : <><button className="tool-button" type="button" disabled={busy || checking} onClick={() => void check()}>重新检测</button>
+          <button className="button primary small" type="button" disabled={busy || locked || !status?.connected || !status.changed} onClick={() => { void act('upload'); }}>回传修改</button>
           <button className="button secondary small" type="button" disabled={busy} onClick={() => setDiscard(true)}>结束编辑…</button></>}
     </div>
   </li>;
@@ -681,6 +737,10 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
   const [listError, setListError] = useState('');
   const [pathText, setPathText] = useState('');
   const [showFilter, setShowFilter] = useState(false);
+  const [kind, setKind] = useState('');
+  const [bookmarks, setBookmarks] = useState<string[]>([]);
+  const [properties, setProperties] = useState<Entry>();
+  const filterButton = useRef<HTMLButtonElement>(null);
   const [showAddress, setShowAddress] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
   const [search, setSearch] = useState('');
@@ -748,6 +808,9 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
     setPathText('');
     setShowAddress(false);
     setShowFilter(false);
+    setKind('');
+    setProperties(undefined);
+    setBookmarks([]);
     setRoot('');
     setHistory({ paths: [], index: -1 });
     setSearch('');
@@ -812,17 +875,22 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
   useEffect(() => {
     if (!menu) return;
     if (!active) { dismissMenu(); return; }
-    menuPanel.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+    const anchor = menu.trigger.getBoundingClientRect();
+    menuPanel.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
     function outside(event: PointerEvent) {
       if (event.target instanceof Node && !menuPanel.current?.contains(event.target)) setMenu(undefined);
     }
+    function onScroll() {
+      const rect = menu?.trigger.getBoundingClientRect();
+      if (!rect || rect.x !== anchor.x || rect.y !== anchor.y) dismissMenu();
+    }
     window.addEventListener('pointerdown', outside);
     window.addEventListener('resize', dismissMenu);
-    window.addEventListener('scroll', dismissMenu, true);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       window.removeEventListener('pointerdown', outside);
       window.removeEventListener('resize', dismissMenu);
-      window.removeEventListener('scroll', dismissMenu, true);
+      window.removeEventListener('scroll', onScroll, true);
     };
   }, [menu, active]);
 
@@ -1017,6 +1085,8 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
         else setHistory({ paths: [...history.paths.slice(0, history.index + 1), result.path], index: history.index + 1 });
       }
       if (result.path !== directory.path) {
+        setProperties(undefined);
+        setKind('');
         setSearch('');
         setEditNotice('');
         resetSelection();
@@ -1162,7 +1232,8 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
   const pathParts = directory ? breadcrumbs(directory.path) : [];
   const firstCrumb = local ? pathParts.findIndex((crumb) => crumb.path === root) : 0;
   const crumbs = firstCrumb < 0 && directory ? [{ name: directory.path, path: directory.path }] : pathParts.slice(firstCrumb);
-  const visible = entries.filter((entry) => (showHidden || !(entry.hidden || entry.name.startsWith('.'))) && entry.name.toLowerCase().includes(query));
+  const visible = entries.filter(entry => (showHidden || !(entry.hidden || entry.name.startsWith('.'))) &&
+    (!kind || entryType(entry) === kind) && entry.name.toLowerCase().includes(query));
   visible.sort((first, second) => {
     const folders = Number(second.kind === 'directory') - Number(first.kind === 'directory');
     if (folders) return folders;
@@ -1170,7 +1241,10 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
       : sort.key === 'kind' ? nameOrder.compare(entryType(first), entryType(second)) : (first[sort.key] ?? -1) - (second[sort.key] ?? -1);
     return (sort.descending ? -primary : primary) || nameOrder.compare(first.name, second.name);
   });
-  const visibleSelected = visible.filter(({ name }) => selected.includes(name));
+  const selectedNames = new Set(selected);
+  const visibleSelected = visible.filter(({ name }) => selectedNames.has(name));
+  const selectedFiles = visibleSelected.filter(entry => entry.kind === 'file' && !entry.symlink && entry.size !== null);
+  const selectedSize = selectedFiles.reduce((sum, entry) => sum + entry.size!, 0);
   const currentName = visible.some(({ name }) => name === cursor) ? cursor : visible[0]?.name;
   const parent = directory && (local ? directory.parent : directory.path === '/' ? null : directory.path.slice(0, directory.path.lastIndexOf('/')) || '/');
   const chosenHosts = hosts.filter((profile) => `${profile.name} ${profile.username}@${addressLabel(profile)}`.toLowerCase().includes(hostQuery.trim().toLowerCase()));
@@ -1190,13 +1264,13 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
       }
     }
     anchor.current = entry.name;
-    setSelected(toggle ? (selected.includes(entry.name) ? selected.filter((name) => name !== entry.name) : [...selected, entry.name]) : [entry.name]);
+    setSelected(toggle ? (selectedNames.has(entry.name) ? selected.filter((name) => name !== entry.name) : [...selected, entry.name]) : [entry.name]);
   }
 
   function showMenu(event: { clientX: number; clientY: number }, trigger: HTMLElement, entry?: Entry) {
     if (!directory || edit || pickerOpenInPane() || nextHost) return;
-    const targets = entry ? (selected.includes(entry.name) ? visibleSelected : [entry]) : [];
-    if (entry && !selected.includes(entry.name)) {
+    const targets = entry ? (selectedNames.has(entry.name) ? visibleSelected : [entry]) : [];
+    if (entry && !selectedNames.has(entry.name)) {
       setSelected([entry.name]);
       setCursor(entry.name);
       anchor.current = entry.name;
@@ -1214,7 +1288,29 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
     if (location && canCopy && eligible(targets)) copy({ location, names: targets.map(({ name }) => name) });
   }
 
+  async function copyPaths(targets: Entry[]) {
+    if (!directory) return;
+    const paths = targets.length ? targets.map(entry => childPath(directory.path, entry.name)) : [directory.path];
+    const current = connection.current;
+    if (paths.some(path => /[\p{Cc}\u2028\u2029]/u.test(path))) {
+      setEditNotice('路径含控制字符或换行，未复制。');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(paths.join('\n'));
+      if (connection.current === current) setEditNotice(`已复制 ${paths.length} 条路径。`);
+    } catch {
+      if (connection.current === current) setEditNotice('无法访问剪贴板，请检查系统权限。');
+    }
+  }
+
+  function closeFilter() {
+    setSearch(''); setKind(''); setShowFilter(false); resetSelection();
+    filterButton.current?.focus({ preventScroll: true });
+  }
+
   function gridKeys(event: KeyboardEvent<HTMLElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     const ctrl = event.ctrlKey || event.metaKey;
     const index = visible.findIndex(({ name }) => name === currentName);
     const entry = visible[index];
@@ -1224,7 +1320,13 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
       const box = event.currentTarget.getBoundingClientRect();
       showMenu({ clientX: box.left + 16, clientY: box.top + 22 }, event.currentTarget, entry);
     } else if (event.key === 'Escape') resetSelection();
-    else if (ctrl && event.shiftKey && event.key.toLowerCase() === 'c') { if (available) copyEntries(visibleSelected); }
+    else if (ctrl && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+      if (available) { setShowFilter(true); focus(fileSearch.current); }
+    } else if (ctrl && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'c') {
+      if (available && !event.repeat && (visibleSelected.length || entry)) void copyPaths(visibleSelected.length ? visibleSelected : [entry!]);
+    } else if (event.altKey && event.key === 'Enter') {
+      if (available && entry) setProperties(entry);
+    } else if (ctrl && event.shiftKey && event.key.toLowerCase() === 'c') { if (available) copyEntries(visibleSelected); }
     else if (ctrl && event.key.toLowerCase() === 'a') setSelected(visible.map(({ name }) => name));
     else if (event.key === 'Enter') { if (available) openEntry(entry); }
     else if (event.key === ' ' && entry) selectEntry(entry, { shiftKey: event.shiftKey, ctrlKey: true, metaKey: false });
@@ -1256,10 +1358,9 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
       </div>
       {!directory && status.type !== 'idle' && <span className="sftp-badge sftp-connection-status" role="status">{statusLabels[status.type]}</span>}
       {directory && <>
-        <button className="sftp-header-button" type="button" aria-expanded={showFilter} aria-controls={`${prefix}-filter`} onClick={() => {
-          if (showFilter) { setSearch(''); resetSelection(); }
-          else focus(fileSearch.current);
-          setShowFilter(!showFilter);
+        <button ref={filterButton} className="sftp-header-button" type="button" title="筛选当前目录（Ctrl/⌘+F）" aria-expanded={showFilter} aria-controls={`${prefix}-filter`} onClick={() => {
+          if (showFilter) closeFilter();
+          else { setShowFilter(true); focus(fileSearch.current); }
         }}><Icon name="search" />筛选{showHidden && <span className="sftp-filter-mark" aria-label="显示隐藏文件已开启" />}</button>
         <button className="sftp-header-button" type="button" aria-label="更多文件操作" aria-haspopup="menu" disabled={!!edit || chooser || !!nextHost} onClick={(event) => {
           const box = event.currentTarget.getBoundingClientRect();
@@ -1349,11 +1450,20 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
                 }}><bdi>{name}</bdi></button>
               </span>)}
             </div>
+            <button className="icon-button" type="button" title="仅在本栏本次连接中保留" aria-label="收藏当前目录" aria-pressed={bookmarks.includes(directory.path)} disabled={browseBusy}
+              onClick={() => setBookmarks(paths => paths.includes(directory.path) ? paths.filter(path => path !== directory.path) : [...paths, directory.path])}><Icon name="star" size={15} /></button>
             <button className="icon-button" type="button" title="输入路径" aria-label="输入路径" aria-expanded={showAddress} disabled={browseBusy} onClick={() => {
               setShowAddress(!showAddress);
               if (!showAddress) focus(pathInput.current);
             }}><Icon name="pencil" size={14} /></button>
           </div>
+          {!!bookmarks.length && <div className="sftp-bookmarks">
+            <select aria-label="常用目录" value="" disabled={browseBusy} onChange={event => { if (event.target.value) void list(event.target.value); }}>
+              <option value="">常用目录 · 本次连接 ({bookmarks.length})</option>
+              {bookmarks.map(path => <option key={path} value={path}>{path}</option>)}
+            </select>
+            <button className="tool-button" onClick={() => setBookmarks([])}>清空收藏</button>
+          </div>}
           <form className="sftp-path" hidden={!showAddress} onSubmit={(event) => {
             event.preventDefault();
             if (browseBusy) return;
@@ -1370,7 +1480,19 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
           </form>
           <div className="sftp-filter-row" id={`${prefix}-filter`} hidden={!showFilter}>
             <label className="sftp-search sftp-file-search"><Icon name="search" size={14} /><input ref={fileSearch} type="search" aria-label="搜索当前目录" placeholder="搜索当前目录" value={search}
-              onChange={(event) => { setSearch(event.target.value); resetSelection(); }} /></label>
+              onChange={(event) => { setSearch(event.target.value); resetSelection(); }} onKeyDown={event => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                if (event.key === 'Escape') { event.preventDefault(); closeFilter(); }
+                if (event.key === 'Enter' && !browseBusy && visible[0]) {
+                  event.preventDefault();
+                  const first = visible[0];
+                  selectEntry(first, { shiftKey: false, ctrlKey: false, metaKey: false });
+                  rowNodes.current.get(first.name)?.focus();
+                }
+              }} /></label>
+            <select aria-label="筛选文件类型" value={kind} onChange={e => { setKind(e.target.value); resetSelection(); }}>
+              <option value="">全部类型</option>{[...Object.values(entryLabels), '链接'].map(label => <option key={label}>{label}</option>)}
+            </select>
             <button className="icon-button" type="button" title="显示隐藏文件" aria-label="显示隐藏文件" aria-pressed={showHidden} disabled={browseBusy} onClick={() => { setShowHidden(!showHidden); resetSelection(); }}><Icon name="eye" /></button>
           </div>
         </div>
@@ -1413,12 +1535,12 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
             </th>)}</tr></thead>
             <tbody>{parent && <tr className="sftp-parent"><td colSpan={4}><button type="button" aria-label="上一级" disabled={browseBusy} onClick={() => { void list(parent); }}><Icon name="folder" /><span>..</span></button></td></tr>}
               {visible.map((entry) => <tr key={entry.name} ref={(node) => { if (node) rowNodes.current.set(entry.name, node); else rowNodes.current.delete(entry.name); }}
-              aria-selected={selected.includes(entry.name)} tabIndex={entry.name === currentName ? 0 : -1}
+              aria-selected={selectedNames.has(entry.name)} tabIndex={entry.name === currentName ? 0 : -1}
               onClick={(event) => { if (!browseBusy) { selectEntry(entry, event); event.currentTarget.focus(); } }} onDoubleClick={() => openEntry(entry)} onKeyDown={gridKeys}
               onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); showMenu(event, event.currentTarget, entry); }}
               onPointerDown={(event) => {
                 if (event.button !== 0 || event.pointerType === 'touch' || event.ctrlKey || event.metaKey || event.shiftKey) return;
-                const targets = selected.includes(entry.name) ? visibleSelected : [entry];
+                const targets = selectedNames.has(entry.name) ? visibleSelected : [entry];
                 if (location && eligible(targets) && canCopy && !browseBusy && !menu) startDrag(event, { location, names: targets.map(({ name }) => name) });
               }}>
               <td><div className="sftp-entry" data-kind={entry.kind}>
@@ -1431,17 +1553,31 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
             </tr>)}</tbody>
           </table>
           {!visible.length && <div className="sftp-empty"><Icon name={query ? 'search' : 'folder'} size={24} />
-            <p>{listing ? '正在加载目录' : query ? '没有匹配的条目' : entries.length ? '此目录只有隐藏条目' : '此目录为空'}</p>
+            <p>{listing ? '正在加载目录' : query || kind ? '没有匹配的条目' : entries.length ? '此目录只有隐藏条目' : '此目录为空'}</p>
           </div>}
           {nativeOver ? <div className="sftp-drop-note">松开以上传到此目录</div> : drag && <div className="sftp-drop-note">复制 {drag.names.length} 项到此目录</div>}
         </div>
         <footer className="sftp-directory-footer" role="status"><span>{visible.length} 项{visible.length !== entries.length && `（共 ${entries.length} 项）`}</span>
           {visibleSelected.length > 0 && <span>{visibleSelected.length} 项已选</span>}
+          {!!selectedFiles.length && <span>已知文件大小 {fileSize(selectedSize)}</span>}
           {locked && <span>传输中，目录操作暂不可用</span>}
           {!locked && !local && dropEnabled && <span>可拖入本机文件或文件夹</span>}
         </footer>
       </>}
     </div>
+    {active && directory && properties && <WorkspaceDialog title="文件属性" close={() => setProperties(undefined)}>
+      <section className="tab-batch"><h2>文件属性</h2>
+        <dl className="sftp-properties">
+          <dt>完整路径</dt><dd><bdi>{childPath(directory.path, properties.name)}</bdi></dd>
+          <dt>类型</dt><dd>{entryType(properties)}</dd>
+          <dt>大小</dt><dd>{properties.kind === 'directory' ? '未递归统计' : properties.size == null ? '未知' : `${fileSize(properties.size)}（${properties.size} 字节）`}</dd>
+          <dt>修改时间</dt><dd>{modificationTime(properties.modified)}</dd>
+          <dt>POSIX 权限</dt><dd>{properties.permissions == null ? '未提供' : `${unixPermissions(properties.permissions)} · ${(properties.permissions & 0o7777).toString(8).padStart(4, '0')}`}</dd>
+        </dl>
+        <footer><button className="button secondary" onClick={() => { void copyPaths([properties]); setProperties(undefined); }}>复制路径</button>
+          <button className="button primary" onClick={() => setProperties(undefined)}>关闭</button></footer>
+      </section>
+    </WorkspaceDialog>}
     {menu && active && createPortal(<div className="sftp-context-menu menu-popover" role="menu" aria-label={`${sideLabel}文件操作`} ref={menuPanel}
       style={{ left: Math.max(4, Math.min(menu.x, window.innerWidth - 218)), top: Math.max(4, Math.min(menu.y, window.innerHeight - 340)) }}
       onKeyDown={(event) => {
@@ -1472,6 +1608,12 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
         }}><Icon name="pencil" />重命名</button>
         <button role="menuitem" type="button" disabled={browseBusy || !eligible(menu.entries)} onClick={() => startEdit({ type: 'delete', names: menu.entries.map(({ name }) => name) }, menu.trigger)}><Icon name="trash" />删除…</button>
       </>}
+      <button role="menuitem" type="button" disabled={browseBusy} onClick={() => {
+        dismissMenu(); focus(menu.trigger); void copyPaths(menu.entries);
+      }}><Icon name="copy" />{menu.entries.length ? '复制路径' : '复制当前目录路径'}</button>
+      {menu.entries.length === 1 && <button role="menuitem" type="button" disabled={browseBusy} onClick={() => {
+        dismissMenu(); menu.trigger.focus(); setProperties(menu.entries[0]);
+      }}><Icon name="info" />文件属性<kbd>Alt+Enter</kbd></button>}
       <button role="menuitem" type="button" disabled={browseBusy} onClick={() => startEdit({ type: 'create' }, menu.trigger)}><Icon name="folderPlus" />新建文件夹</button>
       {!local && location && <button role="menuitem" type="button" disabled={browseBusy} onClick={() => {
         addJobs([{ type: 'upload', target: location }]); dismissMenu(); focus(menu.trigger);
