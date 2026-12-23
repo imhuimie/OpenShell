@@ -1,11 +1,13 @@
+import { proxyIdentity } from './host-transfer';
 import type { HostProfile } from './hosts';
 
 type DirectoryRoute = HostProfile[] | undefined;
 
 async function directoryKey(profile: HostProfile, route: DirectoryRoute) {
   if (!route || (profile.jumpHostId ?? undefined) !== route.at(-1)?.id) throw new Error('跳板路径不可用。');
+  const proxy = proxyIdentity((route[0] ?? profile).proxy);
   const identity = JSON.stringify([profile.host, profile.port, profile.username,
-    ...route.map(hop => [hop.id, hop.host, hop.port, hop.username])]);
+    ...route.map(hop => [hop.id, hop.host, hop.port, hop.username]), ...(proxy ? [proxy] : [])]);
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(identity));
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
 }

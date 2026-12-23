@@ -17,6 +17,9 @@ use tokio::{
     time::timeout,
 };
 
+#[path = "loopback/proxy.rs"]
+mod proxy;
+
 const SIZE: TerminalSize = TerminalSize { cols: 84, rows: 26 };
 const OUTPUT_SIZE: usize = 2 * 1024 * 1024;
 const PASSWORD: &str = "loopback fixture password";
@@ -1478,6 +1481,7 @@ async fn sftp_jump_checks_target_key_and_cancels_only_child() {
         password(),
         HostTrust::Known(gateway.fingerprint.clone()),
         Some(jump.clone()),
+        None,
     ))
     .await;
     assert_eq!(
@@ -1497,12 +1501,19 @@ async fn sftp_jump_checks_target_key_and_cancels_only_child() {
         password(),
         trust.clone(),
         Some(jump.clone()),
+        None,
     ))
     .await;
     assert_eq!(refused.err(), Some(Error::ChannelOpenFailed));
     gateway.event(Event::JumpOpening).await;
     endpoint.host = "delayed.invalid".into();
-    let opening = tokio::spawn(sftp::open_via(endpoint, password(), trust, Some(jump)));
+    let opening = tokio::spawn(sftp::open_via(
+        endpoint,
+        password(),
+        trust,
+        Some(jump),
+        None,
+    ));
     gateway.event(Event::JumpOpening).await;
     opening.abort();
     assert!(opening.await.err().unwrap().is_cancelled());
@@ -1541,6 +1552,7 @@ async fn real_openssh_sftp_jump_round_trip_and_parent_disconnect() {
             password(),
             trust.clone(),
             Some(jump.clone()),
+            None,
         )
     };
     let client = within(open_files()).await.unwrap();

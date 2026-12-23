@@ -2,6 +2,8 @@
 
 mod forwarding;
 mod monitor;
+mod proxy;
+pub use proxy::{Proxy, ProxyKind};
 pub mod sftp;
 
 pub use forwarding::{ForwardInfo, LocalForwards};
@@ -202,6 +204,10 @@ pub enum Error {
     UnknownHost { fingerprint: String },
     HostKeyChanged { expected: String, actual: String },
     InvalidEndpoint,
+    InvalidProxy,
+    ProxyConnect(ErrorKind),
+    ProxyAuthenticationRejected,
+    ProxyHandshake,
     InvalidTerminalSize,
     Connect(ErrorKind),
     SetupTimeout,
@@ -230,6 +236,10 @@ impl fmt::Display for Error {
                     "SSH host key changed: expected {expected}, received {actual}"
                 )
             }
+            Self::InvalidProxy => f.write_str("代理配置或连接路径无效。"),
+            Self::ProxyConnect(_) => f.write_str("无法连接代理服务器，未回落直连。"),
+            Self::ProxyAuthenticationRejected => f.write_str("代理服务器拒绝了身份验证。"),
+            Self::ProxyHandshake => f.write_str("代理隧道建立失败，未回落直连。"),
             Self::InvalidEndpoint => f.write_str("SSH host, port and username are required"),
             Self::InvalidTerminalSize => f.write_str("SSH terminal size must be nonzero"),
             Self::Connect(kind) => write!(f, "Could not open the SSH socket: {kind}"),
@@ -278,7 +288,9 @@ fn network_error(kind: ErrorKind) -> bool {
 impl Error {
     pub fn retryable(&self) -> bool {
         match self {
-            Self::Connect(kind) => *kind == ErrorKind::ConnectionRefused || network_error(*kind),
+            Self::Connect(kind) | Self::ProxyConnect(kind) => {
+                *kind == ErrorKind::ConnectionRefused || network_error(*kind)
+            }
             Self::NetworkInterrupted => true,
             _ => false,
         }
@@ -420,8 +432,9 @@ impl JumpHost {
 }
 
 enum TransportGuard {
-    Direct {
-        _socket: SocketGuard,
+    Tcp {
+        socket: SocketGuard,
+        proxied: bool,
     },
     Jump {
         _cancel: tokio::sync::oneshot::Sender<()>,
@@ -532,6 +545,7 @@ impl SetupTimeout {
 #[derive(Clone, Default)]
 pub struct SessionOptions {
     pub jump: Option<JumpHost>,
+    pub proxy: Option<Proxy>,
     pub keepalive: Keepalive,
     pub setup_timeout: SetupTimeout,
 }
@@ -602,6 +616,9 @@ async fn authenticate(
     });
     let verifier = HostVerifier(trust.clone());
     let (mut client, transport) = if let Some(jump) = options.jump {
+        if options.proxy.is_some() {
+            return Err(Error::InvalidProxy);
+        }
         progress(ConnectionStage::OpenJumpChannel);
         let (stream, guard) = jump.connect(&endpoint).await?;
         progress(ConnectionStage::Handshake);
@@ -610,11 +627,15 @@ async fn authenticate(
             guard,
         )
     } else {
-        let (stream, socket) = connect_tcp(&endpoint, progress).await?;
+        let proxied = options.proxy.is_some();
+        let (stream, socket) = match options.proxy {
+            Some(proxy) => proxy.connect(&endpoint, progress).await?,
+            None => connect_tcp(&endpoint.host, endpoint.port, progress).await?,
+        };
         progress(ConnectionStage::Handshake);
         (
             client::connect_stream(config, stream, verifier).await?,
-            TransportGuard::Direct { _socket: socket },
+            TransportGuard::Tcp { socket, proxied },
         )
     };
     let fingerprint = match trust {
@@ -657,15 +678,16 @@ async fn authenticate(
 }
 
 async fn connect_tcp(
-    endpoint: &Endpoint,
+    host: &str,
+    port: u16,
     progress: &mut impl FnMut(ConnectionStage),
 ) -> Result<(TcpStream, SocketGuard), Error> {
-    let stream = if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
+    let stream = if let Ok(ip) = host.parse::<IpAddr>() {
         progress(ConnectionStage::ConnectTcp);
-        TcpStream::connect((ip, endpoint.port)).await
+        TcpStream::connect((ip, port)).await
     } else {
         progress(ConnectionStage::ResolveAddress);
-        let addresses: Vec<_> = tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+        let addresses: Vec<_> = tokio::net::lookup_host((host, port))
             .await
             .map_err(|error| Error::Connect(error.kind()))?
             .collect();
@@ -823,7 +845,7 @@ impl Session {
                 end @ (Some(ChannelMsg::Close) | None) => {
                     // Only the russh task knows why the sender vanished; batching may cancel next().
                     if end.is_none()
-                        && matches!(self._transport, TransportGuard::Direct { .. })
+                        && matches!(self._transport, TransportGuard::Tcp { .. })
                         && !self.remote_ended
                         && self.exit_status.is_none()
                     {

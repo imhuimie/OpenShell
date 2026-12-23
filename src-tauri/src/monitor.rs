@@ -70,7 +70,7 @@ pub(crate) async fn diagnostic_run(
     if !live.path.is_direct() {
         return Err(MonitorError::new(
             ErrorKind::InvalidRequest,
-            "此会话经跳板连接，不从本机直接探测目标。",
+            "此会话经代理或跳板连接，不从本机直接探测目标。",
         ));
     }
     let target = DiagnosticTarget::new(&live.endpoint.host, live.endpoint.port).map_err(|_| {

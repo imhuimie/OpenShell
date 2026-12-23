@@ -113,7 +113,7 @@ impl DeleteError {
 }
 
 pub async fn open(endpoint: Endpoint, auth: Auth, trust: HostTrust) -> Result<Sftp, Error> {
-    open_via(endpoint, auth, trust, None).await
+    open_via(endpoint, auth, trust, None, None).await
 }
 
 pub async fn open_via(
@@ -121,19 +121,24 @@ pub async fn open_via(
     auth: Auth,
     trust: HostTrust,
     jump: Option<crate::JumpHost>,
+    proxy: Option<crate::Proxy>,
 ) -> Result<Sftp, Error> {
     timeout(OPEN_TIMEOUT, async {
         let host = endpoint.host.clone();
         let port = endpoint.port;
         let options = crate::SessionOptions {
             jump,
+            proxy,
             ..Default::default()
         };
         let (transport, fingerprint, guard) =
             authenticate(endpoint, auth, trust, options, &mut |_| {}).await?;
         let peer = match &guard {
-            TransportGuard::Direct { _socket: socket } => socket.0.peer_addr().ok(),
-            TransportGuard::Jump { .. } => None,
+            TransportGuard::Tcp {
+                socket,
+                proxied: false,
+            } => socket.0.peer_addr().ok(),
+            TransportGuard::Tcp { proxied: true, .. } | TransportGuard::Jump { .. } => None,
         };
         let mut channel = transport
             .channel_open_session()
@@ -176,7 +181,7 @@ impl Sftp {
     pub fn same_server(&self, other: &Self) -> bool {
         match (self.peer, other.peer) {
             (Some(this), Some(that)) => this == that,
-            // A jump resolves names remotely; aliases may still address the same files.
+            // Jumps and proxies resolve names remotely; aliases may address the same files.
             _ => {
                 self.fingerprint == other.fingerprint
                     || (self.port == other.port && self.host.eq_ignore_ascii_case(&other.host))

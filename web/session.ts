@@ -6,13 +6,14 @@ import { terminalOptions, type Appearance } from './terminal-appearance';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 
+export type UpstreamProxy = { kind: 'socks5' | 'http'; host: string; port: number; username?: string };
 export type Address = { host: string; port: number; username: string };
 type Size = { cols: number; rows: number };
 export type Auth =
   | { type: 'password'; password: string }
   | { type: 'privateKey'; key: string; passphrase: string | null };
-export type SavedConnection = { type: 'saved'; address: Address; hostId: string; authMethod: Auth['type']; recordLog: boolean; passphrase?: string; loadAuth: () => Promise<Auth | null> };
-export type JumpSession = { sessionId: string; label: string; hops: (Address & { sessionId: string; hostId?: string })[] };
+export type SavedConnection = { type: 'saved'; address: Address & { proxy?: UpstreamProxy }; hostId: string; authMethod: Auth['type']; recordLog: boolean; passphrase?: string; loadAuth: () => Promise<Auth | null> };
+export type JumpSession = { sessionId: string; label: string; hops: (Address & { proxy?: UpstreamProxy; sessionId: string; hostId?: string })[] };
 export type Connection = (
   | { type: 'manual'; address: Address; recordLog: boolean; loadAuth: () => Promise<Auth> }
   | SavedConnection
@@ -230,6 +231,7 @@ export class SshWorkspace {
         ? { command: 'ssh_connect', request: { ...address, auth: await connection.loadAuth() } }
         : { command: 'ssh_connect_saved', request: {
           hostId: connection.hostId, host: address.host, port: address.port, username: address.username,
+          ...(connection.address.proxy && { proxy: connection.address.proxy }),
           authMethod: connection.authMethod, auth: await connection.loadAuth(), passphrase: connection.passphrase,
         } };
       if (this.session !== session) return;

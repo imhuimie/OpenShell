@@ -1,5 +1,5 @@
 use crate::{
-    bridge::{SavedHostRequest, Sessions},
+    bridge::{connection_path, SavedHostRequest, Sessions},
     hosts::{HostStore, JumpUse},
     sftp_drop::Drops,
     sftp_local::{LocalRoot, LocalRoots, LocalWriteDir},
@@ -103,7 +103,9 @@ pub(crate) async fn sftp_connect(
     let target = request.host.endpoint()?;
     let route = sessions.route(request.jump_session_id, Some(request.host.host_id), &target)?;
     let connection = Arc::new(Connection::new(route.as_ref().map(|route| &route.stopped)));
-    let (jump, path) = route.map(|route| (route.host, route.path)).unzip();
+    let parent = route
+        .as_ref()
+        .map(|route| JumpUse::Sftp(route.path.clone()));
     {
         let mut entries = state.0.lock().unwrap();
         entries.retain(|_, entry| !entry.closed.is_cancelled());
@@ -114,17 +116,14 @@ pub(crate) async fn sftp_connect(
     }
     let trust_store = sessions.trust();
     let open = async {
-        let (endpoint, mut auth) = request
+        let (endpoint, mut auth, proxy) = request
             .host
-            .resolve(
-                hosts.inner().clone(),
-                target,
-                path.clone().map(JumpUse::Sftp),
-            )
+            .resolve(hosts.inner().clone(), target, parent)
             .await?;
+        let path = connection_path(route.as_ref(), proxy.as_ref());
         let trust = trust_store.lock().unwrap().prepare_via(
             &endpoint,
-            path.as_ref(),
+            Some(&path),
             request.confirmed_fingerprint.as_deref(),
         );
         let trust = match trust {
@@ -140,12 +139,13 @@ pub(crate) async fn sftp_connect(
                 return Err(error);
             }
         };
-        let client = match sftp::open_via(endpoint.clone(), auth, trust, jump).await {
+        let jump = route.map(|route| route.host);
+        let client = match sftp::open_via(endpoint.clone(), auth, trust, jump, proxy).await {
             Ok(client) => client,
             Err(Error::UnknownHost { fingerprint }) => {
                 trust_store.lock().unwrap().challenge_via(
                     &endpoint,
-                    path.as_ref(),
+                    Some(&path),
                     fingerprint.clone(),
                 );
                 return Ok(ConnectResult::UnknownHost { fingerprint });

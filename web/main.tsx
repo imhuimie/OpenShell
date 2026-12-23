@@ -4,7 +4,8 @@ import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AuthMethods, CredentialFields, credentialLoader, type AuthMethod } from './credentials';
-import { AddressFields, HostLibrary, addressFrom, addressLabel, errorMessage, jumpPath, maxJumpHosts, pathLabel, sameServer, useHosts, type HostProfile, type LibraryView } from './hosts';
+import { proxyIdentity } from './host-transfer';
+import { AddressFields, HostLibrary, addressFrom, addressLabel, errorMessage, jumpPath, maxJumpHosts, pathLabel, proxyLabel, sameServer, useHosts, type HostProfile, type LibraryView } from './hosts';
 import { DismissibleDrawer } from './drawer';
 import { useHostPreferences } from './host-preferences';
 import { AppMenu } from './app-menu';
@@ -150,18 +151,19 @@ function App() {
     const parents = jump?.hops ?? [];
     if (!sessionId || !address || !readyIds.has(sessionId) || parents.length >= maxJumpHosts
       || parents.some(h => !readyIds.has(h.sessionId) || sameServer(h, address))) return [];
-    const hop = { sessionId, hostId: tab.host?.id, host: address.host, port: address.port, username: address.username };
-    const label = `${jump ? `${jump.label} → ` : ''}${tab.host?.name ?? tab.title} · ${address.username}@${addressLabel(address)}`;
+    const hop = { sessionId, proxy: tab.host?.proxy, hostId: tab.host?.id, host: address.host, port: address.port, username: address.username };
+    const label = `${jump ? `${jump.label} → ` : tab.host?.proxy ? `${proxyLabel(tab.host.proxy)} → ` : ''}${tab.host?.name ?? tab.title} · ${address.username}@${addressLabel(address)}`;
     return [{ sessionId, label, number: i + 1, hops: [...parents, hop] }];
   });
   function jumpOptions(host?: HostProfile, sessionId?: string) {
     const path = jumpPath(hosts, host?.jumpHostId, host);
     const candidates = jumpSessions.filter(({ hops }) => {
-      if (hops.some(h => h.sessionId === sessionId || (host && sameServer(h, host)))) return false;
+      if (host?.proxy || hops.some(h => h.sessionId === sessionId || (host && sameServer(h, host)))) return false;
       if (!host?.jumpHostId) return true;
       return path?.length === hops.length && hops.every((hop, index) => {
         const expected = path[index]!;
-        return hop.hostId === expected.id && sameServer(hop, expected) && hop.username === expected.username;
+        return hop.hostId === expected.id && sameServer(hop, expected) && hop.username === expected.username
+          && proxyIdentity(hop.proxy) === proxyIdentity(expected.proxy);
       });
     });
     return { gateway: pathLabel(path), jumpSessions: candidates };
@@ -191,7 +193,7 @@ function App() {
   }
 
   function connectBatch(profiles: HostProfile[]) {
-    if (!desktop || draft || profiles.length > MAX_TABS - tabs.length || profiles.some(host => host.jumpHostId || !host.hasStoredCredential || host.needsPassphrase)) return;
+    if (!desktop || draft || profiles.length > MAX_TABS - tabs.length || profiles.some(host => host.jumpHostId || host.proxy || !host.hasStoredCredential || host.needsPassphrase)) return;
     for (const host of profiles) openTab(host, undefined, storedConnection(host));
   }
 
@@ -413,7 +415,7 @@ function App() {
     const ready = readyPanes(templatePanes, hosts);
     return readTemplates().map(template => {
       const { items, resolved } = resolveTemplate(template, ready);
-      const switchTo = resolved && items.every(({ pane, slot }) => !pane?.viaJump && pane?.alias === slot.alias &&
+      const switchTo = resolved && items.every(({ pane, slot }) => !pane?.viaJump && !pane?.host?.proxy && pane?.alias === slot.alias &&
         ready.filter(p => p.host?.id === slot.hostId && p.alias === slot.alias).length === 1)
         ? () => applyWorkspace(resolved) : undefined;
       return { ...template, switchTo };
@@ -604,7 +606,7 @@ function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppeara
   const unavailable = (jump?: JumpSession) => !!jump && !jumpSessions.some(item => item.sessionId === jump.sessionId);
   const jumpLost = unavailable(tab.jump);
   const selectionLost = unavailable(selectedJump) || (!!host?.jumpHostId && !selectedJump);
-  const route = tab.jump ? `经 SSH 跳板${jumpLost ? '（已失效）' : ''} ${tab.jump.label}` : '直连';
+  const route = tab.jump ? `经 SSH 跳板${jumpLost ? '（已失效）' : ''} ${tab.jump.label}` : host?.proxy ? `经代理 ${proxyLabel(host.proxy)}` : '直连';
   const terminalHost = useRef<HTMLDivElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const workspace = useRef<SshWorkspace | null>(null);
@@ -630,7 +632,7 @@ function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppeara
   const [automatic, setAutomatic] = useState(false);
   const [interruption, setInterruption] = useState<string>();
   const [recoveryNotice, setRecoveryNotice] = useState('');
-  const canRecover = host && !host.jumpHostId && useStored && !needsPassphrase && !tab.jump;
+  const canRecover = host && !host.jumpHostId && !host.proxy && useStored && !needsPassphrase && !tab.jump;
 
   function connectStored(jump?: JumpSession) {
     if (host && useStored && !needsPassphrase && !connection.current) {
@@ -794,7 +796,7 @@ function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppeara
               {!!host.tags?.length && <div className="field-display"><Icon name="tag" /><span className="host-tags tags-wrap">{host.tags.map((label) => <span key={label}>{label}</span>)}</span></div>}
               <div className="field-display"><Icon name="terminal" />SSH · {host.username} · 端口 {host.port}</div>
             </div>}
-            <div className="drawer-section">
+            {host?.proxy ? <div className="drawer-section"><h3>上游代理</h3><bdi>{route} → {host.username}@{addressLabel(host)}</bdi><p className="hint">不允许直连或改用临时跳板。</p></div> : <div className="drawer-section">
               <h3><label htmlFor={`jump-${id}`}>SSH 跳板</label></h3>
               <select className="jump-select" id={`jump-${id}`} value={selectedJump?.sessionId ?? ''} aria-describedby={`jump-note-${id}`}
                 onChange={event => setSelectedJump(jumpSessions.find(item => item.sessionId === event.target.value))}>
@@ -803,10 +805,10 @@ function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppeara
                 {jumpSessions.map(item => <option key={item.sessionId} value={item.sessionId}>标签 {item.number} · {item.label}</option>)}
               </select>
               <p id={`jump-note-${id}`} className={selectionLost ? 'field-error' : 'hint'} role="status">
-                {host?.jumpHostId ? <>指定跳板：<bdi>{gateway}</bdi>。{!jumpSessions.length ? '请关闭此面板，先直连指定跳板路径的起点，再依次连接后续主机。' : selectionLost ? '请选择该跳板的一个已就绪标签。' : '请保持该标签连接。'}不允许回退直连。</>
+                {host?.jumpHostId ? <>指定跳板：<bdi>{gateway}</bdi>。{!jumpSessions.length ? '请关闭此面板，先连接指定跳板路径的起点，再依次连接后续主机。' : selectionLost ? '请选择该跳板的一个已就绪标签。' : '请保持该标签连接。'}不允许回退直连。</>
                   : selectionLost ? '跳板会话已失效，请重新选择跳板或手动切换为直连。' : selectedJump ? <><bdi>{selectedJump.label}</bdi>。请保持沿途会话连接。跳板选择仅用于本标签。</> : `可选择已就绪的 SSH 标签，最多 ${maxJumpHosts} 个跳板。`}
               </p>
-            </div>
+            </div>}
             <div className="drawer-section"><h3>SSH 凭据</h3>
               {!host && <AuthMethods value={method} change={setMethod} />}
               {host && <p className="auth-description">认证方式：{method === 'password' ? '密码' : '私钥'}</p>}
@@ -940,7 +942,7 @@ function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppeara
           {ended && !drawerVisible && <p className="terminal-ended" role="status">{ended}</p>}
           {showTransition && activeAddress && <ConnectionTransition id={id} title={host?.name ?? 'SSH 连接'} address={activeAddress}
             status={status} stages={stages} finishedAt={finishedAt} attempt={attempt} active={active} removing={removing} close={tab.pinned ? undefined : closeTab}
-            route={route} jumpLost={jumpLost} retry={() => {
+            route={route} proxied={!!host?.proxy} jumpLost={jumpLost} retry={() => {
               if (checkingFingerprint && activeAddress) setSessionStatus({ type: 'cancelled', address: activeAddress });
               setReconnect(true);
             }}
@@ -996,7 +998,7 @@ function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppeara
     }>
       <MonitorPanel key={lastSessionId} sessionId={lastSessionId} connected={status.type === 'ready' && status.id === lastSessionId}
         sidebar={showSystem ? sidebar : null} detail={showMonitor ? detail : null} host={host?.name ?? activeAddress.host}
-        address={addressLabel(activeAddress)} jump={!!tab.jump} openDetail={() => {
+        address={addressLabel(activeAddress)} jump={tab.jump ? '跳板' : host?.proxy ? '代理' : undefined} openDetail={() => {
           setMonitorOpen(true);
           if (systemLayout.narrow) systemLayout.toggle();
         }} />
@@ -1004,8 +1006,8 @@ function SessionPane({ systemLayout, terminalKeys, keys, appearance: baseAppeara
   </section>;
 }
 
-function ConnectionTransition({ id, title, address, status, stages, finishedAt, attempt, active, removing, close, retry, confirm, route, jumpLost }: {
-  route: string; jumpLost: boolean;
+function ConnectionTransition({ id, title, address, status, stages, finishedAt, attempt, active, removing, close, retry, confirm, route, proxied, jumpLost }: {
+  route: string; proxied: boolean; jumpLost: boolean;
   id: string; title: string; address: Address; status: Status; stages: readonly ConnectionStep[];
   finishedAt?: number; attempt: number;
   active: boolean; removing: boolean; close?: () => void; retry: () => void; confirm: (fingerprint: string) => void;
@@ -1059,7 +1061,7 @@ function ConnectionTransition({ id, title, address, status, stages, finishedAt, 
         <button className="button primary" type="button" disabled={removing || jumpLost} onClick={() => confirm(status.fingerprint)}>信任并重新连接</button>
         {jumpLost && <button className="button secondary" type="button" disabled={removing} onClick={retry}>重新选择跳板</button>}
       </section>}
-      {failed && <ConnectionError status={status} stage={current} />}
+      {failed && <ConnectionError status={status} stage={current} proxied={proxied} />}
       <ol id={`connection-log-${id}`} className="connection-log" aria-label="连接阶段" hidden={!logsOpen}>
         {stages.map(({ stage, time }, index) => {
           const previous = index + 1 < stages.length;
@@ -1074,11 +1076,12 @@ function ConnectionTransition({ id, title, address, status, stages, finishedAt, 
   </section>;
 }
 
-function ConnectionError({ status, stage }: { status: Extract<Status, { type: 'error' | 'closeFailed' | 'hostKeyChanged' }>; stage?: ConnectionStep['stage'] }) {
+function ConnectionError({ status, stage, proxied }: { proxied?: boolean; status: Extract<Status, { type: 'error' | 'closeFailed' | 'hostKeyChanged' }>; stage?: ConnectionStep['stage'] }) {
+  const proxyFailure = proxied && (stage === 'resolveAddress' || stage === 'connectTcp');
   const interrupted = !stage && status.type === 'error';
   return <div className="connection-error" role="alert">
     <h4><Icon name="info" />{interrupted ? '会话已中断' : status.type === 'hostKeyChanged' ? '连接已阻止' : labels[status.type]}</h4>
-    {status.type === 'error' && <p>{stage ? stageAdvice[stage] : '请先核对上次操作是否完成。重新连接不会自动重放输入。'}</p>}
+    {status.type === 'error' && <p>{proxyFailure ? '请核对代理地址、端口及认证信息，并确认代理能访问目标 SSH 服务。' : stage ? stageAdvice[stage] : '请先核对上次操作是否完成。重新连接不会自动重放输入。'}</p>}
     {status.type === 'hostKeyChanged' ? <>
       <p>请向管理员核实主机密钥变更。OpenShell 不会覆盖已信任的指纹。</p>
       <dl><dt>已信任指纹</dt><dd><code>{status.expected}</code></dd><dt>本次收到的指纹</dt><dd><code>{status.actual}</code></dd></dl>

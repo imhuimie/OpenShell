@@ -5,7 +5,7 @@ use keyring::macos::MacCredential as NativeCredential;
 use keyring::secret_service::SsCredential as NativeCredential;
 #[cfg(target_os = "windows")]
 use keyring::windows::WinCredential as NativeCredential;
-use openshell_ssh::{Auth, Endpoint};
+use openshell_ssh::{Auth, Endpoint, Proxy, ProxyKind};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -107,6 +107,68 @@ enum CredentialUpdate {
     },
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProxyProfile {
+    pub(crate) kind: ProxyKind,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) username: Option<String>,
+}
+
+impl ProxyProfile {
+    fn normalize(&mut self, jump: Option<Uuid>, target: &Endpoint) -> Result<(), String> {
+        if jump.is_some() {
+            return Err("不能同时设置代理和跳板。".into());
+        }
+        if self
+            .username
+            .as_ref()
+            .is_some_and(|name| name.contains(':') || !valid_proxy_field(name))
+        {
+            return Err("代理用户名应为 1 至 255 字节，不能包含冒号或控制字符。".into());
+        }
+        let endpoint = checked_endpoint(
+            self.host.clone(),
+            self.port,
+            self.username.clone().unwrap_or_else(|| "anonymous".into()),
+        )?;
+        self.host = endpoint.host;
+        for host in [&self.host, &target.host] {
+            if host
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+                && host.parse::<std::net::Ipv4Addr>().is_err()
+            {
+                return Err("请输入有效的代理和目标主机名或 IP 地址。".into());
+            }
+        }
+        if self.username.is_some() {
+            self.username = Some(endpoint.username);
+        }
+        if self.matches(target) {
+            return Err("代理与目标不能使用同一地址和端口。".into());
+        }
+        Ok(())
+    }
+
+    fn matches(&self, target: &Endpoint) -> bool {
+        self.port == target.port
+            && self.host.trim_end_matches('.') == target.host.trim_end_matches('.')
+    }
+}
+
+fn valid_proxy_field(value: &str) -> bool {
+    (1..=255).contains(&value.len()) && !value.chars().any(char::is_control)
+}
+
+fn proxy_password<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Zeroizing<String>>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.map(Zeroizing::new))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SaveHostRequest {
@@ -120,6 +182,11 @@ pub(crate) struct SaveHostRequest {
     username: String,
     auth_method: AuthMethod,
     jump_host_id: Option<Uuid>,
+    proxy: Option<ProxyProfile>,
+    #[serde(default)]
+    clear_proxy: bool,
+    #[serde(default, deserialize_with = "proxy_password")]
+    proxy_password: Option<Zeroizing<String>>,
     credential: CredentialUpdate,
 }
 
@@ -138,6 +205,8 @@ pub(crate) struct HostProfile {
     auth_method: AuthMethod,
     #[serde(skip_serializing_if = "Option::is_none")]
     jump_host_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<ProxyProfile>,
     has_stored_credential: bool,
     needs_passphrase: bool,
 }
@@ -170,6 +239,10 @@ struct HostRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     jump_host_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<ProxyProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy_credential_ref: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     credential_ref: Option<Uuid>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     needs_passphrase: bool,
@@ -187,6 +260,7 @@ impl HostRecord {
             username: self.username.clone(),
             auth_method: self.auth_method,
             jump_host_id: self.jump_host_id,
+            proxy: self.proxy.clone(),
             has_stored_credential: self.credential_ref.is_some(),
             needs_passphrase: self.credential_ref.is_some() && self.needs_passphrase,
         }
@@ -197,6 +271,46 @@ impl HostRecord {
             host_id,
             generation,
         })
+    }
+
+    fn proxy_slot(&self, host_id: Uuid) -> Option<CredentialSlot> {
+        self.proxy_credential_ref.map(|generation| CredentialSlot {
+            host_id,
+            generation,
+        })
+    }
+
+    fn resolve_proxy(
+        &self,
+        id: Uuid,
+        credentials: &dyn CredentialStore,
+    ) -> Result<Option<Proxy>, String> {
+        let Some(proxy) = &self.proxy else {
+            return Ok(None);
+        };
+        let password = if let Some(slot) = self.proxy_slot(id) {
+            let bytes = credentials.get(slot).map_err(StoreError::message)?;
+            let stored: ProxySecretRead =
+                serde_json::from_slice(&bytes).map_err(|_| INVALID_CREDENTIAL)?;
+            if stored.slot != slot || &stored.proxy != proxy {
+                return Err(INVALID_CREDENTIAL.into());
+            }
+            Some(
+                stored
+                    .password
+                    .filter(|value| valid_proxy_field(value))
+                    .ok_or(INVALID_CREDENTIAL)?,
+            )
+        } else {
+            None
+        };
+        Ok(Some(Proxy {
+            kind: proxy.kind,
+            host: proxy.host.clone(),
+            port: proxy.port,
+            username: proxy.username.clone(),
+            password,
+        }))
     }
 
     fn same_identity(&self, other: &Self) -> bool {
@@ -254,35 +368,43 @@ pub(crate) enum JumpUse {
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct JumpPath(Vec<(Option<Uuid>, Endpoint)>);
+pub(crate) struct JumpPath {
+    pub(crate) proxy: Option<ProxyProfile>,
+    hops: Vec<(Option<Uuid>, Endpoint)>,
+}
 
 impl JumpPath {
     pub(crate) fn endpoints(&self) -> impl Iterator<Item = &Endpoint> {
-        self.0.iter().map(|(_, endpoint)| endpoint)
+        self.hops.iter().map(|(_, endpoint)| endpoint)
     }
 
     pub(crate) fn is_direct(&self) -> bool {
-        self.0.is_empty()
+        self.proxy.is_none() && self.hops.is_empty()
     }
 
     pub(crate) fn push(&mut self, id: Option<Uuid>, endpoint: Endpoint) -> Result<(), String> {
-        if self.0.len() >= openshell_ssh::MAX_JUMP_HOPS {
+        if self.hops.len() >= openshell_ssh::MAX_JUMP_HOPS {
             return Err(format!(
                 "SSH 路径最多允许 {} 个跳板。",
                 openshell_ssh::MAX_JUMP_HOPS
             ));
         }
         self.check_target(id, &endpoint)?;
-        self.0.push((id, endpoint));
+        self.hops.push((id, endpoint));
         Ok(())
     }
 
     pub(crate) fn check_target(&self, id: Option<Uuid>, target: &Endpoint) -> Result<(), String> {
-        if self.0.iter().any(|(profile, hop)| {
-            (id.is_some() && *profile == id)
-                || (hop.port == target.port
-                    && hop.host.trim_end_matches('.') == target.host.trim_end_matches('.'))
-        }) {
+        if self
+            .proxy
+            .as_ref()
+            .is_some_and(|proxy| proxy.matches(target))
+            || self.hops.iter().any(|(profile, hop)| {
+                (id.is_some() && *profile == id)
+                    || (hop.port == target.port
+                        && hop.host.trim_end_matches('.') == target.host.trim_end_matches('.'))
+            })
+        {
             return Err("SSH 路径不能循环或重复使用同一地址和端口。".into());
         }
         Ok(())
@@ -302,11 +424,17 @@ impl HostFile {
         while let Some(parent) = next {
             let jump = self.hosts.get(&parent).ok_or("跳板主机不存在。")?;
             let endpoint = checked_endpoint(jump.host.clone(), jump.port, jump.username.clone())?;
+            if let Some(proxy) = &jump.proxy {
+                if jump.jump_host_id.is_some() || path.endpoints().any(|hop| proxy.matches(hop)) {
+                    return Err(INVALID_FILE.into());
+                }
+                path.proxy = Some(proxy.clone());
+            }
             path.push(Some(parent), endpoint)?;
             next = jump.jump_host_id;
         }
         path.check_target(Some(id), target)?;
-        path.0.reverse();
+        path.hops.reverse();
         Ok(path)
     }
 }
@@ -353,6 +481,22 @@ struct SecretWrite<'a> {
 struct SecretRead {
     binding: SecretBinding,
     secret: HostCredential,
+}
+
+#[derive(Serialize)]
+struct ProxySecretWrite<'a> {
+    slot: CredentialSlot,
+    proxy: &'a ProxyProfile,
+    password: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProxySecretRead {
+    slot: CredentialSlot,
+    proxy: ProxyProfile,
+    #[serde(deserialize_with = "proxy_password")]
+    password: Option<Zeroizing<String>>,
 }
 
 enum StoreError {
@@ -430,6 +574,7 @@ impl HostStore {
         Self(Arc::new(HostStoreInner { path, credentials }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve(
         &self,
         id: Uuid,
@@ -438,11 +583,12 @@ impl HostStore {
         supplied: Option<HostCredential>,
         passphrase: Option<Zeroizing<String>>,
         parent: Option<JumpUse>,
-    ) -> Result<(Endpoint, Auth), String> {
+        expected_proxy: Option<&ProxyProfile>,
+    ) -> Result<(Endpoint, Auth, Option<Proxy>), String> {
         self.run(|store, file| {
             let host = file.hosts.get(&id).ok_or(NO_HOST)?;
             let endpoint = checked_endpoint(host.host.clone(), host.port, host.username.clone())?;
-            if &endpoint != expected || host.auth_method != expected_method {
+            if &endpoint != expected || host.auth_method != expected_method || host.proxy.as_ref() != expected_proxy || (host.proxy.is_some() && parent.is_some()) {
                 return Err(CHANGED_HOST.into());
             }
             if let Some(jump_id) = host.jump_host_id {
@@ -493,7 +639,8 @@ impl HostStore {
                 }
                 (_, None, false) => {}
             }
-            Ok((endpoint, secret.into_auth()?))
+            let proxy = host.resolve_proxy(id, store.credentials.as_ref())?;
+            Ok((endpoint, secret.into_auth()?, proxy))
         })
     }
 
@@ -524,12 +671,36 @@ impl HostStore {
             return Err("主机分组名称无效。".into());
         }
         let tags = normalize_tags(request.tags)?;
+        let mut proxy = request.proxy;
+        if let Some(proxy) = &mut proxy {
+            if request.clear_proxy {
+                return Err("不能同时设置和清除代理。".into());
+            }
+            proxy.normalize(request.jump_host_id, &endpoint)?;
+        }
+        if let Some(password) = &request.proxy_password {
+            if proxy
+                .as_ref()
+                .and_then(|proxy| proxy.username.as_ref())
+                .is_none()
+                || !valid_proxy_field(password)
+            {
+                return Err("代理密码需要用户名，且应为 1 至 255 字节，不能包含控制字符。".into());
+            }
+        }
         self.run(|store, mut file| {
             let (id, old) = match request.id {
                 Some(id) => (id, Some(file.hosts.get(&id).ok_or(NO_HOST)?)),
                 None => (Uuid::new_v4(), None),
             };
             let old_slot = old.and_then(|host| host.slot(id));
+            let old_proxy_slot = old.and_then(|host| host.proxy_slot(id));
+            if old.is_some_and(|host| host.proxy.is_some())
+                && proxy.is_none()
+                && !request.clear_proxy
+            {
+                return Err("此主机已配置代理，请刷新档案后显式清除代理。".into());
+            }
             let mut host = HostRecord {
                 name: name.into(),
                 group: group.map(str::to_owned),
@@ -539,12 +710,16 @@ impl HostStore {
                 username: endpoint.username.clone(),
                 auth_method: request.auth_method,
                 jump_host_id: request.jump_host_id,
+                proxy,
+                proxy_credential_ref: None,
                 credential_ref: None,
                 needs_passphrase: false,
             };
             if file.is_jump(id)
                 && !old.is_some_and(|old| {
-                    old.jump_host_id == host.jump_host_id && old.same_identity(&host)
+                    old.jump_host_id == host.jump_host_id
+                        && old.proxy == host.proxy
+                        && old.same_identity(&host)
                 })
             {
                 return Err("此主机正被用作跳板，请先解除引用再更改连接身份或设置跳板。".into());
@@ -552,7 +727,34 @@ impl HostStore {
             if let Some(jump_id) = host.jump_host_id {
                 file.jump_path(id, &endpoint, jump_id)?;
             }
-            let staged = match request.credential {
+            let mut staged = Vec::new();
+            if let Some(proxy) = host.proxy.as_ref().filter(|proxy| proxy.username.is_some()) {
+                if let Some(password) = request.proxy_password {
+                    let slot = CredentialSlot {
+                        host_id: id,
+                        generation: Uuid::new_v4(),
+                    };
+                    let mut bytes = Zeroizing::new(Vec::new());
+                    serde_json::to_writer(
+                        &mut *bytes,
+                        &ProxySecretWrite {
+                            slot,
+                            proxy,
+                            password: &password,
+                        },
+                    )
+                    .map_err(|_| "无法处理代理凭据。")?;
+                    host.proxy_credential_ref = Some(slot.generation);
+                    staged.push((slot, bytes));
+                } else {
+                    host.proxy_credential_ref = Some(
+                        old.filter(|old| old.proxy == host.proxy)
+                            .and_then(|old| old.proxy_credential_ref)
+                            .ok_or("请为此代理用户名设置密码。")?,
+                    );
+                }
+            }
+            match request.credential {
                 CredentialUpdate::Keep => {
                     if let Some(slot) = old_slot {
                         if !old.is_some_and(|old| host.same_identity(old)) {
@@ -564,9 +766,8 @@ impl HostStore {
                         host.credential_ref = Some(slot.generation);
                         host.needs_passphrase = old.unwrap().needs_passphrase;
                     }
-                    None
                 }
-                CredentialUpdate::Clear => None,
+                CredentialUpdate::Clear => {}
                 CredentialUpdate::Replace { secret } => {
                     if secret.validate()? != host.auth_method {
                         return Err("凭据类型与主机的认证方式不匹配。".into());
@@ -598,20 +799,28 @@ impl HostStore {
                     )
                     .map_err(|_| "无法处理凭据。".to_owned())?;
 
-                    // Journal the unreferenced slot before touching the keyring so interruption cannot make it unreachable.
-                    file.cleanup.push(slot);
-                    store.write(&file)?;
+                    host.credential_ref = Some(slot.generation);
+                    staged.push((slot, bytes));
+                }
+                CredentialUpdate::Generated { .. } => return Err("无法读取密钥库凭据。".into()),
+            }
+            if !staged.is_empty() {
+                // Journal both slots before the first keyring write so a partial update is recoverable.
+                let before = file.cleanup.len();
+                file.cleanup.extend(staged.iter().map(|(slot, _)| *slot));
+                store.write(&file)?;
+                for (slot, bytes) in staged {
                     if let Err(error) = store.credentials.put(slot, &bytes) {
                         store.clean(&mut file);
                         return Err(error.message());
                     }
-                    host.credential_ref = Some(slot.generation);
-                    Some(slot)
                 }
-                CredentialUpdate::Generated { .. } => return Err("无法读取密钥库凭据。".into()),
-            };
-            if let Some(slot) = staged {
-                file.cleanup.retain(|item| *item != slot);
+                file.cleanup.truncate(before);
+            }
+            if let Some(slot) =
+                old_proxy_slot.filter(|slot| host.proxy_credential_ref != Some(slot.generation))
+            {
+                file.cleanup.push(slot);
             }
             if let Some(slot) = old_slot.filter(|slot| host.credential_ref != Some(slot.generation))
             {
@@ -633,9 +842,8 @@ impl HostStore {
                 return Err("此主机正被用作跳板，请先解除引用再删除。".into());
             }
             if let Some(host) = file.hosts.remove(&id) {
-                if let Some(slot) = host.slot(id) {
-                    file.cleanup.push(slot);
-                }
+                file.cleanup.extend(host.slot(id));
+                file.cleanup.extend(host.proxy_slot(id));
                 store.write(&file)?;
             } else if !file.cleanup.iter().any(|slot| slot.host_id == id) {
                 return Err(NO_HOST.into());
@@ -670,16 +878,35 @@ impl HostStoreInner {
     }
 
     fn read(&self) -> Result<HostFile, String> {
-        let file: HostFile = match File::open(&self.path) {
+        let mut file: HostFile = match File::open(&self.path) {
             Ok(file) => serde_json::from_reader(BufReader::new(file)).map_err(|_| INVALID_FILE)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HostFile::default()),
             Err(_) => return Err("无法读取主机档案。".into()),
         };
+        for host in file.hosts.values_mut() {
+            if let Some(proxy) = &mut host.proxy {
+                let target = checked_endpoint(host.host.clone(), host.port, host.username.clone())
+                    .map_err(|_| INVALID_FILE)?;
+                proxy
+                    .normalize(host.jump_host_id, &target)
+                    .map_err(|_| INVALID_FILE)?;
+            }
+            if host
+                .proxy
+                .as_ref()
+                .is_some_and(|proxy| proxy.username.is_some())
+                != host.proxy_credential_ref.is_some()
+                || (host.proxy_credential_ref.is_some()
+                    && host.proxy_credential_ref == host.credential_ref)
+            {
+                return Err(INVALID_FILE.into());
+            }
+        }
         if file.cleanup.iter().any(|slot| {
-            file.hosts
-                .get(&slot.host_id)
-                .and_then(|host| host.credential_ref)
-                == Some(slot.generation)
+            file.hosts.get(&slot.host_id).is_some_and(|host| {
+                host.credential_ref == Some(slot.generation)
+                    || host.proxy_credential_ref == Some(slot.generation)
+            })
         }) {
             return Err(INVALID_FILE.into());
         }
@@ -775,6 +1002,7 @@ mod tests {
         entries: BTreeMap<(Uuid, Uuid), Vec<u8>>,
         unavailable: bool,
         fail_delete: bool,
+        puts_until_failure: Option<usize>,
     }
 
     fn key(slot: CredentialSlot) -> (Uuid, Uuid) {
@@ -786,6 +1014,12 @@ mod tests {
             let mut inner = self.0.lock().unwrap();
             if inner.unavailable {
                 return Err(StoreError::Unavailable);
+            }
+            if let Some(remaining) = inner.puts_until_failure.take() {
+                if remaining == 1 {
+                    return Err(StoreError::Unavailable);
+                }
+                inner.puts_until_failure = Some(remaining - 1);
             }
             inner.entries.insert(key(slot), secret.to_vec());
             Ok(())
@@ -840,6 +1074,9 @@ mod tests {
             username: "user".into(),
             auth_method,
             jump_host_id: None,
+            proxy: None,
+            clear_proxy: false,
+            proxy_password: None,
             credential,
         }
     }
@@ -879,14 +1116,273 @@ mod tests {
         id: Uuid,
         supplied: Option<HostCredential>,
     ) -> Result<(Endpoint, Auth), String> {
-        store.resolve(
-            id,
+        store
+            .resolve(
+                id,
+                &endpoint("example.test", "user"),
+                AuthMethod::Password,
+                supplied,
+                None,
+                None,
+                None,
+            )
+            .map(|(endpoint, auth, proxy)| {
+                assert!(proxy.is_none());
+                (endpoint, auth)
+            })
+    }
+
+    fn proxied(id: Option<Uuid>, password: Option<&str>) -> SaveHostRequest {
+        let mut req = request(id, AuthMethod::Password, CredentialUpdate::Keep);
+        req.proxy = Some(ProxyProfile {
+            kind: ProxyKind::Http,
+            host: "PROXY.test.".into(),
+            port: 8080,
+            username: Some("account".into()),
+        });
+        req.proxy_password = password.map(|s| Zeroizing::new(s.into()));
+        req
+    }
+
+    #[test]
+    fn second_put_failure_preserves_both_credentials_and_reclaims_staged_slots() {
+        let (_dir, backend, store) = fixture();
+        let mut initial = proxied(None, Some("old-proxy"));
+        initial.credential = replacement("old-ssh");
+        let profile = store.save(initial).unwrap().profile;
+        let previous = backend
+            .0
+            .lock()
+            .unwrap()
+            .entries
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(previous.len(), 2);
+        let mut update = proxied(Some(profile.id), Some("new-proxy"));
+        update.credential = replacement("new-ssh");
+        backend.0.lock().unwrap().puts_until_failure = Some(2);
+        assert_eq!(
+            store.save(update).err().as_deref(),
+            Some(UNAVAILABLE_CREDENTIAL)
+        );
+        assert!(store.0.read().unwrap().cleanup.is_empty());
+        assert!(backend
+            .0
+            .lock()
+            .unwrap()
+            .entries
+            .keys()
+            .copied()
+            .eq(previous));
+        let connection = store.resolve(
+            profile.id,
             &endpoint("example.test", "user"),
             AuthMethod::Password,
-            supplied,
             None,
             None,
-        )
+            None,
+            profile.proxy.as_ref(),
+        );
+        assert!(
+            matches!(connection, Ok((_, Auth::Password(value), Some(Proxy { password: Some(pass), .. }))) if value == "old-ssh" && pass.as_str() == "old-proxy")
+        );
+    }
+
+    #[test]
+    fn proxy_password_is_separate_bound_and_cleared_only_explicitly() {
+        let (dir, backend, store) = fixture();
+        let input = serde_json::json!({
+            "name":"Server", "host":"example.test", "username":"user", "port":22,
+            "authMethod":"password", "credential":{"type":"replace", "secret":{"type":"password", "password":"ssh-marker"}},
+            "proxy":{"kind":"http", "host":"PROXY.test.", "port":8080, "username":"account"}, "proxyPassword":"proxy-marker"
+        });
+        let saved = store.save(serde_json::from_value(input).unwrap()).unwrap();
+        let id = saved.profile.id;
+        let ipc = serde_json::to_string(&saved).unwrap();
+        let path = dir.path().join("hosts.json");
+        let disk = fs::read_to_string(&path).unwrap();
+        for marker in ["proxy-marker", "ssh-marker", "proxyPassword"] {
+            assert!(!ipc.contains(marker) && !disk.contains(marker));
+        }
+        assert!(!ipc.contains("proxyCredentialRef"));
+        let store = HostStore::with_backend(path, Box::new(backend.clone()));
+        let proxy = store.list().unwrap().pop().unwrap().proxy.unwrap();
+        assert_eq!(proxy.host, "proxy.test.");
+        let connect = || {
+            store.resolve(
+                id,
+                &endpoint("example.test", "user"),
+                AuthMethod::Password,
+                None,
+                None,
+                None,
+                Some(&proxy),
+            )
+        };
+        assert_eq!(backend.0.lock().unwrap().entries.len(), 2);
+        assert!(store.save(proxied(Some(id), None)).is_ok());
+        assert!(
+            matches!(connect(), Ok((_, Auth::Password(value), Some(Proxy {password: Some(pass), ..}))) if value == "ssh-marker" && pass.as_str() == "proxy-marker")
+        );
+        let mut edit = proxied(Some(id), None);
+        edit.proxy.as_mut().unwrap().kind = ProxyKind::Socks5;
+        assert!(store.save(edit).is_err());
+        let old = store.0.read().unwrap().hosts[&id].proxy_slot(id).unwrap();
+        let old_bytes = backend.0.lock().unwrap().entries[&key(old)].clone();
+        store.save(proxied(Some(id), Some("replacement"))).unwrap();
+        let new = store.0.read().unwrap().hosts[&id].proxy_slot(id).unwrap();
+        assert!(old != new);
+        backend
+            .0
+            .lock()
+            .unwrap()
+            .entries
+            .insert(key(new), old_bytes);
+        assert_eq!(connect().err().as_deref(), Some(INVALID_CREDENTIAL));
+        let mut anonymous = proxied(Some(id), None);
+        anonymous.proxy.as_mut().unwrap().username = None;
+        backend.0.lock().unwrap().fail_delete = true;
+        assert!(store.save(anonymous).unwrap().cleanup_pending);
+        assert!(store
+            .save(request(
+                Some(id),
+                AuthMethod::Password,
+                CredentialUpdate::Keep
+            ))
+            .is_err());
+        backend.0.lock().unwrap().fail_delete = false;
+        let mut clear = request(Some(id), AuthMethod::Password, CredentialUpdate::Keep);
+        clear.clear_proxy = true;
+        assert!(!store.save(clear).unwrap().cleanup_pending);
+        assert_eq!(backend.0.lock().unwrap().entries.len(), 1);
+        assert!(resolve(&store, id, None).is_ok());
+    }
+
+    #[test]
+    fn proxy_identity_is_checked_before_credentials_and_preserved_across_hops() {
+        let (_dir, backend, store) = fixture();
+        let mut req = proxied(None, Some("proxy-marker"));
+        req.credential = replacement("ssh-marker");
+        let root = store.save(req).unwrap().profile;
+        let mut target = request(None, AuthMethod::Password, replacement("target-marker"));
+        target.host = "target.test".into();
+        target.jump_host_id = Some(root.id);
+        let id = store.save(target).unwrap().profile.id;
+        let mut edit = proxied(Some(root.id), Some("replacement"));
+        edit.proxy.as_mut().unwrap().port += 1;
+        assert!(store.save(edit).is_err());
+        let mut route = JumpPath {
+            proxy: root.proxy.clone(),
+            hops: vec![],
+        };
+        assert!(!route.is_direct());
+        let first = endpoint("example.test", "user");
+        route.push(Some(root.id), first.clone()).unwrap();
+        let connect = |path| {
+            store.resolve(
+                id,
+                &endpoint("target.test", "user"),
+                AuthMethod::Password,
+                None,
+                None,
+                Some(JumpUse::Sftp(path)),
+                None,
+            )
+        };
+        assert!(connect(route.clone()).is_ok());
+        backend.0.lock().unwrap().unavailable = true;
+        assert_eq!(
+            resolve(&store, root.id, None).err().as_deref(),
+            Some(CHANGED_HOST)
+        );
+        assert_eq!(
+            store
+                .resolve(
+                    root.id,
+                    &first,
+                    AuthMethod::Password,
+                    None,
+                    None,
+                    Some(JumpUse::Terminal(JumpPath::default())),
+                    root.proxy.as_ref()
+                )
+                .err()
+                .as_deref(),
+            Some(CHANGED_HOST)
+        );
+        route.proxy.as_mut().unwrap().username = None;
+        assert_eq!(connect(route.clone()).err().as_deref(), Some(REQUIRED_JUMP));
+        route.proxy = None;
+        assert_eq!(connect(route).err().as_deref(), Some(REQUIRED_JUMP));
+        backend.0.lock().unwrap().unavailable = false;
+        let mut file = store.0.read().unwrap();
+        let slot = file.hosts[&root.id].proxy_slot(root.id).unwrap();
+        file.hosts
+            .get_mut(&root.id)
+            .unwrap()
+            .proxy
+            .as_mut()
+            .unwrap()
+            .kind = ProxyKind::Socks5;
+        store.0.write(&file).unwrap();
+        assert_eq!(
+            store
+                .resolve(
+                    root.id,
+                    &first,
+                    AuthMethod::Password,
+                    None,
+                    None,
+                    None,
+                    file.hosts[&root.id].proxy.as_ref()
+                )
+                .err()
+                .as_deref(),
+            Some(INVALID_CREDENTIAL)
+        );
+        file.cleanup.push(slot);
+        store.0.write(&file).unwrap();
+        assert_eq!(store.list().err().as_deref(), Some(INVALID_FILE));
+    }
+
+    #[test]
+    fn proxy_validation_rejects_invalid_endpoints_and_credentials() {
+        let (_dir, backend, store) = fixture();
+        assert!(store.save(proxied(None, None)).is_err());
+        for value in ["", "a\rb", &"é".repeat(128)] {
+            assert!(store.save(proxied(None, Some(value))).is_err());
+            let mut req = proxied(None, Some("valid"));
+            req.proxy.as_mut().unwrap().username = Some(value.into());
+            assert!(store.save(req).is_err());
+        }
+        for name in [None, Some("user:name".into())] {
+            let mut req = proxied(None, Some("valid"));
+            req.proxy.as_mut().unwrap().username = name;
+            assert!(store.save(req).is_err());
+        }
+        for host in ["EXAMPLE.test.", "http://proxy.test", "127.1"] {
+            let mut req = proxied(None, Some("valid"));
+            let proxy = req.proxy.as_mut().unwrap();
+            proxy.host = host.into();
+            proxy.port = 22;
+            assert!(store.save(req).is_err());
+        }
+        for host in ["127.1", "127.0.0.1."] {
+            let mut req = proxied(None, Some("valid"));
+            req.host = host.into();
+            assert!(store.save(req).is_err());
+        }
+        let mut req = proxied(None, Some("valid"));
+        req.jump_host_id = Some(Uuid::new_v4());
+        assert!(store.save(req).err().unwrap().contains("不能同时"));
+        assert!(backend.0.lock().unwrap().entries.is_empty());
+        let mut req = proxied(None, Some(&"x".repeat(255)));
+        req.proxy.as_mut().unwrap().host = "[2001:db8::1]".into();
+        let profile = store.save(req).unwrap().profile;
+        assert_eq!(profile.proxy.unwrap().host, "2001:db8::1");
+        store.delete(profile.id).unwrap();
+        assert!(backend.0.lock().unwrap().entries.is_empty());
     }
 
     #[test]
@@ -911,20 +1407,19 @@ mod tests {
                 None,
                 None,
                 parent.cloned().map(JumpUse::Terminal),
+                None,
             )
         };
-        let live = JumpPath(vec![(Some(jump_id), endpoint("jump.test", "user"))]);
+        let via = |id, username| JumpPath {
+            proxy: None,
+            hops: vec![(Some(id), endpoint("jump.test", username))],
+        };
+        let live = via(jump_id, "user");
         backend.0.lock().unwrap().unavailable = true;
         for parent in [
             None,
-            Some(JumpPath(vec![(
-                Some(Uuid::new_v4()),
-                endpoint("jump.test", "user"),
-            )])),
-            Some(JumpPath(vec![(
-                Some(jump_id),
-                endpoint("jump.test", "other"),
-            )])),
+            Some(via(Uuid::new_v4(), "user")),
+            Some(via(jump_id, "other")),
         ] {
             assert_eq!(
                 connect(parent.as_ref()).err().as_deref(),
@@ -950,6 +1445,7 @@ mod tests {
             None,
             None,
             Some(JumpUse::Sftp(live)),
+            None,
         );
         assert!(stale.err().unwrap().contains("未配置 SFTP 跳板"));
         backend.0.lock().unwrap().unavailable = false;
@@ -981,16 +1477,19 @@ mod tests {
                 None,
                 None,
                 Some(JumpUse::Sftp(route.clone())),
+                None,
             )
         };
         backend.0.lock().unwrap().unavailable = true;
         let mut wrong_id = path.clone();
-        wrong_id.0[0].0 = None;
+        wrong_id.hops[0].0 = None;
         let mut stale = path.clone();
-        stale.0[0].1.username = "other".into();
+        stale.hops[0].1.username = "other".into();
         let mut reversed = path.clone();
-        reversed.0.reverse();
-        for wrong in [wrong_id, stale, reversed, JumpPath(path.0[1..].to_vec())] {
+        reversed.hops.reverse();
+        let mut partial = path.clone();
+        partial.hops.remove(0);
+        for wrong in [wrong_id, stale, reversed, partial] {
             assert_eq!(connect(&wrong).err().as_deref(), Some(REQUIRED_JUMP));
         }
         backend.0.lock().unwrap().unavailable = false;
@@ -1265,7 +1764,7 @@ mod tests {
             if endpoint.host == "example.test" && endpoint.port == 22 && endpoint.username == "user" && value == "pw-marker1")
         );
         assert!(
-            matches!(store.resolve(key_id, &endpoint("example.test", "user"), AuthMethod::PrivateKey, None, None, None), Ok((_, Auth::PrivateKey { key, passphrase }))
+            matches!(store.resolve(key_id, &endpoint("example.test", "user"), AuthMethod::PrivateKey, None, None, None, None), Ok((_, Auth::PrivateKey { key, passphrase }, None))
             if key == "private-key-marker2\n" && passphrase.as_deref() == Some("passphrase-marker3"))
         );
     }
@@ -1316,12 +1815,13 @@ mod tests {
                     None,
                     value.map(|value| Zeroizing::new(value.to_owned())),
                     None,
+                    None,
                 )
             };
             assert_eq!(connect(None).is_ok(), remembered);
             assert_eq!(connect(Some(passphrase)).is_ok(), !remembered);
             assert!(
-                matches!(connect((!remembered).then_some(passphrase)), Ok((_, Auth::PrivateKey { passphrase: Some(value), .. })) if value == passphrase)
+                matches!(connect((!remembered).then_some(passphrase)), Ok((_, Auth::PrivateKey { passphrase: Some(value), .. }, None)) if value == passphrase)
             );
         }
     }
@@ -1403,7 +1903,15 @@ mod tests {
         assert!(backend.0.lock().unwrap().entries.is_empty());
         let expected = endpoint("elsewhere.test", "user");
         assert!(store
-            .resolve(id, &expected, AuthMethod::PrivateKey, None, None, None)
+            .resolve(
+                id,
+                &expected,
+                AuthMethod::PrivateKey,
+                None,
+                None,
+                None,
+                None
+            )
             .is_err());
         assert!(store
             .resolve(
@@ -1411,6 +1919,7 @@ mod tests {
                 &expected,
                 AuthMethod::PrivateKey,
                 Some(password("wrong-type")),
+                None,
                 None,
                 None
             )
@@ -1420,7 +1929,7 @@ mod tests {
             passphrase: None,
         };
         assert!(
-            matches!(store.resolve(id, &expected, AuthMethod::PrivateKey, Some(temporary), None, None), Ok((endpoint, Auth::PrivateKey { key, .. }))
+            matches!(store.resolve(id, &expected, AuthMethod::PrivateKey, Some(temporary), None, None, None), Ok((endpoint, Auth::PrivateKey { key, .. }, None))
             if endpoint.host == "elsewhere.test" && key == "one-time-key")
         );
         assert!(backend.0.lock().unwrap().entries.is_empty());
@@ -1458,6 +1967,7 @@ mod tests {
                     AuthMethod::Password,
                     None,
                     None,
+                    None,
                     None
                 )
                 .err()
@@ -1474,7 +1984,7 @@ mod tests {
         backend.0.lock().unwrap().unavailable = true;
         assert_eq!(
             store
-                .resolve(id, &before, AuthMethod::PrivateKey, None, None, None)
+                .resolve(id, &before, AuthMethod::PrivateKey, None, None, None, None)
                 .err()
                 .as_deref(),
             Some(CHANGED_HOST)
@@ -1490,6 +2000,7 @@ mod tests {
                     AuthMethod::Password,
                     Some(password("for-old-target")),
                     None,
+                    None,
                     None
                 )
                 .err()
@@ -1498,8 +2009,8 @@ mod tests {
         );
         let current = endpoint("elsewhere.test", "user");
         assert!(
-            matches!(store.resolve(id, &current, AuthMethod::Password, Some(password("for-current-target")), None, None),
-            Ok((_, Auth::Password(value))) if value == "for-current-target")
+            matches!(store.resolve(id, &current, AuthMethod::Password, Some(password("for-current-target")), None, None, None),
+            Ok((_, Auth::Password(value), None)) if value == "for-current-target")
         );
     }
 

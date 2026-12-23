@@ -587,6 +587,7 @@ label .address-entry { margin-top: 4px; }
 .terminal-toolbar { display: flex; flex: none; justify-content: space-between; align-items: center; gap: 7px; min-height: 33px; padding: 2px 8px; background: var(--surface); }
 .terminal-route { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); font-size: 12px; }
 .form-fields .jump-select { text-overflow: ellipsis; }
+.connection .drawer-section bdi { overflow-wrap: anywhere; }
 .terminal-actions, .dock-actions { display: flex; align-items: center; gap: 5px; }
 .terminal-search { display: flex; align-items: center; flex: 1; min-width: 0; gap: 4px; }
 .terminal-search label { display: flex; align-items: center; flex: 1; min-width: 0; gap: 6px; height: 28px; padding: 0 8px; border-radius: 6px; color: var(--muted); background: var(--panel); }

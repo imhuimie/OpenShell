@@ -16,7 +16,7 @@ async function start(page: Page, scenario: 'loadFailure' | 'trust' | 'switch' | 
       { ...host, name: '测试节点', host: 'test.example.test', id: 'test', group: '开发环境', tags: ['服务'] },
     ] : [host]).map(profile => [profile.id, profile]));
     type Channel = { id: number };
-    type Args = { id: string; localPort: number; remotePort: number; name: string; conflict: string; path: string; request: { hostId?: string; jumpSessionId?: string; confirmedFingerprint: string | null }; onEvent: Channel };
+    type Args = { id: string; localPort: number; remotePort: number; name: string; conflict: string; path: string; request: { hostId?: string; proxy?: unknown; jumpSessionId?: string; confirmedFingerprint: string | null }; onEvent: Channel };
     const calls: Call[] = [];
     const rules = new Map<string, { localPort: number; remotePort: number; failures: number }[]>();
     const callbacks = new Map<number, (data: unknown) => void>();
@@ -70,8 +70,8 @@ async function start(page: Page, scenario: 'loadFailure' | 'trust' | 'switch' | 
           case 'monitor_cancel': return;
           case 'hosts_delete': profiles.delete(args.id); return { cleanupPending: false };
           case 'hosts_save': {
-            const request = args.request as unknown as Omit<typeof host, 'id'> & { id: string | null; credential: { type: string } };
-            const { credential, ...fields } = request;
+            const request = args.request as unknown as Omit<typeof host, 'id'> & { id: string | null; proxyPassword?: string; clearProxy?: boolean; credential: { type: string } };
+            const { credential, proxyPassword, clearProxy, ...fields } = request;
             const profile = { ...fields, id: fields.id ?? 'created', hasStoredCredential: credential.type !== 'clear' };
             profiles.set(profile.id, profile);
             return { profile, cleanupPending: false };
@@ -95,8 +95,8 @@ async function start(page: Page, scenario: 'loadFailure' | 'trust' | 'switch' | 
               emit({ index: 0, message: fault });
               return;
             }
-            if (scenario === 'library' && args.request.jumpSessionId && !args.request.confirmedFingerprint) {
-              emit({ index: 0, message: { type: 'progress', stage: 'openJumpChannel' } });
+            if (scenario === 'library' && (args.request.jumpSessionId || args.request.proxy) && !args.request.confirmedFingerprint) {
+              emit({ index: 0, message: { type: 'progress', stage: args.request.proxy ? 'connectTcp' : 'openJumpChannel' } });
               emit({ index: 1, message: { type: 'progress', stage: 'handshake' } });
               emit({ index: 2, message: { type: 'unknownHost', fingerprint } });
               return;
@@ -138,7 +138,7 @@ async function start(page: Page, scenario: 'loadFailure' | 'trust' | 'switch' | 
           case 'ssh_ack': return;
           case 'ssh_resize': case 'ssh_input': case 'ssh_close': case 'sftp_watch_drops': case 'sftp_disconnect': case 'sftp_local_close': return;
           case 'sftp_connect':
-            if ((scenario === 'trust' || args.request.jumpSessionId) && args.request.confirmedFingerprint !== fingerprint) return { type: 'unknownHost', fingerprint };
+            if ((scenario === 'trust' || args.request.jumpSessionId || args.request.proxy) && args.request.confirmedFingerprint !== fingerprint) return { type: 'unknownHost', fingerprint };
             return { type: 'ready', directory: directory('/remote/workspace') };
           case 'sftp_local_choose': return { id: 'local-root', directory: directory('/local', files) };
           case 'sftp_list': return directory(args.path);
@@ -1841,6 +1841,161 @@ test('重命名、复制和移动标签保留会话身份及查找状态', async
   expect(errors).toEqual([]);
 });
 
+const upstream = { kind: 'socks5', host: 'proxy.example.test', port: 1080, username: 'demo' };
+
+async function configureProxy(page: Page) {
+  const { save } = await advancedSettings(page);
+  const editor = page.locator('.host-editor');
+  await editor.getByLabel('上游代理').selectOption('socks5');
+  await expect(editor.getByLabel('保存 SSH 跳板')).toBeDisabled();
+  await editor.getByLabel('代理地址').fill(upstream.host);
+  await editor.getByLabel('代理用户名').fill(upstream.username);
+  await expect(editor.getByText(/HTTP Basic 和 SOCKS5/)).toBeVisible();
+  await editor.getByLabel('代理密码').fill('fixture-only');
+  expect(await editor.locator('.drawer-body').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await save.click();
+  await expect(editor).toHaveCount(0);
+  const request = (await calls(page, 'hosts_save'))[0].args.request;
+  expect(request).toMatchObject({ proxy: upstream, proxyPassword: 'fixture-only', jumpHostId: null });
+  expect(request).not.toHaveProperty('clearProxy');
+}
+
+test('代理禁止非标准数字 IP、同一目标端点和非法凭据', async ({ page }) => {
+  const errors = await start(page, 'library');
+  const { save } = await advancedSettings(page);
+  const editor = page.locator('.host-editor');
+  await editor.getByLabel('上游代理').selectOption('http');
+  await editor.getByLabel('代理地址').fill('127.1');
+  await save.click();
+  await expect(editor.getByRole('alert')).toContainText('标准的四段 IPv4');
+  await editor.getByLabel('代理地址').fill(`${host.host.toUpperCase()}.`);
+  await editor.getByLabel('代理端口').fill(String(host.port));
+  await save.click();
+  await expect(editor.getByRole('alert')).toContainText('同一地址和端口');
+  await editor.getByLabel('代理地址').fill('127.0.0.1');
+  await editor.getByLabel('代理用户名').fill('demo:guest');
+  await editor.getByLabel('代理密码').fill('fixture-only');
+  await save.click();
+  await expect(editor.getByRole('alert')).toContainText('冒号');
+  await editor.getByLabel('代理用户名').fill('guest');
+  await editor.getByLabel('代理密码').fill('密'.repeat(86));
+  await save.click();
+  await expect(editor.getByRole('alert')).toContainText('255 字节');
+  expect(await calls(page, 'hosts_save')).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
+test('代理凭据仅保存一次；身份变更、清除密码及明确移除代理', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await configureProxy(page);
+  const editor = page.locator('.host-editor');
+  const edit = async () => {
+    await page.getByRole('button', { name: '编辑主机', exact: true }).click();
+    await editor.getByText('高级设置').click();
+    await expect(editor.getByLabel('SFTP 默认目录')).toBeEnabled();
+  };
+  const save = editor.getByRole('button', { name: '保存', exact: true });
+  const password = editor.getByLabel('代理密码');
+  await edit();
+  await expect(password).toHaveValue('');
+  await expect(save).toBeDisabled();
+  await password.fill('replacement-fixture');
+  await expect(save).toBeEnabled();
+  await editor.getByLabel('代理用户名').fill('another');
+  await expect(password).toHaveValue('');
+  await save.click();
+  await expect(password).toBeFocused();
+  await editor.getByLabel('关闭主机面板').click();
+  await page.getByText('继续编辑').click();
+  await editor.getByLabel('代理用户名').fill(upstream.username);
+  await expect(save).toBeDisabled();
+  await editor.getByLabel('SFTP 默认目录').fill('/internal');
+  await save.click();
+  await edit();
+  expect((await calls(page, 'hosts_save'))[1].args.request).not.toHaveProperty('proxyPassword');
+  await expect(editor.getByLabel('SFTP 默认目录')).toHaveValue('/internal');
+  await password.fill('not-for-another-proxy');
+  await editor.getByLabel('上游代理').selectOption('http');
+  await expect(editor.getByLabel('SFTP 默认目录')).toHaveValue('');
+  await expect(password).toHaveValue('');
+  await save.click();
+  await expect(password).toBeFocused();
+  await editor.getByLabel('代理用户名').fill('');
+  await expect(password).toHaveCount(0);
+  await save.click();
+  await edit();
+  const changed = (await calls(page, 'hosts_save'))[2].args.request;
+  expect(changed).toMatchObject({ proxy: { kind: 'http', host: upstream.host, port: upstream.port } });
+  expect(changed).not.toHaveProperty('proxy.username');
+  expect(changed).not.toHaveProperty('proxyPassword');
+  await editor.getByLabel('上游代理').selectOption('');
+  await editor.getByRole('button', { name: '连接', exact: true }).click();
+  await expect(page.getByRole('tab', { name: `${host.name}，已连接` })).toBeVisible();
+  expect((await calls(page, 'hosts_save'))[3].args.request).toMatchObject({ proxy: null, clearProxy: true });
+  expect((await calls(page, 'ssh_connect_saved'))[0].args.request).not.toHaveProperty('proxy');
+  expect(errors).toEqual([]);
+});
+
+test('代理主机不批量直连、导出或复制认证凭据，单独复制需重新输入', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await configureProxy(page);
+  await page.getByLabel('关闭主机详情').click();
+  await page.getByText('导入与管理').click();
+  await page.getByText('批量连接', { exact: true }).click();
+  const box = page.getByRole('checkbox', { name: /杭州生产/ });
+  await expect(box).toBeDisabled();
+  await page.getByText('导出', { exact: true }).click();
+  await expect(page.getByLabel('导出配置 JSON')).not.toHaveValue(/shell\.example|proxy\.example/);
+  await page.getByText('批量编辑', { exact: true }).click();
+  await box.check();
+  await page.getByLabel('批量复制').check();
+  await expect(page.getByText('确认复制 1 台')).toBeDisabled();
+  await page.getByLabel('批量复制').uncheck();
+  await page.getByLabel('追加标签').fill('代理');
+  await page.getByText('保存更改 1 台').click();
+  await expect(page.getByText('已更新 1 台主机。')).toBeVisible();
+  const updated = (await calls(page, 'hosts_save'))[1].args.request;
+  expect(updated).toMatchObject({ proxy: upstream });
+  expect(updated).not.toHaveProperty('proxyPassword');
+  await selectHost(page);
+  await page.getByLabel('更多主机操作').click();
+  await page.getByRole('menuitem', { name: '复制主机' }).click();
+  const editor = page.locator('.host-editor');
+  await expect(editor.getByLabel('代理密码')).toHaveValue('');
+  await editor.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(editor.getByLabel('代理密码')).toBeFocused();
+  expect(await calls(page, 'hosts_save')).toHaveLength(2);
+  expect(errors).toEqual([]);
+});
+
+test('代理路径绑定 SSH 与 SFTP 信任，不允许临时跳板、诊断及自动重连', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await configureProxy(page);
+  await page.getByLabel('更多主机操作').click();
+  await page.getByRole('menuitem', { name: '连接选项' }).click();
+  const drawer = page.locator('.connection:visible');
+  await expect(drawer.getByLabel('SSH 跳板')).toHaveCount(0);
+  await drawer.getByRole('button', { name: '连接', exact: true }).click();
+  const path = 'SOCKS5 · demo@proxy.example.test:1080 → operator@shell.example.test:2222';
+  await expect(page.locator('.connection-fingerprint:visible')).toContainText(path);
+  await page.getByText('信任并重新连接').click();
+  await expect(page.getByRole('tab', { name: `${host.name}，已连接` })).toBeVisible();
+  await expect(page.getByRole('button', { name: '自动重连' })).toHaveCount(0);
+  if (page.viewportSize()!.width >= 1000) await expect(page.getByRole('button', { name: '开始 Ping' })).toBeDisabled();
+  await page.getByRole('button', { name: '打开 SFTP' }).click();
+  await page.getByText('连接 SFTP', { exact: true }).click();
+  await expect(page.locator('.sftp-route')).toContainText(path);
+  await page.getByText('信任并重新连接').click();
+  await expect(page.getByRole('grid')).toBeVisible();
+  for (const cmd of ['ssh_connect_saved', 'sftp_connect']) {
+    const requests = (await calls(page, cmd)).map(c => c.args.request);
+    expect(requests).toMatchObject([{ proxy: upstream, confirmedFingerprint: null }, { proxy: upstream, confirmedFingerprint: fingerprint }]);
+    expect(JSON.stringify(requests)).not.toMatch(/fixture-only|jumpSessionId|proxyPassword/);
+  }
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('fixture-only');
+  expect(errors).toEqual([]);
+});
+
 async function configureGateway(page: Page, target = '数据仓库', id = 'database', parent = host.id) {
   await page.getByRole('button', { name: `主机 ${target}` }).press('Shift+F10');
   await page.getByRole('menuitem', { name: '编辑主机' }).click();
@@ -1860,6 +2015,73 @@ async function connectByName(page: Page, name: string) {
   await command.fill(`连接 ${name}`);
   await command.press('Enter');
 }
+
+test('HTTP CONNECT 代理作为链首，受引用保护且进入下游信任和 SFTP 路径', async ({ page }) => {
+  const errors = await start(page, 'library');
+  const { save } = await advancedSettings(page);
+  const editor = page.locator('.host-editor');
+  await editor.getByLabel('上游代理').selectOption('http');
+  await editor.getByLabel('代理地址').fill('proxy.test');
+  await save.click();
+  await page.getByLabel('关闭主机详情').click();
+  await configureGateway(page);
+  await configureGateway(page, '测试节点', 'test', 'database');
+  await page.getByLabel('关闭主机详情').click();
+  const settings = await advancedSettings(page);
+  await expect(editor.getByLabel('上游代理')).toBeDisabled();
+  await expect(editor.getByLabel('代理地址')).toBeDisabled();
+  await settings.connect.click();
+  await page.getByText('信任并重新连接').click();
+  await expect(page.getByRole('tab', { name: `${host.name}，已连接` })).toBeVisible();
+  expect((await calls(page, 'ssh_connect_saved'))[0].args.request).toMatchObject({ proxy: { kind: 'http', host: 'proxy.test', port: 8080 } });
+  const path = /HTTP CONNECT · proxy.test:8080 → .*shell.example.test:2222 → 数据仓库 · operator@db.example.test:2222 → operator@test.example.test:2222/;
+  await connectByName(page, '数据仓库');
+  await page.getByText('信任并重新连接').click();
+  await expect(page.getByRole('tab', { name: '数据仓库，已连接' })).toBeVisible();
+  await connectByName(page, '测试节点');
+  await expect(page.locator('.connection-fingerprint:visible')).toContainText(path);
+  await page.getByText('信任并重新连接').click();
+  await page.getByRole('button', { name: '打开 SFTP' }).click();
+  await page.getByText('连接 SFTP', { exact: true }).click();
+  await expect(page.locator('.sftp-route')).toContainText(path);
+  await page.getByText('信任并重新连接').click();
+  await expect(page.getByRole('grid')).toBeVisible();
+  const parent = (await calls(page, 'ssh_connect_saved'))[3].args.id;
+  for (const { args } of await calls(page, 'sftp_connect')) {
+    expect(args.request).toMatchObject({ hostId: 'test', jumpSessionId: parent });
+    expect(args.request).not.toHaveProperty('proxy');
+  }
+  expect(errors).toEqual([]);
+});
+
+test('SFTP 代理用户名变化后禁止重试旧队列', async ({ page }) => {
+  const errors = await start(page, 'library');
+  await configureProxy(page);
+  const open = async () => {
+    await page.getByRole('button', { name: '打开 SFTP' }).click();
+    await page.getByText('连接 SFTP', { exact: true }).click();
+    await page.getByText('信任并重新连接').click();
+    await expect(page.getByRole('region', { name: `右侧 · ${host.name}` }).getByRole('grid')).toBeVisible();
+  };
+  await open();
+  await chooseLocal(page, '左');
+  const first = page.getByRole('row').filter({ hasText: files[0] });
+  await first.press('Control+a');
+  await first.press('Control+Shift+c');
+  await expect(page.locator('#sftp-queue-summary')).toHaveText('2 项失败 · 1 项已完成');
+  await page.getByRole('tab', { name: '工作区' }).click();
+  await page.getByRole('button', { name: '编辑主机', exact: true }).click();
+  const editor = page.locator('.host-editor');
+  await editor.getByText('高级设置').click();
+  await editor.getByLabel('代理用户名').fill('another');
+  await editor.getByLabel('代理密码').fill('second-fixture');
+  await editor.getByRole('button', { name: '保存', exact: true }).click();
+  await open();
+  await expect(page.getByRole('button', { name: `重试 ${files[2]}` })).toHaveCount(0);
+  await expect(page.getByText('等待恢复原位置', { exact: true })).toBeVisible();
+  expect(await calls(page, 'sftp_copy')).toHaveLength(3);
+  expect(errors).toEqual([]);
+});
 
 test('多级跳板保留中间档案路由，使用直接父标签并保护固定标签的全部祖先', async ({ page }) => {
   const errors = await start(page, 'library');
@@ -2105,7 +2327,7 @@ test('保存跳板后未连接时阻止直连，唯一就绪跳板复用且核�
   await page.getByRole('tab', { name: '工作区' }).click();
   await page.getByRole('button', { name: '连接终端' }).click();
   const drawer = page.locator('.connection:visible');
-  await expect(drawer.getByText(/先直连指定跳板/)).toBeVisible();
+  await expect(drawer.getByText(/先连接指定跳板/)).toBeVisible();
   await expect(drawer.getByRole('button', { name: '连接', exact: true })).toBeDisabled();
   await expect(drawer.getByRole('option', { name: '直连', exact: true })).toHaveCount(0);
   expect(await calls(page, 'ssh_connect_saved')).toHaveLength(0);

@@ -57,9 +57,10 @@ export function batchPlan(chosen: HostProfile[], edit: BatchEdit, hosts: HostPro
       seen.add(tag.toLowerCase());
     }
     if (tags.length > 12) error ||= `「${name}」将超过 12 个标签，请减少追加或删除部分标签。`;
+    if (edit.copy && profile.proxy?.username) error ||= `「${name}」使用代理认证，请单独复制并重新输入代理密码。`;
     const request = {
       id: edit.copy ? null : id, name: edit.copy ? copyName(name, names) : name, host, authMethod,
-      jumpHostId: profile.jumpHostId ?? null,
+      jumpHostId: profile.jumpHostId ?? null, proxy: profile.proxy ?? null,
       group: edit.ungroup ? null : group || profile.group || null, tags,
       username: username || profile.username, port: port ? Number(port) : profile.port,
       credential: { type: edit.copy ? 'clear' as const : 'keep' as const },
@@ -95,7 +96,7 @@ export function BatchFields({ chosen, edit, setEdit, move, plan }: {
     <label>端口<input inputMode="numeric" placeholder="留空保留原端口" value={edit.port} onChange={event => setEdit({ ...edit, port: event.target.value })} /></label>
     <label>用户名<input autoCapitalize="none" autoComplete="off" spellCheck={false} maxLength={255} placeholder="留空保留原用户名" value={edit.username} onChange={event => setEdit({ ...edit, username: event.target.value })} /></label>
     <label><input type="checkbox" checked={edit.copy} onChange={event => setEdit({ ...edit, copy: event.target.checked })} />批量复制</label>
-    <p className="hint">{edit.copy ? '更改仅应用于副本，保留跳板限制，不复制凭据，不修改原档案。' : '保留原凭据。有已保存凭据的主机不能更改端口或用户名。'}</p>
+    <p className="hint">{edit.copy ? '更改仅应用于副本，保留跳板及代理限制，不复制凭据，不修改原档案。' : '保留原凭据。有已保存凭据的主机不能更改端口或用户名。'}</p>
     {!!chosen.length && !plan.error && <>
       <h3>{edit.copy ? '复制' : '变更'}预览 · {chosen.length} 台</h3>
       {!plan.changed ? <p className="hint">连接档案无变更，本机显示可单独调整。</p> : <div style={{ maxHeight: '24vh', overflow: 'auto' }} tabIndex={0}>

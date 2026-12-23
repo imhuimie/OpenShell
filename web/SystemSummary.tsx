@@ -5,7 +5,7 @@ import { bytes, millis, percent, rate, uptime, type DiagnosticSnapshot, type Int
 import './system-summary.css';
 
 type Props = {
-  host: string; address: string; jump: boolean; connected: boolean;
+  host: string; address: string; jump?: '跳板' | '代理'; connected: boolean;
   overview: Snapshot<OverviewSample>; interfaces: Snapshot<InterfaceSample>; processes: Snapshot<Processes>;
   ping: DiagnosticSnapshot<PingResult>; pingActive: boolean; pingDisabled: boolean;
   togglePing: () => void; retry: () => void;
@@ -152,9 +152,9 @@ function Ping({ ping, pingActive, pingDisabled, jump, connected, togglePing, ope
   return <>
     <div className="ss-row">
       <button type="button" className="ss-heading" onClick={() => open('diagnostics')}><Icon name="activity" size={15} />本地 ICMP<Icon name="chevronRight" size={12} /></button>
-      <button type="button" className="ss-action" onClick={togglePing} disabled={jump || !connected || (!pingActive && pingDisabled)}>{pingActive ? '停止 Ping' : '开始 Ping'}</button>
+      <button type="button" className="ss-action" onClick={togglePing} disabled={!!jump || !connected || (!pingActive && pingDisabled)}>{pingActive ? '停止 Ping' : '开始 Ping'}</button>
     </div>
-    {jump ? <div>跳板连接不支持本地 Ping</div> : <>
+    {jump ? <div>{jump}连接不支持本地 Ping</div> : <>
       {ping.error && <div role="status" className="ss-warn" title={ping.error.message}>{failureLabel(ping.error)}{result && ' · 已过期'}</div>}
       {pingActive && !result && !ping.error && <div role="status">探测中…</div>}
       {pingDisabled && connected && !pingActive && <div>诊断忙，请稍后重试</div>}
@@ -187,7 +187,7 @@ export function SystemSummary(props: Props) {
   return <div className="system-summary">
     <section className="ss-host">
       <div className="ss-row ss-identity"><strong className="ss-clip" title={host}>{host}</strong>
-        <span className={`ss-connection ${connected ? 'ss-online' : 'ss-warn'}`}>{connected ? '已连接' : '已断开'} · {jump ? '跳板' : '直连'}</span></div>
+        <span className={`ss-connection ${connected ? 'ss-online' : 'ss-warn'}`}>{connected ? '已连接' : '已断开'} · {jump ?? '直连'}</span></div>
       <div className="ss-row ss-endpoint"><span className="ss-address">{address}</span><button type="button" aria-label="复制主机地址" title="复制主机地址" onClick={copyAddress} onBlur={() => setCopy('复制')}><Icon name={copy === '已复制' ? 'check' : 'copy'} size={14} /></button></div>
       {copy !== '复制' && <span role="status">{copy}</span>}
       <SampleStatus sample={overview} {...status} />

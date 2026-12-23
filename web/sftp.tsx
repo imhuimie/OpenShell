@@ -3,7 +3,8 @@ import { WorkspaceDialog } from './command-palette';
 import { useEffect, useEffectEvent, useImperativeHandle, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type Ref } from 'react';
 import { createPortal } from 'react-dom';
 import { CredentialFields, credentialLoader } from './credentials';
-import { addressLabel, errorMessage, jumpPath, type HostList, type HostProfile } from './hosts';
+import { proxyIdentity } from './host-transfer';
+import { addressLabel, errorMessage, jumpPath, proxyLabel, type HostList, type HostProfile } from './hosts';
 import { Icon } from './icons';
 import { defaultDirectory, saveDirectory } from './sftp-directory';
 import type { Auth, JumpSession } from './session';
@@ -785,7 +786,7 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
   const [selectedJump, setSelectedJump] = useState('');
   const profile = host && hosts.find(item => item.id === host.id);
   const stale = !!host && (!profile || host.host !== profile.host || host.port !== profile.port || host.username !== profile.username
-    || host.authMethod !== profile.authMethod || host.jumpHostId !== profile.jumpHostId);
+    || host.authMethod !== profile.authMethod || host.jumpHostId !== profile.jumpHostId || proxyIdentity(host.proxy) !== proxyIdentity(profile.proxy));
   const { gateway, jumpSessions } = host?.jumpHostId ? jumpOptions(host) : { gateway: '', jumpSessions: [] };
   const jump = jumpSessions.length === 1 ? jumpSessions[0] : jumpSessions.find(item => item.sessionId === selectedJump);
   const current = connection.current;
@@ -857,7 +858,8 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
 
   function openHost(profile: HostProfile) {
     if (host?.id === profile.id && host.host === profile.host && host.port === profile.port && host.username === profile.username
-      && host.authMethod === profile.authMethod && host.jumpHostId === profile.jumpHostId && (connection.current || status.type === 'unknownHost')) {
+      && host.authMethod === profile.authMethod && host.jumpHostId === profile.jumpHostId && proxyIdentity(host.proxy) === proxyIdentity(profile.proxy)
+      && (connection.current || status.type === 'unknownHost')) {
       setNextHost(undefined);
       setChooser(false);
       focus(heading.current);
@@ -943,9 +945,9 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
     if (connection.current || pickingLocal || invalidRoute || (profile.jumpHostId && !route)) return;
     const { id: hostId, host, port, username, authMethod } = profile;
     const jumpSessionId = route?.sessionId;
-    const hops = route?.hops.map(hop => [hop.hostId, hop.host, hop.port, hop.username]);
+    const hops = route?.hops.map(hop => [hop.hostId, hop.host, hop.port, hop.username, proxyIdentity(hop.proxy)]);
     const current: Connection = { id: crypto.randomUUID(), type: 'remote', issued: false, jumpSessionId,
-      hostIdentity: JSON.stringify([hostId, host, port, username, hops]) };
+      hostIdentity: JSON.stringify([hostId, host, port, username, proxyIdentity(profile.proxy), hops]) };
     connection.current = current;
     setStatus({ type: 'connecting' });
     const isCurrent = () => connection.current === current;
@@ -955,6 +957,7 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
       current.issued = true;
       const reply = await invoke<ConnectResult>('sftp_connect', {
         id: current.id, request: { hostId, host, port, username, authMethod, auth, passphrase: credentials.passphrase, confirmedFingerprint,
+          ...(profile.proxy && { proxy: profile.proxy }),
           ...(jumpSessionId ? { jumpSessionId } : {}) },
       });
       if (!isCurrent()) {
@@ -1402,7 +1405,7 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
         {loadingHosts ? <p className="hint" role="status">正在加载已保存主机…</p> : hostError ? <p className="field-error" role="alert">{hostError}</p>
           : chosenHosts.length ? <ul className="sftp-host-options">{chosenHosts.map((profile) => <li key={profile.id}>
             <button type="button" disabled={pickingLocal} onClick={() => openHost(profile)}><Icon name="server" /><span><strong><bdi>{profile.name}</bdi></strong>
-              <small><bdi>{profile.username}@{addressLabel(profile)}</bdi>{profile.jumpHostId && ' · 需跳板，无法直连'}</small></span></button>
+              <small><bdi>{profile.username}@{addressLabel(profile)}</bdi>{profile.jumpHostId && ' · 需跳板，无法直连'}{profile.proxy && ' · 需代理，无法直连'}</small></span></button>
           </li>)}</ul> : <p className="hint">{hosts.length ? '没有匹配的主机。' : '暂无已保存主机。'}</p>}
         <div className="sftp-chooser-footer"><button className="tool-button" type="button" disabled={pickingLocal} onClick={openHosts}>管理主机</button>
           {connection.current && <button className="tool-button" type="button" title={reserved ? '请先完成或取消相关传输' : undefined}
@@ -1419,6 +1422,7 @@ function SftpPane({ side, active, nativeOver, dropEnabled, openHosts, ref, publi
           <button className="button secondary small" type="button" disabled={status.type === 'closing'} onClick={() => { setNextHost(undefined); focus(chooserButton.current); }}>保留当前位置</button>
         </div>
       </section>}
+      {host?.proxy && !nextHost && <p className="sftp-route">经代理：<bdi>{proxyLabel(host.proxy)} → {host.username}@{addressLabel(host)}</bdi></p>}
       {host?.jumpHostId && !nextHost && <p className="sftp-route">经 SSH 跳板{bound && `（标签 ${bound.number}）`}：<bdi>{gateway} → {host.username}@{addressLabel(host)}</bdi></p>}
       {stale && !nextHost && <p className="notice warning sftp-pane-notice" role="alert">{routeError}</p>}
       {host && !stale && !directory && !connectionBusy && status.type !== 'unknownHost' && !nextHost && <form className="drawer-section sftp-connection" key={`${host.id}-${secretVersion}`} ref={connectForm} onSubmit={submit}>

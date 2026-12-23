@@ -55,6 +55,12 @@ test('保存的跳板引用不能在导出或导入时变成直连', () => {
   expect(previewConfig(JSON.stringify([routed]), []).entries).toEqual([]);
 });
 
+test('代理主机不能通过导入导出降级直连', () => {
+  const routed = { ...saved, proxy: { kind: 'http' as const, host: 'proxy.test', port: 8080, username: 'demo' } };
+  expect(JSON.parse(exportProfiles([routed]))).toEqual([]);
+  expect(previewConfig(JSON.stringify([routed]), []).entries).toEqual([]);
+});
+
 test('OpenSSH 路由保护覆盖同名段，不影响独立直连主机', () => {
   const result = previewConfig('Host app\n User ops\nHost APP\n ProxyJump=gateway\nHost internal\n User ops\n ProxyCommand ignored\nHost ok\n User ops\n Port=2222\nHost *\n User ignored', []);
   expect(result.entries).toEqual([{ name: 'ok', host: 'ok', username: 'ops', port: 2222 }]);

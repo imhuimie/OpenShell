@@ -144,6 +144,17 @@ impl TrustStore {
 fn key_for(endpoint: &Endpoint, jump: Option<&JumpPath>) -> String {
     let mut key = format!("[{}]:{}", endpoint.host, endpoint.port);
     if let Some(path) = jump {
+        if let Some(proxy) = &path.proxy {
+            let protocol = match proxy.kind {
+                openshell_ssh::ProxyKind::Socks5 => "SOCKS5",
+                openshell_ssh::ProxyKind::Http => "HTTP",
+            };
+            key.push_str(&format!(" via {protocol} [{}]:{}", proxy.host, proxy.port));
+            if let Some(user) = &proxy.username {
+                key.push_str(" user ");
+                key.push_str(&serde_json::to_string(user).expect("a string is valid JSON"));
+            }
+        }
         for hop in path.endpoints() {
             key.push_str(&format!(" via [{}]:{}", hop.host, hop.port));
         }
@@ -271,6 +282,83 @@ mod tests {
                 Ok(HostTrust::Unknown)
             ));
         }
+    }
+
+    #[test]
+    fn proxy_trust_binds_protocol_endpoint_account_and_jump_chain() {
+        use crate::hosts::ProxyProfile;
+        use openshell_ssh::ProxyKind;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = TrustStore::new(dir.path().join("known-hosts.json"));
+        let endpoint = Endpoint {
+            host: "internal.test".into(),
+            port: 22,
+            username: "ops".into(),
+        };
+        let proxy = ProxyProfile {
+            kind: ProxyKind::Socks5,
+            host: "proxy.test".into(),
+            port: 1080,
+            username: Some("desk".into()),
+        };
+        let mut path = JumpPath::default();
+        path.proxy = Some(proxy.clone());
+        assert!(!path.is_direct());
+        let mut chain = path.clone();
+        chain
+            .push(
+                None,
+                Endpoint {
+                    host: "jump.test".into(),
+                    ..endpoint.clone()
+                },
+            )
+            .unwrap();
+        let fingerprint = "SHA256:proxied";
+        store.challenge_via(&endpoint, Some(&path), fingerprint.into());
+        let mut others = vec![JumpPath::default(), chain.clone()];
+        for alternate in [
+            ProxyProfile {
+                kind: ProxyKind::Http,
+                ..proxy.clone()
+            },
+            ProxyProfile {
+                port: 1081,
+                ..proxy.clone()
+            },
+            ProxyProfile {
+                host: "other.test".into(),
+                ..proxy.clone()
+            },
+            ProxyProfile {
+                username: None,
+                ..proxy.clone()
+            },
+        ] {
+            let mut other = JumpPath::default();
+            other.proxy = Some(alternate);
+            others.push(other);
+        }
+        for other in &others {
+            assert!(store
+                .prepare_via(&endpoint, Some(other), Some(fingerprint))
+                .is_err());
+        }
+        store
+            .prepare_via(&endpoint, Some(&path), Some(fingerprint))
+            .unwrap();
+        for other in &others {
+            assert!(matches!(
+                store.prepare_via(&endpoint, Some(other), None),
+                Ok(HostTrust::Unknown)
+            ));
+        }
+        let mut without_proxy = chain.clone();
+        without_proxy.proxy = None;
+        assert_ne!(
+            key_for(&endpoint, Some(&chain)),
+            key_for(&endpoint, Some(&without_proxy))
+        );
     }
 
     #[test]

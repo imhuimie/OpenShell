@@ -1,5 +1,5 @@
 # 接管｜2026-12-23
 
-main 7ce8c8f，SSH 最多四跳和本轮 SFTP 已存跳板均在本地，未提交。入口 web/hosts.tsx、main.tsx、sftp.tsx、src-tauri/src/{hosts,bridge,sftp,trust}.rs、crates/openshell-ssh/src/sftp.rs。仍只引用直接父档案，依次手动连接；SFTP 独立认证，不沿用临时跳板，不回落直连。
+基线 3bdc874（SSH 四跳与 SFTP 跳板）。本次提交实现已存主机 SOCKS5、HTTP CONNECT 和代理加跳板。入口 crates/openshell-ssh/src/proxy.rs、src-tauri/src/{hosts,bridge,sftp,trust}.rs、web/{hosts,main,sftp}.tsx。代理仅在链首，不回落直连，未启用自动重连或本机目标诊断。
 
-本轮生产构建、三视口定向模拟、Linux 两跳 OpenSSH SFTP 回环（含上传中断）、隔离存储/信任/取消、Windows GNU 工作区含测试类型检查通过。未验原生 WebView、系统凭据库及外部跳板，用户暂缓实机。下阶段可评估上游代理，须另获授权；不自动提交或发布。
+本轮生产构建、三视口模拟、Linux 回环、隔离凭据/信任和 Windows GNU 类型检查通过。原生凭据库、WebView、外部网络未验，用户暂缓实机。下一步可评估端口转发差距，未授权不执行；不得自动提交、推送或发布。

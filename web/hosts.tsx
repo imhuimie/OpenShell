@@ -3,16 +3,16 @@ import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type
 import { createPortal } from 'react-dom';
 import { DismissibleDrawer } from './drawer';
 import { HostTransfer } from './host-transfer-panel';
-import { staticHost } from './host-transfer';
+import { proxyIdentity, staticHost } from './host-transfer';
 import { hostKeepalive, keepaliveOptions, readKeepalive, saveHostKeepalive, type Keepalive, timeoutOptions, readSetupTimeout, saveSetupTimeout, type SetupTimeout } from './keepalive';
 import { clearDirectory, defaultDirectory, saveDirectory } from './sftp-directory';
 import { Icon } from './icons';
 import { BadgeDrawer, HostBadge, type useHostPreferences } from './host-preferences';
 import { KeychainView, type GeneratedKey } from './vault-tools';
 import { AuthMethods, CredentialFields, credentialLoader, type AuthMethod } from './credentials';
-import type { Address, Auth, SavedConnection } from './session';
+import type { Address, Auth, SavedConnection, UpstreamProxy } from './session';
 
-export type HostProfile = Address & { id: string; jumpHostId?: string; name: string; group?: string; tags?: string[]; authMethod: AuthMethod; hasStoredCredential: boolean; needsPassphrase?: boolean };
+export type HostProfile = Address & { id: string; jumpHostId?: string; proxy?: UpstreamProxy; name: string; group?: string; tags?: string[]; authMethod: AuthMethod; hasStoredCredential: boolean; needsPassphrase?: boolean };
 export type LibraryView = 'hosts' | 'keychain' | 'forwarding' | 'snippets' | 'known' | 'logs';
 type CredentialAction = { type: 'keep' } | { type: 'clear' } | { type: 'replace'; secret: Auth } | { type: 'generated'; keyId: string };
 type SaveResult = { profile: HostProfile; cleanupPending: boolean };
@@ -45,7 +45,7 @@ export function addressLabel({ host, port }: Pick<Address, 'host' | 'port'>) {
 
 export const maxJumpHosts = 4;
 
-export function sameServer(a: Address, b: Address) {
+export function sameServer(a: Pick<Address, 'host' | 'port'>, b: Pick<Address, 'host' | 'port'>) {
   const normalize = (host: string) => host.toLowerCase().replace(/\.$/, '').replace(/^\[(.*)\]$/, '$1');
   return a.port === b.port && normalize(a.host) === normalize(b.host);
 }
@@ -62,8 +62,12 @@ export function jumpPath(hosts: HostProfile[], parentId?: string, target?: HostP
   return path;
 }
 
+export function proxyLabel(proxy: UpstreamProxy) {
+  return `${proxy.kind === 'http' ? 'HTTP CONNECT' : 'SOCKS5'} · ${proxy.username ? `${proxy.username}@` : ''}${addressLabel(proxy)}`;
+}
+
 export function pathLabel(path?: HostProfile[]) {
-  return path?.map(h => `${h.name} · ${h.username}@${addressLabel(h)}`).join(' → ') ?? '跳板不可用';
+  return path?.map(h => `${h.proxy ? `${proxyLabel(h.proxy)} → ` : ''}${h.name} · ${h.username}@${addressLabel(h)}`).join(' → ') ?? '跳板不可用';
 }
 
 export function errorMessage(error: unknown, fallback: string) {
@@ -411,7 +415,7 @@ export function HostLibrary({ ref, hostList, preferences, desktop, view, navigat
                   openHostMenu(profile.id, event.currentTarget, left, bottom + 4);
                 }}>
                 <HostBadge badge={preferences.badges[profile.id]} groupColor={profile.group ? groupColors.indexOf(profile.group) % 5 : undefined} />
-                <span className="item-copy"><strong title={profile.name}>{profile.name}</strong><small title={`${profile.username}@${addressLabel(profile)}`}>{profile.jumpHostId ? '经跳板' : 'SSH'} · {profile.username}@{profile.port === 22 ? profile.host : addressLabel(profile)}</small>
+                <span className="item-copy"><strong title={profile.name}>{profile.name}</strong><small title={`${profile.username}@${addressLabel(profile)}`}>{profile.jumpHostId ? '经跳板' : profile.proxy ? '经代理' : 'SSH'} · {profile.username}@{profile.port === 22 ? profile.host : addressLabel(profile)}</small>
                   {!!profile.tags?.length && <span className="host-tags" title={profile.tags.join('、')}>{profile.tags.map((label) => <span key={label}>{label}</span>)}</span>}
                 </span>
               </button>
@@ -476,14 +480,15 @@ export function HostLibrary({ ref, hostList, preferences, desktop, view, navigat
         <div className="drawer-body">
           <div className="drawer-section"><h3>{chosen.name}</h3><span>连接地址</span><bdi>{chosen.username}@{addressLabel(chosen)}</bdi></div>
           <div className="drawer-section"><h3>常规</h3><span>分组</span>{chosen.group || '未分组'}<span>标签</span>{chosen.tags?.join('、') || '无标签'}</div>
-          {chosen.jumpHostId && <div className="drawer-section"><h3>SSH 跳板</h3><bdi>{pathLabel(jumpPath(hosts, chosen.jumpHostId, chosen))}</bdi><span>请从起点依次连接跳板，再连接终端或 SFTP。</span></div>}
+          {chosen.proxy && <div className="drawer-section"><h3>上游代理</h3><bdi>{pathLabel([chosen])}</bdi><span>SSH 和 SFTP 均经此代理，不回退直连。</span></div>}
+          {chosen.jumpHostId && <div className="drawer-section"><h3>SSH 跳板</h3><bdi>{pathLabel(jumpPath(hosts, chosen.jumpHostId, chosen)?.concat(chosen))}</bdi><span>请从起点依次连接跳板，再连接终端或 SFTP。</span></div>}
           <div className="drawer-section"><h3>SSH 凭据</h3>{chosen.authMethod === 'password' ? '密码' : '私钥'}<span>{chosen.needsPassphrase ? '连接时输入口令' : chosen.hasStoredCredential ? '已保存到系统凭据库' : '连接时输入'}</span></div>
         </div>
         <div className="drawer-footer host-detail-actions" role="group" aria-label={`${chosen.name} 的连接操作`} ref={detailActions}>
           <button className="button primary small" type="button" disabled={!canConnect} onClick={() => connectHost(chosen)}><Icon name="terminal" />连接终端</button>
           <button className="button secondary small" type="button" onClick={() => openFiles(chosen)}><Icon name="folder" />打开 SFTP</button>
         </div>
-      </aside> : <div className="host-action-bar"><Icon name="terminal" />选中主机查看操作，双击直接连接</div>}
+      </aside> : <div className="host-action-bar"><Icon name="terminal" />选中主机查看操作，双击连接</div>}
     </section> : view === 'snippets' ? snippets : view === 'keychain' ? <KeychainView hosts={hosts} desktop={desktop} addressLabel={addressLabel} editHost={(profile) => {
       if (editor || loading || loadError) return;
       if (!openHostIds.has(profile.id)) openEditor({ type: 'edit', profile }, document.activeElement instanceof HTMLElement ? document.activeElement : null);
@@ -564,6 +569,14 @@ function HostEditor({ editor, hosts, defaultGroup, atCapacity, dismiss, saved, d
   const originalName = copy ? `${copy.name.slice(0, 115)} 副本` : profile?.name;
   const [customName, setCustomName] = useState(originalName);
   const [jumpHostId, setJumpHostId] = useState(initial?.jumpHostId ?? '');
+  const [proxy, setProxyProfile] = useState(initial?.proxy ?? null);
+  const [passwordChanged, setPasswordChanged] = useState(false);
+  function setProxy(next: UpstreamProxy | null) {
+    if (proxyIdentity(next ?? undefined) !== proxyKey) setPasswordChanged(false);
+    setProxyProfile(next);
+  }
+  const proxyKey = proxyIdentity(proxy ?? undefined);
+  const sameProxy = proxyKey === proxyIdentity(profile?.proxy);
   const dependents = profile ? hosts.filter(h => h.jumpHostId === profile.id) : [];
   const gateways = hosts.flatMap(h => {
     const path = jumpPath(hosts, h.id);
@@ -597,7 +610,7 @@ function HostEditor({ editor, hosts, defaultGroup, atCapacity, dismiss, saved, d
   const dialog = useRef<HTMLDialogElement>(null);
   const editorForm = useRef<HTMLFormElement>(null);
   const canKeep = sameEndpoint && method === profile?.authMethod;
-  const sameDirectoryTarget = sameEndpoint && jumpHostId === (profile?.jumpHostId ?? '');
+  const sameDirectoryTarget = sameProxy && sameEndpoint && jumpHostId === (profile?.jumpHostId ?? '');
   const directory = directoryInput ?? (sameDirectoryTarget ? originalDirectory : '');
   const directoryChanged = directory !== originalDirectory || (!!profile && !sameDirectoryTarget && !!directory);
   const intervalChanged = interval !== (originalInterval ?? 'inherit');
@@ -634,11 +647,30 @@ function HostEditor({ editor, hosts, defaultGroup, atCapacity, dismiss, saved, d
         return;
       }
       const address = addressFrom(fields);
+      const proxyPassword = proxy?.username ? String(fields.get('proxyPassword') ?? '') : '';
+      if (proxy) {
+        if (jumpHostId) throw new Error('上游代理和 SSH 跳板不能同时指定。');
+        const normalized = staticHost(proxy.host);
+        if (!normalized) throw new Error('请输入代理主机名或 IP，不含协议、账号和端口。');
+        if (/^[\d.]+$/.test(normalized) && (normalized.split('.').length !== 4 || normalized.split('.').some(part => Number(part) > 255 || String(Number(part)) !== part))) {
+          throw new Error('请使用标准的四段 IPv4 代理地址。');
+        }
+        if (sameServer({ host: normalized, port: proxy.port }, { host: staticHost(address.host) ?? address.host, port: address.port })) {
+          throw new Error('代理与目标不能使用同一地址和端口。');
+        }
+        if (proxy.username) {
+          const bytes = new TextEncoder();
+          if (/[:\p{Cc}]/u.test(proxy.username) || bytes.encode(proxy.username).length > 255) throw new Error('代理用户名不能包含冒号、控制字符或超过 255 字节。');
+          if (!sameProxy && !proxyPassword) throw new Error('请在高级设置中输入代理密码。');
+          if (/\p{Cc}/u.test(proxyPassword) || bytes.encode(proxyPassword).length > 255) throw new Error('代理密码不能包含控制字符或超过 255 字节。');
+        }
+      }
       if (jumpHostId && !gateway) throw new Error('指定的跳板不可用，请在高级设置中重新选择。');
+      if (gateway?.path[0]?.proxy && sameServer(gateway.path[0].proxy, address)) throw new Error('跳板的上游代理与目标不能使用同一地址和端口。');
       if (gateway?.path.some(h => sameServer(h, address))) {
         throw new Error('不能使用目标自身的地址和端口作为跳板。');
       }
-      if (dependents.length && (!sameEndpoint || method !== profile?.authMethod || jumpHostId !== (profile?.jumpHostId ?? ''))) {
+      if (dependents.length && (!sameProxy || !sameEndpoint || method !== profile?.authMethod || jumpHostId !== (profile?.jumpHostId ?? ''))) {
         throw new Error('此主机正被用作跳板，请先解除引用再更改连接身份或路由。');
       }
       if (directoryChanged && directory && (!directory.startsWith('/') || directory.includes('\0'))) {
@@ -660,6 +692,7 @@ function HostEditor({ editor, hosts, defaultGroup, atCapacity, dismiss, saved, d
         : credential === 'generated' ? { type: 'generated', keyId } : { type: credential };
       const result = await invoke<SaveResult>('hosts_save', {
         request: { id: profile?.id ?? null, jumpHostId: jumpHostId || null, name, group: String(fields.get('group') ?? '').trim() || null,
+          proxy, ...(profile?.proxy && !proxy && { clearProxy: true }), ...(proxyPassword && { proxyPassword }),
           tags: String(fields.get('tags') ?? '').split(/[,，]/).map((label) => label.trim()).filter(Boolean), ...address, authMethod: method, credential: action },
       });
       const savedHost = result.profile;
@@ -696,7 +729,7 @@ function HostEditor({ editor, hosts, defaultGroup, atCapacity, dismiss, saved, d
   const title = editor.type === 'delete' ? '删除主机' : profile ? '编辑主机' : '新建主机';
   const heading = <h2 id="host-dialog-title">{title}</h2>;
   const discard = useRef<HTMLDialogElement>(null);
-  const dirty = jumpHostId !== (initial?.jumpHostId ?? '') || timeoutChanged || intervalChanged || directoryChanged || fieldsChanged || method !== (initial?.authMethod ?? 'password') || credential !== (profile?.hasStoredCredential ? 'keep' : 'clear');
+  const dirty = passwordChanged || proxyKey !== proxyIdentity(initial?.proxy) || jumpHostId !== (initial?.jumpHostId ?? '') || timeoutChanged || intervalChanged || directoryChanged || fieldsChanged || method !== (initial?.authMethod ?? 'password') || credential !== (profile?.hasStoredCredential ? 'keep' : 'clear');
   function requestClose() {
     if (busy) return;
     if (dirty) discard.current?.showModal();
@@ -751,14 +784,36 @@ function HostEditor({ editor, hosts, defaultGroup, atCapacity, dismiss, saved, d
                   : <p className="hint">{!keysLoading && !keys.length ? '请先在密钥库中生成密钥。' : '保存后，本主机在系统凭据库中持有独立副本。'}</p>}
               </>}
             </div>
-            <details className="drawer-section host-advanced">
+            <details className="drawer-section host-advanced" open={copy?.proxy?.username ? true : undefined}>
               <summary>高级设置</summary>
-              <label>保存 SSH 跳板<select value={jumpHostId} disabled={!!dependents.length} onChange={e => setJumpHostId(e.target.value)}>
-                <option value="">不指定（默认直连）</option>
+              {copy?.proxy?.username && <p className="hint">副本需重新输入代理密码。</p>}
+              <label>保存 SSH 跳板<select value={jumpHostId} disabled={!!dependents.length || !!proxy} onChange={e => setJumpHostId(e.target.value)}>
+                <option value="">{proxy ? '不指定（已配置代理）' : '不指定（默认直连）'}</option>
                 {jumpHostId && !gateway && <option disabled value={jumpHostId}>跳板不可用</option>}
                 {gateways.map(h => <option key={h.id} value={h.id}>{pathLabel(h.path)}</option>)}
               </select></label>
               <p className="hint">{dependents.length ? `作为 ${dependents.length} 台主机的跳板，需先解除引用才能更改身份或路由。` : jumpHostId ? 'SSH 和 SFTP 仅能经完整路径匹配的已就绪标签连接。批量直连和导出不可用。复制档案保留此限制。' : `最多 ${maxJumpHosts} 个跳板。连接目标前请从起点依次连接跳板。`}</p>
+              <label>上游代理<select value={proxy?.kind ?? ''} disabled={!!dependents.length || !!jumpHostId} onChange={event => {
+                const kind = event.target.value as UpstreamProxy['kind'] | '';
+                setProxy(kind ? { host: '', port: kind === 'http' ? 8080 : 1080, ...proxy, kind } : null);
+              }}>
+                <option value="">不使用代理</option><option value="socks5">SOCKS5</option><option value="http">HTTP CONNECT</option>
+              </select></label>
+              {proxy && <>
+                <div className="address-fields">
+                  <label>代理地址<input required maxLength={255} spellCheck={false} autoCapitalize="none" placeholder="代理主机名或 IP" disabled={!!dependents.length}
+                    value={proxy.host} onChange={event => setProxy({ ...proxy, host: event.target.value.trim() })} /></label>
+                  <label>代理端口<input type="number" required min={1} max={65535} step={1} disabled={!!dependents.length}
+                    value={proxy.port || ''} onChange={event => setProxy({ ...proxy, port: Number(event.target.value) })} /></label>
+                </div>
+                <label>代理用户名<input autoComplete="off" maxLength={255} spellCheck={false} autoCapitalize="none" placeholder="留空不使用认证" disabled={!!dependents.length}
+                  value={proxy.username ?? ''} onChange={event => setProxy(event.target.value ? { ...proxy, username: event.target.value } : { kind: proxy.kind, host: proxy.host, port: proxy.port })} /></label>
+                {proxy.username && <label>代理密码<input key={proxyKey} type="password" name="proxyPassword" onChange={event => setPasswordChanged(!!event.target.value)} autoComplete="new-password" required={!sameProxy}
+                  placeholder={sameProxy ? '留空保留原密码' : '请输入代理密码'} /></label>}
+                <p className="hint">代理密码仅保存到系统凭据库，移除用户名会清除密码。HTTP Basic 和 SOCKS5 代理认证链路未加密，请仅使用可信网络。</p>
+                <p className="hint">SSH 和 SFTP 均经代理，不回退直连。不能另选跳板、批量直连或导出。复制档案不复制密码。</p>
+              </>}
+              {profile?.proxy && !proxy && <p className="hint">保存后将移除代理及其凭据。{!jumpHostId && '此主机将改为直连。'}</p>}
               <label>SSH 连接超时<select value={setupTimeout} onChange={event => setSetupTimeout(event.target.value as SetupTimeout | 'inherit')}>
                 <option value="inherit">继承全局 · {timeoutOptions[readSetupTimeout() ?? 'standard']}</option>
                 {Object.entries(timeoutOptions).map(([key, label]) => <option key={key} value={key}>{label}</option>)}

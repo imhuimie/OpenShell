@@ -1,5 +1,5 @@
 use crate::{
-    hosts::{AuthMethod, HostCredential, HostStore, JumpPath, JumpUse},
+    hosts::{AuthMethod, HostCredential, HostStore, JumpPath, JumpUse, ProxyProfile},
     operations::{ActiveSession, Operations},
     session_logs::{LogSummary, Recorder, SessionLogs},
     trust::{KnownHost, TrustStore},
@@ -30,7 +30,7 @@ const BATCH_WINDOW: Duration = Duration::from_millis(3);
 const BATCH_TARGET: usize = 32 * 1024;
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ConnectRequest {
     host: String,
     port: u16,
@@ -71,6 +71,7 @@ pub(crate) struct SavedHostRequest {
     port: u16,
     username: String,
     auth_method: AuthMethod,
+    proxy: Option<ProxyProfile>,
     auth: Option<HostCredential>,
     #[serde(default, deserialize_with = "deserialize_passphrase")]
     passphrase: Option<Zeroizing<String>>,
@@ -86,7 +87,7 @@ impl SavedHostRequest {
         hosts: HostStore,
         expected: Endpoint,
         parent: Option<JumpUse>,
-    ) -> Result<(Endpoint, Auth), String> {
+    ) -> Result<(Endpoint, Auth, Option<ssh::Proxy>), String> {
         tauri::async_runtime::spawn_blocking(move || {
             hosts.resolve(
                 self.host_id,
@@ -95,6 +96,7 @@ impl SavedHostRequest {
                 self.auth,
                 self.passphrase,
                 parent,
+                self.proxy.as_ref(),
             )
         })
         .await
@@ -167,6 +169,20 @@ pub(crate) struct Route {
     pub(crate) path: JumpPath,
     pub(crate) host: ssh::JumpHost,
     pub(crate) stopped: CancellationToken,
+}
+
+pub(crate) fn connection_path(route: Option<&Route>, proxy: Option<&ssh::Proxy>) -> JumpPath {
+    if let Some(route) = route {
+        return route.path.clone();
+    }
+    let mut path = JumpPath::default();
+    path.proxy = proxy.map(|proxy| ProxyProfile {
+        kind: proxy.kind,
+        host: proxy.host.clone(),
+        port: proxy.port,
+        username: proxy.username.clone(),
+    });
+    path
 }
 
 struct Launch {
@@ -294,7 +310,7 @@ pub(crate) async fn ssh_connect(
             route,
         },
         on_event,
-        async move { Ok((endpoint, auth)) },
+        async move { Ok((endpoint, auth, None)) },
     )
 }
 
@@ -342,7 +358,9 @@ fn start_session(
     confirmed_fingerprint: Option<String>,
     options: Launch,
     on_event: Channel<Event>,
-    resolve: impl std::future::Future<Output = Result<(Endpoint, Auth), String>> + Send + 'static,
+    resolve: impl std::future::Future<Output = Result<(Endpoint, Auth, Option<ssh::Proxy>), String>>
+        + Send
+        + 'static,
 ) -> Result<(), String> {
     let shared = Arc::clone(&state.0);
     let cancel = CancellationToken::new();
@@ -368,14 +386,14 @@ fn start_session(
     }
 
     tauri::async_runtime::spawn(async move {
-        let direct = options.route.is_none();
+        let mut direct = false;
         let parent = options
             .route
             .as_ref()
             .map(|route| route.stopped.clone())
             .unwrap_or_default();
         let operation = async {
-            let (endpoint, mut auth) = match resolve.await {
+            let (endpoint, mut auth, proxy) = match resolve.await {
                 Ok(connection) => connection,
                 Err(message) => {
                     return Some(Event::Error {
@@ -384,9 +402,11 @@ fn start_session(
                     });
                 }
             };
+            let path = connection_path(options.route.as_ref(), proxy.as_ref());
+            direct = path.is_direct();
             let trust = match shared.trust.lock().unwrap().prepare_via(
                 &endpoint,
-                options.route.as_ref().map(|route| &route.path),
+                Some(&path),
                 confirmed_fingerprint.as_deref(),
             ) {
                 Ok(trust) => trust,
@@ -410,7 +430,7 @@ fn start_session(
                 ack,
             };
             run(
-                &shared, id, endpoint, auth, trust, receivers, options, &on_event,
+                &shared, id, endpoint, auth, trust, receivers, options, path, proxy, &on_event,
             )
             .await
         };
@@ -571,6 +591,8 @@ async fn run(
     trust: ssh::HostTrust,
     mut rx: Receivers,
     launch: Launch,
+    path: JumpPath,
+    proxy: Option<ssh::Proxy>,
     events: &Channel<Event>,
 ) -> Option<Event> {
     let Launch {
@@ -580,11 +602,11 @@ async fn run(
         setup_timeout,
         route,
     } = launch;
-    let (jump, gateway) = route.map(|route| (route.host, route.path)).unzip();
     let options = ssh::SessionOptions {
         keepalive,
         setup_timeout,
-        jump,
+        jump: route.map(|route| route.host),
+        proxy,
     };
     let size = (*rx.size.borrow_and_update()).into();
     let mut session =
@@ -597,7 +619,7 @@ async fn run(
             Err(ssh::Error::UnknownHost { fingerprint }) => {
                 shared.trust.lock().unwrap().challenge_via(
                     &endpoint,
-                    gateway.as_ref(),
+                    Some(&path),
                     fingerprint.clone(),
                 );
                 return Some(Event::UnknownHost { fingerprint });
@@ -620,7 +642,7 @@ async fn run(
             host_id,
             endpoint,
             jump_host: session.jump_host(),
-            path: gateway.unwrap_or_default(),
+            path,
             monitor: session.monitor(),
             forwards: session.forwards(),
             stopped: entry.cancel.child_token(),
@@ -840,6 +862,34 @@ mod tests {
                 .unwrap()
                 .record_log
         );
+    }
+
+    #[test]
+    fn proxy_route_uses_only_verified_public_fields_and_never_downgrades_manual_requests() {
+        let proxy = ssh::Proxy {
+            kind: ssh::ProxyKind::Socks5,
+            host: "proxy.test".into(),
+            port: 1080,
+            username: Some("operator".into()),
+            password: Some(Zeroizing::new("test-only".into())),
+        };
+        let path = connection_path(None, Some(&proxy));
+        assert!(!path.is_direct());
+        let profile = serde_json::to_value(path.proxy).unwrap();
+        assert_eq!(
+            profile,
+            serde_json::json!({"kind":"socks5","host":"proxy.test","port":1080,"username":"operator"})
+        );
+        let mut request = serde_json::json!({
+            "host":"target.test", "port":22, "username":"ops", "size":{"cols":80,"rows":24},
+            "auth":{"type":"password","password":"test-only"}, "proxy":profile,
+        });
+        assert!(serde_json::from_value::<ConnectRequest>(request.clone()).is_err());
+        request["hostId"] = serde_json::json!(Uuid::new_v4());
+        request["authMethod"] = serde_json::json!("password");
+        let saved = serde_json::from_value::<SavedConnectRequest>(request).unwrap();
+        assert_eq!(serde_json::to_value(saved.host.proxy).unwrap(), profile);
+        assert!(connection_path(None, None).is_direct());
     }
 
     #[test]

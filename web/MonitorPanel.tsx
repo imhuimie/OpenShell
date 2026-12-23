@@ -643,7 +643,7 @@ function DiagnosticSection({ sessionId, connected, check, saveCheck, ping, saveP
 
 type MonitorProps = {
   sessionId: string; connected: boolean; sidebar: HTMLElement | null; detail: HTMLElement | null;
-  host: string; address: string; jump: boolean; openDetail: () => void;
+  host: string; address: string; jump?: '跳板' | '代理'; openDetail: () => void;
 };
 
 export function MonitorPanel({ sessionId, connected, sidebar, detail, host, address, jump, openDetail }: MonitorProps) {
@@ -731,7 +731,7 @@ export function MonitorPanel({ sessionId, connected, sidebar, detail, host, addr
 
   return <>
     {sidebar && createPortal(<SystemSummary {...{ host, address, jump, connected, overview, processes, interfaces, ping, pingActive, togglePing }}
-      pingDisabled={!connected || jump || (!pingActive && !!local.running)} retry={() => refresh()}
+      pingDisabled={!connected || !!jump || (!pingActive && !!local.running)} retry={() => refresh()}
       open={(next, process) => {
         if (next === 'processes') setSelected(process ?? null);
         if (next === 'interfaces' || next === 'diagnostics') {
@@ -756,7 +756,7 @@ export function MonitorPanel({ sessionId, connected, sidebar, detail, host, addr
         {networkView === 'interfaces' && <InterfaceSection {...common} sample={interfaces} refresh={() => refresh('interfaces')} />}
         {networkView === 'sockets' && <SocketSection {...common} sample={sockets} save={saveSockets} filter={ownerFilter} selectFilter={setOwnerFilter}
           openProcess={(process) => { setSelected(process); switchSection('processes'); }} />}
-        {networkView === 'diagnostics' && jump && <Empty>此会话经跳板连接，不从本机直接探测目标。</Empty>}
+        {networkView === 'diagnostics' && jump && <Empty>此会话经{jump}连接，不从本机直接探测目标。</Empty>}
         {networkView === 'diagnostics' && !jump && <DiagnosticSection {...local} running={pingActive ? 'ping' : local.running} cancel={pingActive ? togglePing : local.cancel} sessionId={sessionId} connected={connected} check={check} saveCheck={saveCheck}
           ping={ping} savePing={savePing} trace={trace} saveTrace={saveTrace} />}
       </>}

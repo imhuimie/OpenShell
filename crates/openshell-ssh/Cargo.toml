@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 
 [dependencies]
+base64 = "0.23"
 openshell-monitor = { path = "../openshell-monitor" }
 russh = { version = "0.66.1", default-features = false, features = ["ring", "cipher-aes-gcm", "cipher-aes-ctr", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption"] }
 russh-sftp = { version = "=4.0.0", features = ["raw-string"] }

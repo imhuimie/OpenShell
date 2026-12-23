@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { WorkspaceDialog } from './command-palette';
+import { proxyIdentity } from './host-transfer';
 import { addressLabel, type HostProfile } from './hosts';
 import { shades } from './host-preferences';
 import { Icon } from './icons';
@@ -25,7 +26,8 @@ export function readTemplates(): Template[] {
 
 export function readyPanes(panes: Pane[], hosts: HostProfile[]) {
   return panes.filter(({ available, host }) => available && host && hosts.some(h =>
-    h.id === host.id && h.host === host.host && h.port === host.port && h.username === host.username));
+    h.id === host.id && h.host === host.host && h.port === host.port && h.username === host.username
+    && proxyIdentity(h.proxy) === proxyIdentity(host.proxy)));
 }
 
 export function resolveTemplate(template: Template, ready: Pane[]) {
@@ -106,7 +108,7 @@ export function WorkspaceTemplates({ hosts, panes, layout, width, height, close,
             {items.map(({ pane, slot }, index) => {
               const host = hosts.find(h => h.id === slot.hostId);
               return <div key={index}>
-                {host ? <small>{index + 1}. {slot.alias ?? host.name}{slot.color !== undefined && ` · ${shades[slot.color]}`} · {host.username}@{addressLabel(host)} · {pane ? `已连接：${pane.alias ?? host.name}（标签 ${panes.indexOf(pane) + 1}${pane.viaJump ? '，经跳板' : ''}）` : '未连接'}</small> : '主机已不存在'}
+                {host ? <small>{index + 1}. {slot.alias ?? host.name}{slot.color !== undefined && ` · ${shades[slot.color]}`} · {host.username}@{addressLabel(host)} · {pane ? `已连接：${pane.alias ?? host.name}（标签 ${panes.indexOf(pane) + 1}${pane.viaJump ? '，经跳板' : pane.host?.proxy ? '，经代理' : ''}）` : '未连接'}</small> : '主机已不存在'}
                 {host && !pane && <button className="tool-button" disabled={!connect} onClick={() => { close(); connect?.(host); }}>打开连接选项</button>}
               </div>;
             })}

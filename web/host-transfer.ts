@@ -3,6 +3,10 @@ import type { HostProfile } from './hosts';
 type Entry = Pick<HostProfile, 'name' | 'host' | 'port' | 'username' | 'group' | 'tags'>;
 type Block = { line: number; name: string; hostname?: string; user?: string; port?: string };
 
+export function proxyIdentity(proxy: HostProfile['proxy']) {
+  return proxy ? JSON.stringify([proxy.kind, proxy.host, proxy.port, proxy.username]) : undefined;
+}
+
 export function staticHost(value: string) {
   if (value.includes(':')) {
     const bare = value.replace(/^\[(.+)\]$/, '$1');
@@ -22,7 +26,7 @@ function valid(value: unknown): value is string {
 }
 
 function profile(item: unknown): Entry | undefined {
-  if (!item || typeof item !== 'object' || ('jumpHostId' in item && item.jumpHostId != null)) return;
+  if (!item || typeof item !== 'object' || ('jumpHostId' in item && item.jumpHostId != null) || ('proxy' in item && item.proxy != null)) return;
   const { name, host, port, username, group, tags } = item as Partial<Entry>;
   const address = typeof host === 'string' && staticHost(host);
   if (!valid(name) || !address || !valid(username) || typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535 ||
@@ -185,5 +189,5 @@ export function previewConfig(source: string, existing: HostProfile[]) {
 }
 
 export function exportProfiles(hosts: HostProfile[]) {
-  return JSON.stringify(hosts.filter(h => !h.jumpHostId).map(({ name, host, port, username, group, tags }) => ({ name, host, port, username, group, tags })), null, 2);
+  return JSON.stringify(hosts.filter(h => !h.jumpHostId && !h.proxy).map(({ name, host, port, username, group, tags }) => ({ name, host, port, username, group, tags })), null, 2);
 }
